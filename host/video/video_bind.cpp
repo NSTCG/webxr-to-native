@@ -25,7 +25,6 @@ using Args = v8::FunctionCallbackInfo<v8::Value>;
 
 // open(arrayBuffer) → handle (0 on failure)
 void v8_open(const Args& a) {
-  auto iso = a.GetIsolate();
   auto b = bind::bytes(a[0]);
   if (!b.ok || !b.len) { a.GetReturnValue().Set(0u); return; }
 

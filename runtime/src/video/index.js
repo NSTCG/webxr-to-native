@@ -78,8 +78,6 @@ export function install(g) {
       }
     }
 
-    // Update element state.
-    el.currentTime = V.currentTime(s.handle)
     if (V.ended(s.handle)) {
       el.paused = true
       s.lastTime = 0
@@ -116,7 +114,8 @@ export function install(g) {
       if (!s.handle) return NaN
       const info = V.info(s.handle)
       return info ? info.duration : NaN
-    }
+    },
+    set() {}
   })
 
   Object.defineProperty(proto, 'readyState', {
