@@ -14,6 +14,8 @@ option(HOST_MICROPHONE "Microphone capture: getUserMedia, MediaStreamAudioSource
 include(${CMAKE_CURRENT_SOURCE_DIR}/microphone.cmake)
 option(HOST_STORAGE "IndexedDB + Cache API over SQLite (host.json storage.indexedDB / storage.cache, WP-26)" OFF)
 include(${CMAKE_CURRENT_SOURCE_DIR}/storage.cmake)
+option(HOST_VIDEO "Video element support: VP9/VP8 through libvpx (host.json video.elements)" OFF)
+include(${CMAKE_CURRENT_SOURCE_DIR}/video.cmake)
 
 # Canvas 2D text (stb_truetype, img/text.cpp) and SVG images (nanosvg, img/decode.cpp): host.json web.canvasText and
 # web.svg. An APK carries them only when its game asks (tools/pack.mjs passes the switches to Gradle); the desktop
@@ -137,6 +139,9 @@ if(ANDROID)
   if(HOST_STORAGE)
     host_enable_storage(webxrhost)
   endif()
+  if(HOST_VIDEO)
+    host_enable_video(webxrhost)
+  endif()
 endif()
 
 # The experimental hosts without a headset: mac/, win/, ios/ and linux/. Each runs the same runtime and bindings
@@ -224,6 +229,9 @@ if(APPLE AND NOT IOS AND NOT CMAKE_SYSTEM_NAME STREQUAL "visionOS" AND NOT HOST_
   if(HOST_STORAGE)
     host_enable_storage(webxrhost-mac)
   endif()
+  if(HOST_VIDEO)
+    host_enable_video(webxrhost-mac)
+  endif()
   # ANGLE is loaded from next to the executable (tools/setup-mac.sh rewrites its install names to @rpath).
   set_target_properties(webxrhost-mac PROPERTIES BUILD_RPATH "${ANGLE_DIR};${V8_PREFIX}/lib;${V8_PREFIX}/libexec")
 endif()
@@ -286,6 +294,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND NOT HOST_TESTS)
   if(HOST_STORAGE)
     host_enable_storage(webxrhost-linux)
   endif()
+  if(HOST_VIDEO)
+    host_enable_video(webxrhost-linux)
+  endif()
   # The bottle is a component build: libv8 needs libv8_libbase, absl, icu, zlib and partition_alloc, which live in
   # libexec/ (lib/ links only the three public ones) and carry no RUNPATH of their own. An old-style DT_RPATH
   # applies to the whole load chain, a RUNPATH would reach only the executable's direct dependencies; GNU ld also
@@ -323,6 +334,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND NOT HOST_TESTS)
     endif()
     if(HOST_STORAGE)
       host_enable_storage(webxrhost-linux-xr)
+    endif()
+    if(HOST_VIDEO)
+      host_enable_video(webxrhost-linux-xr)
     endif()
     get_target_property(_rpath webxrhost-linux BUILD_RPATH)
     set_target_properties(webxrhost-linux-xr PROPERTIES BUILD_RPATH "${_rpath}")

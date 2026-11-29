@@ -68,3 +68,9 @@ export function storageSwitch(cfg, build) {
   const was = existsSync(cache) ? (/HOST_STORAGE:BOOL=(\w+)/.exec(readFileSync(cache, 'utf8'))?.[1] ?? 'OFF') : null
   return { define: `-DHOST_STORAGE=${flag}`, stale: was !== null && was !== flag }
 }
+// host.json video.elements: VP9/VP8 decoding through libvpx (HOST_VIDEO).
+export function videoSwitch(cfg, build) {
+  const flag = cfg.video?.elements === true ? 'ON' : 'OFF', cache = join(build, 'CMakeCache.txt')
+  const was = existsSync(cache) ? (/HOST_VIDEO:BOOL=(\w+)/.exec(readFileSync(cache, 'utf8'))?.[1] ?? 'OFF') : null
+  return { define: `-DHOST_VIDEO=${flag}`, stale: was !== null && was !== flag }
+}

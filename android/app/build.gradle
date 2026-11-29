@@ -19,6 +19,8 @@ def hostMicrophone = project.hasProperty('host.microphone') && project.property(
 def hostIntl = project.hasProperty('host.intl') && project.property('host.intl') == 'true'
 // IndexedDB + Cache API over SQLite in the native library (host.json storage.indexedDB / storage.cache, WP-26).
 def hostStorage = project.hasProperty('host.storage') && project.property('host.storage') == 'true'
+// Video elements: VP9/VP8 through libvpx (host.json video.elements).
+def hostVideo = project.hasProperty('host.video') && project.property('host.video') == 'true'
 
 android {
     namespace 'gg.dmnshd.webxrhost'
@@ -32,7 +34,7 @@ android {
         versionName project.property('host.versionName')
         manifestPlaceholders = [appName: hostAppName, osSplash: hostOsSplash, orientation: hostOrientation]
         ndk { abiFilters 'arm64-v8a' }
-        externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared', '-DANDROID_PLATFORM=android-29', "-DHOST_PHONE=${hostPhone ? 'ON' : 'OFF'}", "-DHOST_WEBRTC=${hostWebrtc ? 'ON' : 'OFF'}", "-DHOST_CANVAS_TEXT=${hostCanvasText ? 'ON' : 'OFF'}", "-DHOST_SVG=${hostSvg ? 'ON' : 'OFF'}", "-DHOST_MICROPHONE=${hostMicrophone ? 'ON' : 'OFF'}", "-DHOST_V8_INTL=${hostIntl ? 'ON' : 'OFF'}", "-DHOST_STORAGE=${hostStorage ? 'ON' : 'OFF'}"; cppFlags '' } }
+        externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared', '-DANDROID_PLATFORM=android-29', "-DHOST_PHONE=${hostPhone ? 'ON' : 'OFF'}", "-DHOST_WEBRTC=${hostWebrtc ? 'ON' : 'OFF'}", "-DHOST_CANVAS_TEXT=${hostCanvasText ? 'ON' : 'OFF'}", "-DHOST_SVG=${hostSvg ? 'ON' : 'OFF'}", "-DHOST_MICROPHONE=${hostMicrophone ? 'ON' : 'OFF'}", "-DHOST_V8_INTL=${hostIntl ? 'ON' : 'OFF'}", "-DHOST_STORAGE=${hostStorage ? 'ON' : 'OFF'}", "-DHOST_VIDEO=${hostVideo ? 'ON' : 'OFF'}"; cppFlags '' } }
 
     }
     externalNativeBuild { cmake { path file('../../host/CMakeLists.txt'); version '3.22.1+' } }

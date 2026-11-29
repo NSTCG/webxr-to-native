@@ -153,7 +153,7 @@ AudioBufferData* decodeWebmVorbis(const WebmAudio& w, std::string* err) {
 // discardNs (a WebM block's DiscardPadding) from its end, `endTrim` frames from the stream's end (an Ogg stream's
 // last granule position), the header's output gain applied, mapping family 1's channels in WAVE order. A packet
 // that fails to decode is silence of its length, so the buffer's length is the stream's and is known up front.
-AudioBufferData* decodeOpus(const uint8_t* h, size_t n, const std::vector<WebmAudio::Packet>& packets, uint64_t endTrim, std::string* err) {
+AudioBufferData* decodeOpus(const uint8_t* h, size_t n, const std::vector<Packet>& packets, uint64_t endTrim, std::string* err) {
   if (n < 19 || memcmp(h, "OpusHead", 8)) { *err = "Opus stream without an OpusHead"; return nullptr; }
   int channels = h[9], family = h[18], streams = 1, coupled = channels > 1;
   uint32_t preSkip = rd16(h + 10); int16_t gain = (int16_t)rd16(h + 16);
@@ -235,7 +235,7 @@ AudioBufferData* decodeOggOpus(const uint8_t* b, size_t len, std::string* err) {
     p = body + size;
   }
   if (!have || at.size() < 2) { *err = "Ogg Opus stream without its headers"; return nullptr; }
-  std::vector<WebmAudio::Packet> packets;
+  std::vector<Packet> packets;
   for (size_t i = 2; i < at.size(); i++) packets.push_back({bytes.data() + at[i].off, at[i].len, 0});
   // Where the granule positions say the stream ends, against the frames its packets hold.
   uint64_t endTrim = 0, frames = 0; int64_t origin = -1;

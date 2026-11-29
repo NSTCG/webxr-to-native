@@ -65,6 +65,9 @@ void installStorage(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Ho
 // __native.wasmi: WebAssembly through WAMR where V8 has none (js/wasm_interp.cpp; a no-op in builds without WAMR).
 // Installed on the page's __native and on every worker's.
 void installWasmInterp(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostServices& svc);
+// __native.video: <video> playback with VP9 decoding (video/video_bind.cpp), only in a build with HOST_HAS_VPX
+// (host.json video.elements). Installed after WebGL and Audio so the runtime can wire up texture and audio output.
+void installVideo(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostServices& svc);
 // A worker's thread ends: its modules and instances are freed (called inside the isolate's scope, before Dispose).
 void uninstallWasmInterp();
 void platformTick(HostServices& svc);

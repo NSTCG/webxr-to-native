@@ -241,11 +241,15 @@ const MEDIA_CODECS = {
   'audio/ogg': ['vorbis', 'opus'], 'application/ogg': ['vorbis', 'opus'], 'audio/webm': ['vorbis', 'opus'],
   'audio/mpeg': ['mp3'], 'audio/mp3': ['mp3'],
   'audio/mp4': ['aac'], 'audio/aac': ['aac'], 'audio/x-m4a': ['aac'], 'audio/m4a': ['aac'],
+  'video/webm': ['vp9', 'vp8'],
 }
 const IMPLIED = new Set(['audio/mpeg', 'audio/mp3', 'audio/aac', 'audio/x-m4a', 'audio/m4a'])  // one codec only: 'probably' with no codecs parameter
 function canPlayType(type) {
   const m = /^\s*([^\s;]+)\s*(?:;(.*))?$/.exec(String(type)); if (!m) return ''
-  const mime = m[1].toLowerCase(), built = String(W.__native?.audio?.codecs ?? 'wav vorbis').split(' ')
+  const mime = m[1].toLowerCase()
+  const audioBuilt = String(W.__native?.audio?.codecs ?? 'wav vorbis').split(' ')
+  const videoBuilt = W.__native?.video ? ['vp9', 'vp8'] : []
+  const built = [...audioBuilt, ...videoBuilt]
   const codecs = (MEDIA_CODECS[mime] ?? []).filter(c => built.includes(c === '1' ? 'wav' : c))
   if (!codecs.length) return ''
   const p = /(?:^|;)\s*codecs\s*=\s*(?:"([^"]*)"|([^;]*))/i.exec(m[2] ?? '')
