@@ -98,7 +98,7 @@ void deliver(DecodeJob* raw) {
 
 void Decode(const v8::FunctionCallbackInfo<v8::Value>& a) {
   v8::Isolate* iso = a.GetIsolate();
-  auto* svc = static_cast<HostServices*>(externalValue(a.Data()));
+  auto* svc = static_cast<HostServices*>(externalValue(host::callbackData(a)));
   bind::Bytes b = a.Length() > 0 ? bind::bytes(a[0]) : bind::Bytes{};
   if (!b.ok) { bind::throwType(iso, "img.decode: bytes must be an ArrayBuffer or a view"); return; }
   if (a.Length() < 2 || !a[1]->IsFunction()) { bind::throwType(iso, "img.decode: callback required"); return; }

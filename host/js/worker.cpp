@@ -110,18 +110,18 @@ v8::MaybeLocal<v8::Module> workerResolve(v8::Local<v8::Context> ctx, v8::Local<v
 // ---- worker-global natives (installed in the worker isolate) ----
 struct WorkerCtx { Worker* w; v8::Global<v8::Function> onmessage; v8::Global<v8::Context> ctx; };
 void wPostMessage(const v8::FunctionCallbackInfo<v8::Value>& a) {
-  auto* wc = (WorkerCtx*)externalValue(a.Data()); v8::Isolate* iso = a.GetIsolate(); Msg m;
+  auto* wc = (WorkerCtx*)externalValue(host::callbackData(a)); v8::Isolate* iso = a.GetIsolate(); Msg m;
   if (!serialize(iso, iso->GetCurrentContext(), a[0], a.Length() > 1 ? a[1] : v8::Local<v8::Value>(v8::Undefined(iso)), m)) return;
   deliverToHost(wc->w->id, std::move(m));
 }
-void wOnMessage(const v8::FunctionCallbackInfo<v8::Value>& a) { auto* wc = (WorkerCtx*)externalValue(a.Data()); if (a[0]->IsFunction()) wc->onmessage.Reset(a.GetIsolate(), a[0].As<v8::Function>()); }
+void wOnMessage(const v8::FunctionCallbackInfo<v8::Value>& a) { auto* wc = (WorkerCtx*)externalValue(host::callbackData(a)); if (a[0]->IsFunction()) wc->onmessage.Reset(a.GetIsolate(), a[0].As<v8::Function>()); }
 void wSetTimer(const v8::FunctionCallbackInfo<v8::Value>& a) {
-  auto* wc = (WorkerCtx*)externalValue(a.Data()); v8::Isolate* iso = a.GetIsolate(); if (!a[2]->IsFunction()) return bind::throwType(iso, "setTimer(ms, repeat, fn)");
+  auto* wc = (WorkerCtx*)externalValue(host::callbackData(a)); v8::Isolate* iso = a.GetIsolate(); if (!a[2]->IsFunction()) return bind::throwType(iso, "setTimer(ms, repeat, fn)");
   auto fn = std::make_shared<v8::Global<v8::Function>>(iso, a[2].As<v8::Function>());
   uint32_t id = wc->w->loop.setTimer(bind::num(a, 0), bind::boolean(a, 1), [iso, fn, wc] { v8::HandleScope hs(iso); v8::Local<v8::Context> c = wc->ctx.Get(iso); v8::Context::Scope cs(c); v8::TryCatch tc(iso); (void)fn->Get(iso)->Call(c, c->Global(), 0, nullptr); if (tc.HasCaught() && !tc.HasTerminated()) errorToHost(wc->w->id, Engine::toStdString(iso, tc.Exception())); iso->PerformMicrotaskCheckpoint(); });
   a.GetReturnValue().Set(id);
 }
-void wClearTimer(const v8::FunctionCallbackInfo<v8::Value>& a) { auto* wc = (WorkerCtx*)externalValue(a.Data()); wc->w->loop.clearTimer(bind::u32(a, 0)); }
+void wClearTimer(const v8::FunctionCallbackInfo<v8::Value>& a) { auto* wc = (WorkerCtx*)externalValue(host::callbackData(a)); wc->w->loop.clearTimer(bind::u32(a, 0)); }
 void wNow(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(g_svc->loop->now()); }
 void wLog(const v8::FunctionCallbackInfo<v8::Value>& a) { std::string s = bind::string(a, 1); int l = bind::i32(a, 0); JS_LOG(l >= 3 ? ANDROID_LOG_ERROR : l == 2 ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, "[worker] %s", s.c_str()); }
 void wAssetRead(const v8::FunctionCallbackInfo<v8::Value>& a) {
@@ -130,10 +130,10 @@ void wAssetRead(const v8::FunctionCallbackInfo<v8::Value>& a) {
   auto store = v8::ArrayBuffer::NewBackingStore(a.GetIsolate(), data.size()); memcpy(store->Data(), data.data(), data.size()); a.GetReturnValue().Set(v8::ArrayBuffer::New(a.GetIsolate(), std::move(store)));
 }
 void wAssetMime(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(bind::str(a.GetIsolate(), Assets::mime(bind::string(a, 0)))); }
-void wClose(const v8::FunctionCallbackInfo<v8::Value>& a) { auto* wc = (WorkerCtx*)externalValue(a.Data()); wc->w->stop = true; }
+void wClose(const v8::FunctionCallbackInfo<v8::Value>& a) { auto* wc = (WorkerCtx*)externalValue(host::callbackData(a)); wc->w->stop = true; }
 void wFetch(const v8::FunctionCallbackInfo<v8::Value>& a) {
   // Workers fetch over the host http pool; the reply hops back through the worker's loop.
-  auto* wc = (WorkerCtx*)externalValue(a.Data()); v8::Isolate* iso = a.GetIsolate(); if (!a[4]->IsFunction()) return bind::throwType(iso, "fetch(method,url,headers,body,cb)");
+  auto* wc = (WorkerCtx*)externalValue(host::callbackData(a)); v8::Isolate* iso = a.GetIsolate(); if (!a[4]->IsFunction()) return bind::throwType(iso, "fetch(method,url,headers,body,cb)");
   HttpRequest req; req.method = bind::string(a, 0); req.url = bind::string(a, 1); if (a[3]->IsString()) req.body = bind::string(a, 3); else { auto b = bind::bytes(a[3]); if (b.ok) req.body.assign((const char*)b.data, b.len); }
   auto fn = std::make_shared<v8::Global<v8::Function>>(iso, a[4].As<v8::Function>()); Worker* w = wc->w;
   g_svc->http->request(std::move(req), [iso, fn, wc, w](HttpResponse r) { auto rr = std::make_shared<HttpResponse>(std::move(r)); w->loop.post([iso, fn, wc, rr] {

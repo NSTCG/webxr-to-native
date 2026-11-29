@@ -72,7 +72,7 @@ void xrScenePoses(const v8::FunctionCallbackInfo<v8::Value>& a) {
   a.GetReturnValue().Set(g_scenePoses.Get(iso));
 }
 // The entity list: [{ slot, id, kind: 1 plane | 2 mesh, label, changed, polygon?: Float32Array (x, z pairs), vertices?: Float32Array, indices?: Uint32Array }]
-template <class T, class Arr> v8::Local<v8::Value> typedCopy(v8::Isolate* iso, const std::vector<T>& v, Arr (*make)(v8::Local<v8::ArrayBuffer>, size_t, size_t)) {
+template <class T, class Arr> v8::Local<v8::Value> typedCopy(v8::Isolate* iso, const std::vector<T>& v, Arr (*make)(v8::Local<v8::ArrayBufferBase>, size_t, size_t)) {
   auto ab = v8::ArrayBuffer::New(iso, v.size() * sizeof(T)); if (!v.empty()) memcpy(ab->GetBackingStore()->Data(), v.data(), v.size() * sizeof(T));
   return make(ab, 0, v.size());
 }

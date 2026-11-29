@@ -28,8 +28,8 @@ void Modules::init(Engine* e, HostServices* svc, const std::string& origin) {
     if (result->IsPromise()) {
       v8::Local<v8::Promise> p = result.As<v8::Promise>();
       v8::Local<v8::Object> data = v8::Object::New(iso); data->Set(ctx, bind::str(iso, "ns"), mod->GetModuleNamespace()).Check(); data->Set(ctx, bind::str(iso, "r"), resolver).Check();
-      auto onOk = v8::Function::New(ctx, [](const v8::FunctionCallbackInfo<v8::Value>& a) { auto c = a.GetIsolate()->GetCurrentContext(); auto d = a.Data().As<v8::Object>(); d->Get(c, bind::str(a.GetIsolate(), "r")).ToLocalChecked().As<v8::Promise::Resolver>()->Resolve(c, d->Get(c, bind::str(a.GetIsolate(), "ns")).ToLocalChecked()).Check(); }, data).ToLocalChecked();
-      auto onErr = v8::Function::New(ctx, [](const v8::FunctionCallbackInfo<v8::Value>& a) { auto c = a.GetIsolate()->GetCurrentContext(); auto d = a.Data().As<v8::Object>(); d->Get(c, bind::str(a.GetIsolate(), "r")).ToLocalChecked().As<v8::Promise::Resolver>()->Reject(c, a[0]).Check(); }, data).ToLocalChecked();
+      auto onOk = v8::Function::New(ctx, [](const v8::FunctionCallbackInfo<v8::Value>& a) { auto c = a.GetIsolate()->GetCurrentContext(); auto d = host::callbackData(a).As<v8::Object>(); d->Get(c, bind::str(a.GetIsolate(), "r")).ToLocalChecked().As<v8::Promise::Resolver>()->Resolve(c, d->Get(c, bind::str(a.GetIsolate(), "ns")).ToLocalChecked()).Check(); }, data).ToLocalChecked();
+      auto onErr = v8::Function::New(ctx, [](const v8::FunctionCallbackInfo<v8::Value>& a) { auto c = a.GetIsolate()->GetCurrentContext(); auto d = host::callbackData(a).As<v8::Object>(); d->Get(c, bind::str(a.GetIsolate(), "r")).ToLocalChecked().As<v8::Promise::Resolver>()->Reject(c, a[0]).Check(); }, data).ToLocalChecked();
       (void)p->Then(ctx, onOk, onErr);
     } else resolver->Resolve(ctx, mod->GetModuleNamespace()).Check();
     return resolver->GetPromise();
