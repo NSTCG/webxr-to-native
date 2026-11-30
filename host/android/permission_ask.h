@@ -1,15 +1,25 @@
 #pragma once
 // A runtime permission asked for when the page first needs it (getUserMedia), not at launch, through
 // Activity.requestPermissions. The dialog's answer never reaches a NativeActivity, so the request is watched from
-// a loop timer: granted once checkSelfPermission says so; denied once the dialog has come and gone without the
-// grant. The dialog is a system activity over ours, which shows as any of three things the app had: the activity
-// resumed, its window focused, the XR session FOCUSED. Whichever of them the app has had since it asked is watched;
-// one dropping is the dialog up, all of them back is the dialog gone. (Not only what it had when it asked: a page
-// that asks as it loads does so before its window has focus and before any XR session, and the dialog pauses the
-// activity all the same.)
-// Android answers at once, with no dialog, for a permission the person denied for good: that is denied without
-// waiting. It is told by the marker, written when a dialog was answered with no, and by Android offering no
-// rationale any more (it offers one after the first no, none after the second or "don't ask again").
+// a loop timer: granted once checkSelfPermission says so; otherwise over once the dialog has come and gone. The
+// dialog is a system activity over ours, which shows as any of three things the app had: the activity resumed, its
+// window focused, the XR session FOCUSED. Whichever of them the app has had since it asked is watched; one dropping
+// is the dialog up, all of them back is the dialog gone. (Not only what it had when it asked: a page that asks as
+// it loads does so before its window has focus and before any XR session, and the dialog pauses the activity all
+// the same.) An XR session that ends meanwhile is no longer waited for, and a dialog nobody answers for two minutes
+// is given up on, so one request can never hold up the ones behind it for good.
+//
+// What a dialog that went away without the grant meant is read off Android's rationale flag, which it raises after
+// a first "don't allow" and drops again after the second (or "don't ask again"):
+//   raised afterwards            refused: 'denied' for this run; Android shows the dialog again another time
+//   raised before, not after     refused for good: remembered with the marker
+//   never raised                 not answered (dismissed, the system menu, the headset taken off): still 'prompt'
+// A permission refused for good gets no dialog to answer: Android answers the request itself. On Horizon OS that
+// still starts its permission activity, which finishes at once, so the app loses focus for a few tenths of a second;
+// a dialog gone that fast, like a request that showed none at all, is "refused for good" too, and is what the
+// marker remembers. With the marker the state is 'denied' from the start of a later run. The request is made all
+// the same wherever something asks, and a dialog that then stays removes the marker: the person reset the
+// permission in the system's settings.
 //
 // One request at a time, for the whole app: Android cancels a requestPermissions made while another is pending, and
 // a watcher started then would take the other request's dialog for its own. Every asker (the microphone, the
@@ -26,7 +36,7 @@ struct HostServices;
 class PermissionAsk {
  public:
   // tag: the log's prefix ("mic"). names: asked for together, all of them needed. marker: a file in the app's
-  // files directory that says a dialog was answered with no before (Android keeps no such record an app can read).
+  // files directory that says Android shows no dialog for it any more (it keeps no such record an app can read).
   PermissionAsk(const char* tag, std::vector<std::string> names, const char* marker) : tag_(tag), names_(std::move(names)), marker_(marker) {}
   void init(HostServices* svc) { svc_ = svc; }
   bool granted() const;
@@ -38,14 +48,17 @@ class PermissionAsk {
  private:
   static void pump(HostServices* svc);            // starts the queue's next asker when none is being asked
   void start();
-  void finish(bool ok);
+  enum class Outcome { Granted, Refused, RefusedForGood, Unanswered };
+  void finish(Outcome o);
+  void mark(bool on);                             // writes or removes the marker
   bool rationale() const;                         // Android would show the dialog again for one of them
   std::string names() const;
   const char* tag_; std::vector<std::string> names_; const char* marker_;
   HostServices* svc_ = nullptr;
   bool deniedThisRun_ = false;
   bool deniedBefore() const;
-  struct Watch { double t0 = 0, backAt = 0, grantedAt = 0; bool seen[3] = {false, false, false}; bool away = false; } watch_;
+  // final: the marker said no dialog would come. rationale0: Android's rationale flag when the request was made.
+  struct Watch { double t0 = 0, backAt = 0, grantedAt = 0, awayAt = 0; bool seen[3] = {false, false, false}; bool away = false, final = false, rationale0 = false; } watch_;
   uint32_t timer_ = 0;
   bool queued_ = false;                           // waiting in the queue or being asked
   std::vector<std::function<void(bool)>> waiters_;

@@ -54,6 +54,7 @@ export function installVideoElement(g, { isCameraTrack }) {
       fire(this, 'loadedmetadata'); fire(this, 'loadeddata'); fire(this, 'resize'); fire(this, 'canplay'); fire(this, 'canplaythrough')
       if (!this.paused) { s.t0 = now(); fire(this, 'playing'); for (const w of s.waiting.splice(0)) w.resolve() }
     }
+    else if (w !== this.videoWidth || h !== this.videoHeight) { this.videoWidth = w; this.videoHeight = h; fire(this, 'resize') }  // the camera changed its size
     if (this.paused || !s.callbacks.size) { if (!this.paused) s.frames++; return }
     s.frames++
     const cbs = s.callbacks; s.callbacks = new Map()

@@ -61,7 +61,7 @@ const char* permissionState() { return "granted"; }  // PulseAudio has no permis
 
 void settle(bool ok) {
   g_requesting = false;
-  HOST_LOGI("mic: permission %s", ok ? "granted" : "denied");
+  HOST_LOGI("mic: permission request %s", ok ? "granted" : "not granted");
   std::vector<v8::Global<v8::Function>> waiters; waiters.swap(g_waiters);
   g_svc->engine->run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) {
     for (auto& w : waiters) { v8::Local<v8::Value> argv[1] = {bind::str(iso, ok ? "granted" : "denied")}; (void)w.Get(iso)->Call(ctx, ctx->Global(), 1, argv); }

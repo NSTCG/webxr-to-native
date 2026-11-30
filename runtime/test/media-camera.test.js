@@ -15,9 +15,10 @@ function fakeCamera({ answer = 'granted', perm = 'prompt', hidden = false } = {}
     { deviceId: '51', groupId: 'gr', label: 'camera2 51, facing back (right)', facingMode: 'environment', sizes: [320, 240, 640, 480, 1280, 960, 1280, 1280], maxFrameRate: 60 },
   ]
   const C = {
-    platform: 'test', calls, tracks, opened,
+    platform: 'test', calls, tracks, opened, answer,
     permission: () => perm,
-    request: (cb) => { calls.push(['request']); setImmediate(() => { perm = answer; cb(answer) }) },
+    // answer 'dismiss': the dialog went away unanswered (the request is refused, the permission stays 'prompt')
+    request: (cb) => { calls.push(['request']); setImmediate(() => { if (C.answer === 'dismiss') return cb('denied'); perm = C.answer; cb(C.answer) }) },
     devices: () => (hidden && perm !== 'granted' ? [] : list),
     open: (deviceId, width, height, frameRate) => {
       calls.push(['open', deviceId, width, height, frameRate]); if (perm !== 'granted') return 'NotAllowedError: not granted'
@@ -49,6 +50,8 @@ function fakeCamera({ answer = 'granted', perm = 'prompt', hidden = false } = {}
       o.px.set(first, 0)
       if (watching) for (const [id, t] of tracks) if (t.live && t.dev === deviceId) onEvent('frame', id)
     },
+    // the camera starts delivering at another size than it opened with
+    resize: (deviceId, w, h) => { const o = opened.get(deviceId); o.width = w; o.height = h },
     emit: (...a) => onEvent(...a),
     watching: () => watching,
     setPerm: (p) => { perm = p },
@@ -99,9 +102,10 @@ test('API shape: devices before and after the permission, supported constraints,
   await assert.rejects(md.getUserMedia({ audio: true, video: true }), (e) => e.name === 'NotFoundError')
 })
 
-test('a headset that lists no camera before the grant: none to enumerate, getUserMedia still asks and opens', async () => {
+test('a headset that lists no camera before the grant: one nameless videoinput all the same, and getUserMedia asks and opens', async () => {
   const { g, C } = sandbox({ hidden: true })
-  assert.deepEqual(await g.navigator.mediaDevices.enumerateDevices(), [])
+  // a page that looks for a camera before it offers one has to find it, or it never asks
+  assert.deepEqual((await g.navigator.mediaDevices.enumerateDevices()).map((d) => [d.kind, d.deviceId, d.label, d.groupId]), [['videoinput', '', '', '']])
   const s = await g.navigator.mediaDevices.getUserMedia({ video: true })
   assert.equal(s.getVideoTracks()[0].getSettings().deviceId, '50')
   assert.equal((await g.navigator.mediaDevices.enumerateDevices()).length, 2)
@@ -383,4 +387,62 @@ test('a stopped camera track is let go: once the page drops it, its native id is
   const liveId = await (async () => { await g.navigator.mediaDevices.getUserMedia({ video: true }); return [...C.tracks.keys()].at(-1) })()
   for (let i = 0; i < 4; i++) { gc(); await tick(25) }
   assert.equal(released().includes(liveId), false); assert.equal(C.opened.size, 1)
+})
+
+test('a permission dialog nobody answered: this call is refused, the state stays prompt, the next call asks again', async () => {
+  const { g, C } = sandbox({ answer: 'dismiss' })
+  const md = g.navigator.mediaDevices
+  const status = await g.navigator.permissions.query({ name: 'camera' }); let changes = 0; status.onchange = () => changes++
+  await assert.rejects(md.getUserMedia({ video: true }), (e) => e.name === 'NotAllowedError' && /dismissed/.test(e.message))
+  assert.equal(status.state, 'prompt'); assert.equal(changes, 0)
+  await assert.rejects(md.getUserMedia({ video: true }), (e) => e.name === 'NotAllowedError')
+  assert.equal(C.calls.filter((c) => c[0] === 'request').length, 2, 'asked again')
+  C.answer = 'granted'
+  const s = await md.getUserMedia({ video: true })
+  assert.equal(s.getVideoTracks()[0].readyState, 'live'); assert.equal(status.state, 'granted'); assert.equal(changes, 1)
+  // a real refusal is 'denied', and is not asked again
+  const b = sandbox({ answer: 'denied' })
+  await assert.rejects(b.g.navigator.mediaDevices.getUserMedia({ video: true }), (e) => e.name === 'NotAllowedError' && /denied/.test(e.message))
+  await assert.rejects(b.g.navigator.mediaDevices.getUserMedia({ video: true }), (e) => e.name === 'NotAllowedError')
+  assert.equal(b.C.calls.filter((c) => c[0] === 'request').length, 1)
+})
+
+test('an ended track stops the frame events its <video> elements asked for', async () => {
+  const { g, C } = sandbox({ perm: 'granted' })
+  const md = g.navigator.mediaDevices
+  const s = await md.getUserMedia({ video: true }), t = s.getVideoTracks()[0]
+  const v = g.document.createElement('video'), w = g.document.createElement('video'); v.srcObject = s; w.srcObject = s; v.play(); w.play()
+  C.push('50', 5); await tick(); assert.equal(C.watching(), true)
+  t.stop()
+  assert.equal(C.watching(), false, 'nothing plays a live camera any more')
+  assert.equal(v.__frameSource().__rgba[4], 5, 'the last frame stays')
+  v.srcObject = null; w.srcObject = null; assert.equal(C.watching(), false)
+  assert.deepEqual(C.calls.filter((c) => c[0] === 'watch').map((c) => c[1]), [true, false], 'counted once each way')
+  // the same when the camera goes away under the page, and an element given the dead track asks for nothing
+  const s2 = await md.getUserMedia({ video: true }); v.srcObject = s2; assert.equal(C.watching(), true)
+  C.emit('ended', [...C.tracks.keys()].at(-1)); assert.equal(C.watching(), false)
+  w.srcObject = s2; assert.equal(C.watching(), false)
+  // and a live one after that is watched again
+  const s3 = await md.getUserMedia({ video: true }); w.srcObject = s3; assert.equal(C.watching(), true)
+  let called = 0; w.requestVideoFrameCallback(() => called++); w.play(); C.push('50', 6); await tick(); assert.equal(called, 1)
+})
+
+test('a camera that delivers another size than it opened with: the frame is shown at its own size', async () => {
+  const { g, C } = sandbox({ perm: 'granted' })
+  const s = await g.navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } }), t = s.getVideoTracks()[0]
+  const v = g.document.createElement('video'); let resized = 0; v.addEventListener('resize', () => resized++)
+  v.srcObject = s; v.play(); C.push('50', 1); await tick()
+  assert.deepEqual([v.videoWidth, v.videoHeight, resized], [640, 480, 1]); assert.equal(v.__frameSource().width, 640)
+  // smaller: the copy fits the old buffer, which is no image of that size
+  C.resize('50', 320, 240); C.push('50', 2, [7, 7, 7])
+  let f = v.__frameSource()
+  assert.deepEqual([f.width, f.height, f.__rgba.byteLength], [320, 240, 320 * 240 * 4]); assert.deepEqual(Array.from(f.__rgba.subarray(0, 8)), [7, 7, 7, 255, 2, 2, 2, 255])
+  assert.equal(t.getSettings().width, 320)
+  C.push('50', 3); assert.deepEqual([v.videoWidth, v.videoHeight, resized], [320, 240, 2], 'the element follows with the next frame')
+  // larger: the copy does not fit
+  C.resize('50', 1280, 960); C.push('50', 4, [9, 9, 9])
+  f = v.__frameSource()
+  assert.deepEqual([f.width, f.height, f.__rgba.byteLength], [1280, 960, 1280 * 960 * 4]); assert.deepEqual(Array.from(f.__rgba.subarray(0, 4)), [9, 9, 9, 255])
+  const canvas = new g.OffscreenCanvas(1280, 960).getContext('2d'); canvas.drawImage(v, 0, 0)
+  assert.deepEqual(Array.from(canvas.getImageData(1279, 959, 1, 1).data), [4, 4, 4, 255])
 })

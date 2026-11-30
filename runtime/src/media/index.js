@@ -183,7 +183,8 @@ export function install(g) {
       p.state = s
       for (const st of p.statuses) st.dispatchEvent(new Event('change'))
     }
-    p.ask = () => p.asking ?? (p.asking = new Promise((resolve) => native.request((s) => { p.asking = null; p.set(s); resolve(s) })))
+    // Was this request granted? Not the permission's state: a dialog that was dismissed leaves that 'prompt'.
+    p.ask = () => p.asking ?? (p.asking = new Promise((resolve) => native.request((s) => { p.asking = null; resolve(s === 'granted') })))
     return p
   }
   const micPermission = N ? permission('microphone', N) : null, camPermission = C ? permission('camera', C) : null
@@ -228,12 +229,17 @@ export function install(g) {
     // The track ends: by stop() (no event, as the spec says), or because its device went away ('ended').
     _end(fire) {
       if (this._state === 'ended') return
+      // A <video> showing a camera keeps the last frame: taken now, while the track can still be read.
+      if (this._video && this._elements.size) this._frame()
       this._state = 'ended'; live.delete(this)
       // Out of the id map: nothing native speaks of an ended track again, and the map would otherwise hold it, and a
       // camera track's frame buffer (4.9 MB at 1280x960), for as long as the page runs. Once the page lets go of
       // it too, the registry forgets its native id.
       if (this._video) { if (this._nid) { C.stop(this._nid); byIdV.delete(this._nid); if (reg) reg.register(this, 'v' + this._nid) } }
       else if (this._nid && !this._remote) { N.stop(this._nid); byId.delete(this._nid); if (reg) reg.register(this, this._nid) }
+      // Its <video> elements keep its last frame, but no frame event is owed them any more (the last one gone,
+      // native stops sending them).
+      if (this._video) for (const el of [...this._elements]) this._detach(el)
       if (fire) this.dispatchEvent(new Event('ended'))
       for (const s of this._streams) s._trackEnded()
     }
@@ -248,11 +254,15 @@ export function install(g) {
         const s = C.seq(this._nid)
         if (s && s !== this._seq) {
           let buf = this._buf ?? (this._buf = new Uint8Array(this._info.width * this._info.height * 4))
-          if (!C.frame(this._nid, buf, INFO) && INFO[0] && INFO[1] * INFO[2] * 4 !== buf.byteLength) {  // not the size it opened with
+          let copied = C.frame(this._nid, buf, INFO)
+          // Not the size it opened with, smaller (the copy fitted, into a buffer too large to be an image of that
+          // size) or larger (it did not): a buffer of the frame's size, and the track's size follows the camera.
+          if (INFO[0] && INFO[1] * INFO[2] * 4 !== buf.byteLength) {
             buf = this._buf = new Uint8Array(INFO[1] * INFO[2] * 4)
-            C.frame(this._nid, buf, INFO)
+            copied = C.frame(this._nid, buf, INFO)
+            this._info = { ...this._info, width: INFO[1], height: INFO[2] }
           }
-          if (INFO[0] && buf.byteLength === INFO[1] * INFO[2] * 4) {
+          if (copied && INFO[0] && buf.byteLength === INFO[1] * INFO[2] * 4) {
             this._seq = INFO[0]
             const f = this._frameNow ?? (this._frameNow = { width: 0, height: 0, __rgba: null, __premultiplied: true, seq: 0, time: 0 })
             f.width = INFO[1]; f.height = INFO[2]; f.__rgba = buf; f.seq = INFO[0]; f.time = INFO[3]
@@ -270,7 +280,7 @@ export function install(g) {
       return b
     }
     // A <video> shows this track (video.js): it hears of each new frame while it does.
-    _attach(el) { if (this._elements.has(el)) return; this._elements.add(el); if (++watching === 1) C.watch(true) }
+    _attach(el) { if (this._state !== 'live' || this._elements.has(el)) return; this._elements.add(el); if (++watching === 1) C.watch(true) }
     _detach(el) { if (!this._elements.delete(el)) return; if (--watching === 0) C.watch(false) }
     _setMuted(m) { if (this._muted === m || this._state !== 'live') return; this._muted = m; this.dispatchEvent(new Event(m ? 'mute' : 'unmute')) }
     clone() {
@@ -373,9 +383,10 @@ export function install(g) {
         for (const d of N.devices()) out.push(new InputDeviceInfo(TOKEN, granted ? { kind: 'audioinput', ...d } : { kind: 'audioinput', deviceId: '', groupId: '', label: '' }))
       }
       if (C) {
-        const granted = C.permission() === 'granted', all = cameras()
-        if (granted) for (const d of all) out.push(new InputDeviceInfo(TOKEN, { kind: 'videoinput', deviceId: d.deviceId, groupId: d.groupId, label: d.label }))
-        else if (all.length) out.push(new InputDeviceInfo(TOKEN, { kind: 'videoinput', deviceId: '', groupId: '', label: '' }))
+        // Before the grant one nameless camera, whatever native lists: a headset shows its cameras only once the
+        // permission is there, and a page that looks for a videoinput before it offers its camera would never ask.
+        if (C.permission() === 'granted') for (const d of cameras()) out.push(new InputDeviceInfo(TOKEN, { kind: 'videoinput', deviceId: d.deviceId, groupId: d.groupId, label: d.label }))
+        else out.push(new InputDeviceInfo(TOKEN, { kind: 'videoinput', deviceId: '', groupId: '', label: '' }))
       }
       return Promise.resolve(out)
     }
@@ -395,10 +406,14 @@ export function install(g) {
       // The permissions first, each asked for where it is still 'prompt'; nothing opens until both are granted.
       for (const [wanted, p] of [[c.audio, micPermission], [c.video, camPermission]]) {
         if (!wanted) continue
-        let state = p.native.permission()
-        if (state === 'prompt') state = await p.ask()
+        let state = p.native.permission(), dismissed = false
+        if (state === 'prompt') {
+          const ok = await p.ask()
+          state = ok ? 'granted' : p.native.permission()
+          dismissed = state === 'prompt'  // not answered: the next call asks again, as after a dismissed prompt in a browser
+        }
         p.set(state)
-        if (state !== 'granted') throw err('NotAllowedError', 'Permission denied')
+        if (state !== 'granted') throw err('NotAllowedError', dismissed ? 'Permission dismissed' : 'Permission denied')
       }
       const tracks = [], fail = (e) => { for (const t of tracks) t.stop(); throw e }
       if (c.video) {

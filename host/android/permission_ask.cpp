@@ -23,6 +23,12 @@ bool activityBool(HostServices* svc, const char* method, const char* sig, const 
   e.env->DeleteLocalRef(cls);
   return r == JNI_TRUE;
 }
+// Is an XR session running (begun and not on its way out)? One that has ended gives its focus back to nobody.
+bool xrRunning(HostServices* svc) {
+  if (!svc->xr) return false;
+  const XrSessionState s = svc->xr->state();
+  return s == XR_SESSION_STATE_READY || s == XR_SESSION_STATE_SYNCHRONIZED || s == XR_SESSION_STATE_VISIBLE || s == XR_SESSION_STATE_FOCUSED;
+}
 // What a system dialog over the app takes away: the activity resumed, its window focused, the XR session FOCUSED.
 void signals(HostServices* svc, bool out[3]) {
   out[0] = svc->appResumed && *svc->appResumed;
@@ -56,6 +62,13 @@ namespace {
 // held back for the dialog before it to leave.
 struct Queue { std::deque<PermissionAsk*> waiting; PermissionAsk* active = nullptr; uint32_t timer = 0; double heldSince = -1; } g_queue;
 constexpr double kHoldMs = 5000;  // at most this long for the app to be resumed again before the next request
+constexpr double kNoDialogMs = 10000;     // a request that shows no dialog in this long shows none
+constexpr double kNoDialogFinalMs = 2000; // the same where the marker says none will come (they show within half a second)
+constexpr double kBackMs = 400;           // the app has to stay back this long for the dialog to count as gone
+constexpr double kAwayMaxMs = 120000;     // a dialog left unanswered this long is given up on
+// A dialog that is gone again within this long was not shown to anybody: for a permission refused for good, Android
+// (Horizon OS v210) starts its permission activity and finishes it at once, 0.1 to 0.3 s of lost focus on a Quest 3.
+constexpr double kSelfAnswerMs = 700;
 }  // namespace
 
 void PermissionAsk::request(std::function<void(bool)> done) {
@@ -85,10 +98,18 @@ void PermissionAsk::pump(HostServices* svc) {
   a->start();
 }
 
-void PermissionAsk::finish(bool ok) {
+void PermissionAsk::mark(bool on) {
+  const std::string path = svc_->filesDir + "/" + marker_;
+  if (on) { if (FILE* f = fopen(path.c_str(), "w")) fclose(f); } else remove(path.c_str());
+}
+
+void PermissionAsk::finish(Outcome o) {
   if (g_queue.active == this) g_queue.active = nullptr;
   queued_ = false;
-  if (!ok) deniedThisRun_ = true;
+  // Refused is 'denied' for the rest of this run; a dialog nobody answered leaves the state as it was ('prompt').
+  if (o == Outcome::Refused || o == Outcome::RefusedForGood) deniedThisRun_ = true;
+  if (o == Outcome::RefusedForGood) mark(true);
+  const bool ok = o == Outcome::Granted;
   std::vector<std::function<void(bool)>> waiters; waiters.swap(waiters_);
   HostServices* svc = svc_;
   for (auto& w : waiters) w(ok);  // one of them may ask again: the queue is free by now
@@ -96,45 +117,63 @@ void PermissionAsk::finish(bool ok) {
 }
 
 void PermissionAsk::start() {
-  if (granted()) { finish(true); return; }  // granted while it waited (by the request before it, or in the settings)
-  if (deniedBefore() && !rationale()) {
-    HOST_LOGW("%s: %s was denied for good; the system shows no dialog (allow it in the app's settings)", tag_, names().c_str());
-    finish(false); return;
-  }
+  if (granted()) { finish(Outcome::Granted); return; }  // granted while it waited (by the request before it, or in the settings)
+  // Asked whatever the marker says: where Android shows no dialog the request costs nothing, and where it shows
+  // one after all (the permission was reset in the settings) the marker was out of date.
+  watch_ = Watch{}; watch_.t0 = svc_->loop->now();
+  watch_.rationale0 = rationale(); watch_.final = deniedBefore() && !watch_.rationale0;
   std::vector<std::string> ask;
   for (const std::string& n : names_) if (!hasPermission(svc_->javaVm, svc_->activity, n.c_str())) ask.push_back(n);
   requestPermissions(svc_->javaVm, svc_->activity, ask);
-  watch_ = Watch{}; watch_.t0 = svc_->loop->now();
   signals(svc_, watch_.seen);
-  HOST_LOGI("%s: asked for %s (resumed %d, window focus %d, XR focused %d)", tag_, names().c_str(), watch_.seen[0], watch_.seen[1], watch_.seen[2]);
+  HOST_LOGI("%s: asked for %s (resumed %d, window focus %d, XR focused %d%s)", tag_, names().c_str(), watch_.seen[0], watch_.seen[1], watch_.seen[2],
+            watch_.final ? "; refused for good before, no dialog expected" : "");
   timer_ = svc_->loop->setTimer(100, true, [this] {
     const double now = svc_->loop->now();
     bool sig[3]; signals(svc_, sig);
+    // A session that ended since (the page left XR while the dialog was up) is not coming back into focus.
+    if (watch_.seen[2] && !sig[2] && !xrRunning(svc_)) watch_.seen[2] = false;
     bool away = false;
     for (int i = 0; i < 3; i++) if (watch_.seen[i] && !sig[i]) away = true;
     if (!away) for (int i = 0; i < 3; i++) watch_.seen[i] = watch_.seen[i] || sig[i];  // what the app has had since it asked
-    bool finished = false, ok = false;
+    bool finished = false; Outcome outcome = Outcome::Unanswered;
     if (granted()) {
       // Granted: the page carries on once the dialog has left the screen (a camera opens only in a resumed app),
       // or a second later where that never shows.
       if (watch_.grantedAt == 0) watch_.grantedAt = now;
-      if (!away || now - watch_.grantedAt >= 1000) finished = ok = true;
+      if (!away || now - watch_.grantedAt >= 1000) { finished = true; outcome = Outcome::Granted; }
     } else if (away) {
-      if (!watch_.away) HOST_LOGI("%s: permission dialog up (the page lost focus)", tag_);
+      if (!watch_.away) {
+        HOST_LOGI("%s: permission dialog up (the page lost focus)", tag_);
+        watch_.awayAt = now;
+      }
       watch_.away = true; watch_.backAt = 0;
+      // A dialog that stays, where the marker said none would: the permission was reset in the system's settings.
+      if (watch_.final && now - watch_.awayAt >= kSelfAnswerMs) { watch_.final = false; mark(false); HOST_LOGI("%s: a dialog after all: the permission was reset in the settings", tag_); }
+      if (now - watch_.awayAt > kAwayMaxMs) { HOST_LOGW("%s: the dialog was not answered in %.0f s; given up on", tag_, kAwayMaxMs / 1000); finished = true; }
     } else if (watch_.away) {
       if (watch_.backAt == 0) watch_.backAt = now;
-      else if (now - watch_.backAt >= 400) {
-        finished = true; ok = granted();
-        // This asker's own dialog (no other request is out while it is watched) was answered with no: remembered,
-        // so a later "denied for good" can be told from "never asked".
-        if (!ok) { if (FILE* f = fopen((svc_->filesDir + "/" + marker_).c_str(), "w")) fclose(f); }
+      else if (now - watch_.backAt >= kBackMs) {
+        // The dialog is gone without the grant. Android's rationale flag tells a "don't allow" from a dialog that
+        // was only dismissed, and one that answered itself is gone before anybody could have read it (see the header).
+        finished = true;
+        const bool after = rationale(), self = watch_.backAt - watch_.awayAt < kSelfAnswerMs;
+        outcome = after ? Outcome::Refused : (watch_.rationale0 || self) ? Outcome::RefusedForGood : Outcome::Unanswered;
+        HOST_LOGI("%s: the dialog went without a grant after %.1f s: %s", tag_, (watch_.backAt - watch_.awayAt) / 1000,
+                  after ? "refused" : watch_.rationale0 ? "refused for good" : self ? "refused for good (Android answered it itself)" : "not answered");
       }
-    } else if (now - watch_.t0 > 10000) { HOST_LOGW("%s: no permission dialog appeared in 10 s", tag_); finished = true; }
+    } else if (now - watch_.t0 > (watch_.final ? kNoDialogFinalMs : kNoDialogMs)) {
+      // No dialog: Android answered the request itself, as it does for a permission refused for good. Only where
+      // the app was in front to see one: with nothing to watch (it was paused all along) a dialog may be up unseen.
+      const bool inFront = watch_.seen[0] || watch_.seen[1] || watch_.seen[2];
+      if (!inFront) HOST_LOGW("%s: the app was not in front to see a dialog; not taken as an answer", tag_);
+      else if (!watch_.final) HOST_LOGW("%s: no permission dialog appeared in %.0f s; taken as refused for good", tag_, kNoDialogMs / 1000);
+      finished = true; outcome = inFront ? Outcome::RefusedForGood : Outcome::Unanswered;
+    }
     if (!finished) return;
     PermissionAsk* self = this;  // clearing the timer may free this closure, and its captured `this` with it
     self->svc_->loop->clearTimer(self->timer_); self->timer_ = 0;
-    self->finish(ok);
+    self->finish(outcome);
   });
 }
 
