@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The room's shared space (the WebXR `shared` reference space): merged into the Quest manifest only for a game
+     whose host.json says xr.sharedSpaces (android/app/build.gradle, Gradle property host.sharedSpaces). Sharing an
+     anchor with the other headsets needs the map-data permission (and Enhanced Spatial Services switched on by the
+     person, in the headset's settings); finding those headsets needs the colocation discovery permission. Both are
+     declared only for a game that asks, since the store asks what each declared permission is used for. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="com.oculus.permission.IMPORT_EXPORT_IOT_MAP_DATA"/>
+    <uses-permission android:name="com.oculus.permission.USE_COLOCATION_DISCOVERY_API"/>
+</manifest>

@@ -15,6 +15,9 @@ def hostSvg = project.hasProperty('host.svg') && project.property('host.svg') ==
 // Microphone capture (host.json media.microphone, WP-25): the native capture (CMake HOST_MICROPHONE) and RECORD_AUDIO
 // (src/microphone/AndroidManifest.xml, merged into whichever manifest the build uses), both only for a game that asks.
 def hostMicrophone = project.hasProperty('host.microphone') && project.property('host.microphone') == 'true'
+// The room's shared space (host.json xr.sharedSpaces): the permissions behind sharing an anchor and finding nearby
+// headsets (src/sharedspaces/AndroidManifest.xml), only for a game that asks. Not on the phone.
+def hostSharedSpaces = !hostPhone && project.hasProperty('host.sharedSpaces') && project.property('host.sharedSpaces') == 'true'
 // Intl: V8 with ICU (third_party/v8-intl) in the native library (host.json js.intl, WP-24).
 def hostIntl = project.hasProperty('host.intl') && project.property('host.intl') == 'true'
 // IndexedDB + Cache API over SQLite in the native library (host.json storage.indexedDB / storage.cache, WP-26).
@@ -44,4 +47,7 @@ android {
     androidResources { noCompress 'glb', 'ktx2', 'ogg', 'opus', 'webm', 'mp3', 'wasm', 'bin', 'js', 'json', 'png', 'ttf', 'txt' }
     sourceSets { main { jniLibs.srcDirs += ['../../third_party/v8/lib', '../../third_party/openxr/lib', 'build/host-jni']; if (!hostPhone && file('../../third_party/ovr_platform_sdk/Android/libs').exists()) jniLibs.srcDirs += ['../../third_party/ovr_platform_sdk/Android/libs']; if (hostPhone) { manifest.srcFile 'src/phone/AndroidManifest.xml'; res.srcDirs += ['src/phone/res'] } } }
 }
-androidComponents { onVariants(selector().all()) { variant -> if (hostMicrophone) variant.sources.manifests.addStaticManifestFile(file('src/microphone/AndroidManifest.xml').absolutePath) } }
+androidComponents { onVariants(selector().all()) { variant ->
+    if (hostMicrophone) variant.sources.manifests.addStaticManifestFile(file('src/microphone/AndroidManifest.xml').absolutePath)
+    if (hostSharedSpaces) variant.sources.manifests.addStaticManifestFile(file('src/sharedspaces/AndroidManifest.xml').absolutePath)
+} }

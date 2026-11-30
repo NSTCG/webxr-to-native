@@ -28,6 +28,13 @@ export const S = Object.freeze({
   VALID: 0, POS: 1, QUAT: 4,
 })
 
+// Anchor pose record: Float32Array((64 + 1) × 8), one block per anchor slot,
+// then one for the room's shared space; rewritten by native every frame.
+export const A = Object.freeze({
+  STRIDE: 8, MAX: 64, SHARED: 64,
+  VALID: 0, POS: 1, QUAT: 4,
+})
+
 // Input record: Float32Array(2 × 288); hand 0 left, 1 right.
 export const I = Object.freeze({
   STRIDE: 288,

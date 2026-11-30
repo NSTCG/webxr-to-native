@@ -13,8 +13,9 @@ and every event. Its host contract is `node_modules/iwer/lib/host/types.d.ts` an
 | `index.js` | `install(g)`: the IWER device and its `XRHostBackend`, `navigator.xr`, the frame and event wiring, the layer subclasses, `initiateRoomCapture` |
 | `input.js` | the native input record → IWER's per-hand `XRHostInputState` (controllers, hands, the vision gaze) |
 | `scene.js` | the native scene list and pose record → `NativePlane` / `NativeMesh` for `getPlanes` / `getMeshes` |
+| `anchors.js` | anchors, persistent anchors and the `shared` reference space over native's spatial anchors: the page-facing methods on IWER's classes, and the bridge that places their spaces every frame |
 | `layer-target.js` | the framebuffer behind an `XRWebGLLayer`, in place of IWER's: 4x multisampled, sRGB-correct, the host's depth texture |
-| `record.js` | the FIXED frame / input / scene record layouts native writes (`F`, `I`, `S`) |
+| `record.js` | the FIXED frame / input / scene / anchor record layouts native writes (`F`, `I`, `S`, `A`) |
 | `math.js` | mat4 helpers over typed arrays (scene poses) |
 
 `runtime/src/early.js` puts `EventTarget`, `Event` and `DOMException` on the global before any module body
@@ -26,6 +27,8 @@ after the whole bundle has evaluated. They are the same classes `install()` inst
 `__native.xr.onFrame(cb(frame, input))` (set once at install) calls, for the running session:
 
 1. the input record into IWER's host input (`input.js`; IWER reads it at the frame's start),
+   then every anchor's space and the shared space from the anchor pose record (`anchors.js`), so IWER sees this
+   frame's poses,
 2. while visible: the GL context's `__hostXrFrameStart()` (the GL queue's framebuffer bindings start the frame
    at 0) and `_reattachOpaque` (the projection layers' one `colorTexture` names this frame's image wherever the
    page attached it),
@@ -56,13 +59,16 @@ Steady frames allocate nothing on the host side; IWER's host path allocates abou
 - `getPlanes` / `getMeshes`: `scene.js`, refetched when `frame[39]` (the scene generation) changes, posed from
   `__native.xr.scenePoses()` every frame. A plane the runtime cannot locate in a frame keeps its last pose.
 - `invalidateDepth`: host.json `xr.invalidate` (default true). `reportError` → `__native.log` level 3.
+- `anchors`: not IWER's; the `AnchorBridge` of this install, which the methods `anchors.js` defines on IWER's
+  classes find through the session's backend.
 
 ## What the host narrows or adds
 
 - `navigator.xr`: `isSessionSupported` / `requestSession` answer from the native state at the time of the call:
   `immersive-vr` when `__native.xr.supported()`, `immersive-ar` only with `caps().passthrough`, no `inline`.
   Features: `viewer`, `local`, `local-floor`, `bounded-floor`, `layers`, `hand-tracking`, the three foveation
-  levels, and `plane-detection` / `mesh-detection` in `immersive-ar` with `caps().scene`. A required feature
+  levels, `plane-detection` / `mesh-detection` in `immersive-ar` with `caps().scene`, `anchors` with
+  `caps().anchors` and `shared` with `caps().shared` (both in either mode). A required feature
   outside that rejects with `NotSupportedError`; an optional one is dropped with a log line. A second session
   while one runs (or is held, below) rejects with `InvalidStateError`. `supportsSession` is the pre-1.0 shape.
 - A request made before the runtime's session has begun (`__native.xr.state()` neither running nor visible: the
@@ -83,6 +89,30 @@ Steady frames allocate nothing on the host side; IWER's host path allocates abou
   depth texture as `depthStencilTexture` (vision) and, with one view, one sub-image over the whole image.
 - `XRSession.prototype.initiateRoomCapture` (Meta's room setup) → `__native.xr.requestSceneCapture()`, resolved
   by the `'scenecapture'` event.
+- Anchors (`anchors.js`; host/xr/xr_anchors.h). IWER has `XRAnchor` and the session's anchor sets but emulates
+  what is behind them, and its host mode runs none of it, so these are defined on its classes here:
+  - `XRFrame.createAnchor(pose, space)` → `__native.xr.anchorCreate(pose in the base space)`. Native answers
+    later with an `'anchor'` event (operation id, then the slot, `-2` for done without one, `-1` for failed),
+    sent ahead of a frame's callback; the promise resolves then, with the anchor in `frame.trackedAnchors` and
+    posed. Rejects: `InvalidStateError` outside the frame or for a space that cannot be located,
+    `NotSupportedError` without the feature, `OperationError` when the runtime could not make it.
+  - An anchor's space hangs off the base space and is rewritten every frame from `__native.xr.anchorPoses()`
+    (`record.js` `A`). A slot the runtime cannot locate in a frame is untracked for it: `getPose` answers `null`
+    (a plane keeps its last pose; an anchor's pose is the whole point of it).
+  - `XRAnchor.delete()` → `anchorRelease(slot)`. `requestPersistentHandle()` → `anchorPersist(slot)`; the handle
+    is the anchor's UUID. `XRSession.persistentAnchors` → `anchorsPersisted()` (a frozen array, read each time).
+    `restorePersistentAnchor(uuid)` → `anchorRestore`: the anchor already loaded is answered as the same object,
+    a second request for one still loading rejects (`InvalidStateError`), one the room no longer has rejects
+    (`OperationError`). `deletePersistentAnchor(uuid)` → `anchorErase`, and deletes the anchor it is loaded as.
+  - The session's `end` rejects what is pending and calls `anchorsEnd()`: no anchor outlives its session; a saved
+    one is loaded again by its handle.
+- The `shared` reference space (`anchors.js`): `XRSession.requestReferenceSpace('shared')` answers an
+  `XRSharedReferenceSpace` (an `XRReferenceSpace` with `UUId`) when the session enabled `shared`. On the session's
+  first frame `__native.xr.sharedStart(the local-floor origin in the base space)` starts native's search. Until
+  the `'shared'` event the space is placed as `local-floor` is and `UUId` is `''`; after it the space follows the
+  last block of the anchor pose record and `UUId` is `sharedUuid()`. The event's argument says whether the origin
+  moved (the headset joined a space): then `reset` fires on the shared spaces and the offset spaces made from
+  them, before that frame's callbacks. A frame the anchor cannot be located in leaves the space where it was.
 - Input: controllers are Touch (`oculus-touch-v3`, the registry's fallback profiles); the trigger and grip press
   at 0.7 and let go at 0.6, as Quest Browser's. Hands take Quest Browser's gamepad layout (IWER): 0 the index
   pinch, 4 the menu gesture. The vision gaze pinch reaches the page as the right hand's tracked-pointer
@@ -95,7 +125,8 @@ Pages built for a browser see a browser's behaviour in each case:
 - `select` fires before `selectend`; a gamepad's `id` is `''`; a hand gamepad is `xr-standard` with 10 buttons.
 - A hand without a tracked wrist is not listed.
 - An inactive frame throws `InvalidStateError`.
-- `detectedPlanes` and `trackedAnchors` are empty sets, not `undefined`.
+- `detectedPlanes` and `trackedAnchors` are empty sets, not `undefined` (and `trackedAnchors` holds the session's
+  anchors where the runtime has them: Anchors above).
 
 Small differences from the WebXR IDL that are IWER's:
 - `frameRate` and `XRInputSource.hand` are `undefined` rather than `null`.

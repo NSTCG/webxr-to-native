@@ -32,6 +32,23 @@ export function fakeXr(over = {}) {
     sceneRefresh() { xr.refreshes++; return true },
     sceneEntities() { return xr.entities.map((e) => ({ ...e })) },
     scenePoses() { return xr.poses },
+
+    // anchors and the shared space (webxr-anchors.test.js): the fake hands out operation ids and records the
+    // calls; a test ends an operation with h.event('anchor', op, slot | -1 | -2) and writes xr.anchorRec
+    anchorCalls: [], anchorOp: 0, anchorUuids: {}, anchorsSaved: [], anchorRec: new Float32Array(65 * 8), anchorsEnded: 0,
+    anchorCreate(...pose) { xr.anchorCalls.push(['create', pose]); return ++xr.anchorOp },
+    anchorRelease(slot) { xr.anchorCalls.push(['release', slot]) },
+    anchorPersist(slot) { xr.anchorCalls.push(['persist', slot]); return ++xr.anchorOp },
+    anchorRestore(uuid) { xr.anchorCalls.push(['restore', uuid]); return ++xr.anchorOp },
+    anchorErase(uuid) { xr.anchorCalls.push(['erase', uuid]); return ++xr.anchorOp },
+    anchorUuid(slot) { return xr.anchorUuids[slot] ?? '' },
+    anchorsPersisted() { return xr.anchorsSaved.slice() },
+    anchorsEnd() { xr.anchorsEnded++ },
+    anchorPoses() { return xr.anchorRec },
+    sharedCalls: [], sharedId: '',
+    sharedStart(...pose) { xr.sharedCalls.push(['start', pose]); return true },
+    sharedStop() { xr.sharedCalls.push(['stop']) },
+    sharedUuid() { return xr.sharedId },
     ...over,
   }
   return xr
