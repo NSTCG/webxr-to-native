@@ -9,24 +9,29 @@
 // - XRWebGLLayer: 4x multisampled, sRGB-correct on the Quest compositor, the host's depth texture (layer-target.js)
 // - XRWebGLBinding: projection layers with the host's depth texture and one view (the Vision Pro)
 // - XRSession.initiateRoomCapture (Meta's room setup, XR_FB_scene_capture)
+// - anchors backed by the runtime's spatial anchors, Quest Browser's persistent anchors and its experimental
+//   `shared` reference space (anchors.js)
 // - the session modes and features a request may enable, from the native caps at the time of the request:
-//   immersive-ar only with passthrough, plane/mesh detection only in immersive-ar with scene understanding
+//   immersive-ar only with passthrough, plane/mesh detection only in immersive-ar with scene understanding,
+//   `anchors` and `shared` where the runtime has what is behind them
 // - the depth range (renderState.depthNear/depthFar) sent to native, offerSession held until the host's own
 //   affordance (xr.autoEnter, or the 'offer' event)
 import {
   XRDevice, metaQuest3, oculusTouchV3,
-  XRWebGLLayer as IwerXRWebGLLayer, XRHostWebGLBinding, XRSession, XRPlane, XRMesh,
+  XRWebGLLayer as IwerXRWebGLLayer, XRHostWebGLBinding, XRSession, XRPlane, XRMesh, XRAnchor,
   P_DEVICE, P_SESSION, P_WEBGL_LAYER, P_PROJECTION_LAYER, P_VIEWPORT,
 } from 'iwer/lib/host.js'
 import { F } from './record.js'
 import { InputBridge } from './input.js'
 import { SceneSource } from './scene.js'
+import { AnchorBridge, XRSharedReferenceSpace, installAnchors } from './anchors.js'
 import { installRenderModels } from './render-models.js'
 import { HostLayerTarget } from './layer-target.js'
 
 const BASE_FEATURES = ['viewer', 'local', 'local-floor', 'bounded-floor', 'layers', 'hand-tracking',
   'high-fixed-foveation-level', 'medium-fixed-foveation-level', 'low-fixed-foveation-level']  // Quest Browser: initial fixedFoveation
 const SCENE_FEATURES = ['plane-detection', 'mesh-detection']
+const ANCHOR_FEATURES = ['anchors', 'shared']  // caps().anchors / caps().shared
 const GL_DEPTH24_STENCIL8 = 0x88F0
 
 // A minimal DOMPointReadOnly where the global has none (IWER makes them; dom-lite installs the page's own).
@@ -63,6 +68,7 @@ export function install(g) {
   let captureWaiters = null
   let depthNear = NaN, depthFar = NaN
   const scene = nx ? new SceneSource(nx, log) : null
+  const anchors = nx ? new AnchorBridge(nx, log, DOMException) : null
 
   const wrapTexture = (name) => typeof g.__hostWrapTexture === 'function' ? g.__hostWrapTexture(name) : { __name: name }
   // The runtime's session state as native reports it; null where there is none (a test's fake without it).
@@ -136,6 +142,7 @@ export function install(g) {
     get invalidateDepth() { return config().invalidate !== false },
     getPlanes() { return scene ? scene.planes(sceneGen, frameId) : null },
     getMeshes() { return scene ? scene.meshes(sceneGen, frameId) : null },
+    anchors,  // anchors.js finds the session's bridge here
     reportError(error, source) { log(3, 'xr ' + source + ': ' + (error && error.stack || error)) },
   }
 
@@ -153,7 +160,7 @@ export function install(g) {
     name: 'webxr-host',
     controllerConfig,
     supportedSessionModes: ['immersive-vr', 'immersive-ar'],
-    supportedFeatures: BASE_FEATURES.concat(SCENE_FEATURES),
+    supportedFeatures: BASE_FEATURES.concat(SCENE_FEATURES, ANCHOR_FEATURES),
     supportedFrameRates: [],
     environmentBlendModes: { 'immersive-vr': 'opaque', 'immersive-ar': 'alpha-blend' },
   }, { host: backend })
@@ -223,6 +230,9 @@ export function install(g) {
   g.XRWebGLBinding = XRWebGLBinding
   g.XRPlane = XRPlane
   g.XRMesh = XRMesh
+  g.XRAnchor = XRAnchor
+  g.XRSharedReferenceSpace = XRSharedReferenceSpace
+  installAnchors(DOMException)
 
   // Meta's room setup (the mesh-detection module's initiateRoomCapture), where the system has XR_FB_scene_capture.
   Object.defineProperty(XRSession.prototype, 'initiateRoomCapture', {
@@ -244,6 +254,8 @@ export function install(g) {
   const featuresFor = (mode) => {
     const set = new Set(BASE_FEATURES)
     if (mode === 'immersive-ar' && caps().scene) for (let i = 0; i < SCENE_FEATURES.length; i++) set.add(SCENE_FEATURES[i])
+    if (caps().anchors) set.add('anchors')
+    if (caps().shared) set.add('shared')
     return set
   }
   const iwerRequest = system.requestSession.bind(system)
@@ -278,6 +290,7 @@ export function install(g) {
   function started(session) {
     active = session
     depthNear = NaN; depthFar = NaN
+    if (anchors) anchors.start(session)
     // Opened while the runtime's session is READY or SYNCHRONIZED, the session starts hidden: those frames carry no
     // valid views, and a page that places its scene from the first frame it is given (a game's menu) keeps that
     // garbage for good. The READY state change was published before this session existed, so the state now stands
@@ -291,6 +304,7 @@ export function install(g) {
       input.reset()
       if (scene) scene.clear()
       sceneGen = -1
+      if (anchors) anchors.end()
       captureDone()
       if (typeof g.__hostResumeFlatFrames === 'function') {
         try { g.__hostResumeFlatFrames() } catch (e) { log(3, '__hostResumeFlatFrames failed: ' + e) }
@@ -320,6 +334,7 @@ export function install(g) {
     hostFrame.frameRate = f[F.RATE]
     sceneGen = f[F.SCENE_GEN]
     try { input.write(rec) } catch (e) { log(3, 'xr input: ' + (e && e.stack || e)) }
+    if (anchors) { try { anchors.frame(f) } catch (e) { log(3, 'xr anchors: ' + (e && e.stack || e)) } }
     if (session.visibilityState !== 'hidden') {
       // the GL queue's framebuffer bindings start the XR frame at 0 (the host unbinds after the last submit)
       const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null
@@ -344,6 +359,8 @@ export function install(g) {
       return
     }
     if (type === 'scenecapture') { captureDone(); return }
+    if (type === 'anchor') { if (anchors && active !== null) anchors.onAnchor(a, b); return }
+    if (type === 'shared') { if (anchors && active !== null) anchors.onShared(a); return }
     if (type === 'state' && pendingPresent !== null && headsetReady()) { const p = pendingPresent; pendingPresent = null; p.open().then(p.resolve, p.reject) }
     if (active === null) return
     if (type === 'state') device.dispatchHostEvent({ type: 'visibilitychange', visible: a > 0.5, focused: b > 0.5 })

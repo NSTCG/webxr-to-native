@@ -155,7 +155,7 @@ if(NOT ANDROID AND NOT HOST_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/img/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/audio/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/store/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/platform/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/app/native_clear.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/net/assets.cpp ${CMAKE_CURRENT_SOURCE_DIR}/net/http_common.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/emu/host_emu.cpp ${CMAKE_CURRENT_SOURCE_DIR}/emu/emu_xr.cpp ${CMAKE_CURRENT_SOURCE_DIR}/emu/splash.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/emu/host_emu.cpp ${CMAKE_CURRENT_SOURCE_DIR}/emu/emu_xr.cpp ${CMAKE_CURRENT_SOURCE_DIR}/emu/emu_anchors.cpp ${CMAKE_CURRENT_SOURCE_DIR}/emu/splash.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/rtc/rtc_bind.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/camera/camera.cpp ${CMAKE_CURRENT_SOURCE_DIR}/camera/camera_bind.cpp)
   if(NOT HOST_CANVAS_TEXT)
@@ -307,10 +307,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND NOT HOST_TESTS)
   if(HOST_LINUX_XR)
     pkg_check_modules(OPENXR REQUIRED IMPORTED_TARGET openxr)
     set(LINUX_XR_SOURCES ${EMU_SOURCES})
-    list(FILTER LINUX_XR_SOURCES EXCLUDE REGEX "/emu/emu_xr\\.cpp$")
+    list(FILTER LINUX_XR_SOURCES EXCLUDE REGEX "/emu/emu_(xr|anchors)\\.cpp$")
     add_executable(webxrhost-linux-xr ${LINUX_XR_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/linux/main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/linux/xr_glue.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/emu/glfw_input.cpp ${CMAKE_CURRENT_SOURCE_DIR}/net/http_curl.cpp
-      ${CMAKE_CURRENT_SOURCE_DIR}/xr/openxr_device.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_input.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_scene.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_render_models.cpp)
+      ${CMAKE_CURRENT_SOURCE_DIR}/xr/openxr_device.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_input.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_scene.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_anchors.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_render_models.cpp)
     # The pinned OpenXR headers (third_party/openxr, 1.1.49) ahead of the distribution's; the loader is the system's.
     target_include_directories(webxrhost-linux-xr BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TP}/stb ${TP}/dr_libs ${TP}/openxr/include)
     get_target_property(_defs webxrhost-linux COMPILE_DEFINITIONS)
@@ -540,6 +540,10 @@ if(HOST_TESTS)
   add_executable(render_models_test tests/render_models_test.cpp xr/xr_render_models.cpp)
   target_include_directories(render_models_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_include_directories(render_models_test SYSTEM PRIVATE ${TP}/openxr/include)
+  # Spatial anchors, their saved list and the room's shared space over a fake OpenXR runtime.
+  add_executable(anchors_test tests/anchors_test.cpp xr/xr_anchors.cpp)
+  target_include_directories(anchors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(anchors_test SYSTEM PRIVATE ${TP}/openxr/include)
   # media.camera: the YUV conversion (NEON against the scalar arithmetic), the frame store and the test pattern.
   add_executable(camera_test tests/camera_test.cpp camera/camera.cpp core/loop.cpp)
   target_include_directories(camera_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

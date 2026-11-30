@@ -39,6 +39,9 @@ const microphone = cfg.media?.microphone === true
 // phone build: its camera hands over images turned by the sensor's mounting, which nothing here turns back yet.
 const camera = cfg.media?.camera === true && !phone
 if (cfg.media?.camera === true && phone) console.warn('pack: camera capture (host.json media.camera) is not built for the phone build; the page finds no camera')
+// The room's shared space (the WebXR `shared` reference space): host.json xr.sharedSpaces; its manifest permissions
+// (android/app/src/sharedspaces) only then. The host reads the same key to ask the runtime for the extensions.
+const sharedSpaces = cfg.xr?.sharedSpaces === true && !phone
 // Intl (WP-24): js.intl links V8 with ICU (third_party/v8-intl) in place of the stock Android V8, which has none.
 const intl = opt('--stage') ? cfg.js?.intl === true : ensureV8Intl(cfg)
 // IndexedDB + Cache API over SQLite (WP-26): only built into a game whose host.json storage asks for either.
@@ -189,11 +192,11 @@ if (cfg.steam?.lib) {
 // 3. gradle
 const task = release ? 'assembleRelease' : 'assembleDebug'
 const versionCode = app.versionCode ?? Math.floor(Date.now() / 60000) % 2000000000
-const gradleArgs = [task, `-Phost.package=${pkg}`, `-Phost.appName=${name}`, `-Phost.versionCode=${versionCode}`, `-Phost.versionName=${appVersion(cfg, cfgPath)}`, `-Phost.osSplash=${osSplash}`, `-Phost.formFactor=${phone ? 'phone' : 'quest'}`, `-Phost.orientation=${orientation}`, `-Phost.webrtc=${webrtc}`, `-Phost.canvasText=${canvasText}`, `-Phost.svg=${svg}`, `-Phost.microphone=${microphone}`, `-Phost.camera=${camera}`, `-Phost.intl=${intl}`, `-Phost.storage=${storage}`, '--console=plain', '-q']
+const gradleArgs = [task, `-Phost.package=${pkg}`, `-Phost.appName=${name}`, `-Phost.versionCode=${versionCode}`, `-Phost.versionName=${appVersion(cfg, cfgPath)}`, `-Phost.osSplash=${osSplash}`, `-Phost.formFactor=${phone ? 'phone' : 'quest'}`, `-Phost.orientation=${orientation}`, `-Phost.webrtc=${webrtc}`, `-Phost.canvasText=${canvasText}`, `-Phost.svg=${svg}`, `-Phost.microphone=${microphone}`, `-Phost.camera=${camera}`, `-Phost.sharedSpaces=${sharedSpaces}`, `-Phost.intl=${intl}`, `-Phost.storage=${storage}`, '--console=plain', '-q']
 const gradleBat = join(root, 'android/gradlew.bat')
 const gradle = process.platform === 'win32' && existsSync(gradleBat) ? gradleBat : existsSync(join(root, 'android/gradlew')) ? join(root, 'android/gradlew') : join(env.ANDROID_HOME ? dirname(dirname(env.ANDROID_HOME)) : root, 'sdk/gradle-8.9/bin/gradle')
 if (!existsSync(join(root, 'android/local.properties'))) writeFileSync(join(root, 'android/local.properties'), `sdk.dir=${(env.ANDROID_HOME ?? '').replace(/\\/g, '/')}\n`)
-console.log(`gradle ${task} package=${pkg}${phone ? ' (phone)' : ''}${webrtc ? ' +webrtc' : ''}${canvasText ? ' +canvasText' : ''}${svg ? ' +svg' : ''}${microphone ? ' +microphone' : ''}${camera ? ' +camera' : ''}${intl ? ' +intl' : ''}${storage ? ' +storage' : ''}`)
+console.log(`gradle ${task} package=${pkg}${phone ? ' (phone)' : ''}${webrtc ? ' +webrtc' : ''}${canvasText ? ' +canvasText' : ''}${svg ? ' +svg' : ''}${microphone ? ' +microphone' : ''}${camera ? ' +camera' : ''}${sharedSpaces ? ' +sharedSpaces' : ''}${intl ? ' +intl' : ''}${storage ? ' +storage' : ''}`)
 // gradlew.bat is the Windows entry. cmd splits on spaces, so quote those args (the app name).
 const gradleCmd = process.platform === 'win32' ? gradleArgs.map(a => /[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a) : gradleArgs
 const r = spawnSync(gradle, gradleCmd, { cwd: join(root, 'android'), env, stdio: 'inherit', shell: process.platform === 'win32' })

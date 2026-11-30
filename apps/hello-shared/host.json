@@ -1,0 +1,19 @@
+{
+  "app": {
+    "name": "hello-shared",
+    "package": "gg.dmnshd.webxrhost.helloshared"
+  },
+  "mode": "js",
+  "web": {
+    "origin": "https://app.local",
+    "query": ""
+  },
+  "xr": {
+    "autoEnter": false,
+    "sharedSpaces": true
+  },
+  "debug": {
+    "inspector": true,
+    "port": 9237
+  }
+}

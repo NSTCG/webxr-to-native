@@ -86,6 +86,7 @@ bool Host::start() {
 bool Host::startXrInstance() {
   if (xrInstance_) return true;
   xr_.setRenderModels(config_.at("xr").bo("renderModels", false));
+  xr_.setSharedSpaces(config_.at("xr").bo("sharedSpaces", false));
   if (!xr_.createInstance(app_)) return false;
   { const Json& x = config_.at("xr"); const Json& p = x.at("perf"); PerfConfig pc;
     std::string lvl = p.s("start", "sustained_high");

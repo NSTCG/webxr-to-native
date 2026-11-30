@@ -1,0 +1,18 @@
+{
+  "app": {
+    "name": "hello-persistent-anchors",
+    "package": "gg.dmnshd.webxrhost.hellopersistentanchors"
+  },
+  "mode": "js",
+  "web": {
+    "origin": "https://app.local",
+    "query": ""
+  },
+  "xr": {
+    "autoEnter": false
+  },
+  "debug": {
+    "inspector": true,
+    "port": 9236
+  }
+}
