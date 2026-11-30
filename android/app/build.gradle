@@ -18,6 +18,9 @@ def hostMicrophone = project.hasProperty('host.microphone') && project.property(
 // The room's shared space (host.json xr.sharedSpaces): the permissions behind sharing an anchor and finding nearby
 // headsets (src/sharedspaces/AndroidManifest.xml), only for a game that asks. Not on the phone.
 def hostSharedSpaces = !hostPhone && project.hasProperty('host.sharedSpaces') && project.property('host.sharedSpaces') == 'true'
+// Camera capture (host.json media.camera): the native capture (CMake HOST_CAMERA) and the headset camera permission
+// (src/camera/AndroidManifest.xml), both only for a game that asks.
+def hostCamera = project.hasProperty('host.camera') && project.property('host.camera') == 'true'
 // Intl: V8 with ICU (third_party/v8-intl) in the native library (host.json js.intl, WP-24).
 def hostIntl = project.hasProperty('host.intl') && project.property('host.intl') == 'true'
 // IndexedDB + Cache API over SQLite in the native library (host.json storage.indexedDB / storage.cache, WP-26).
@@ -35,7 +38,7 @@ android {
         versionName project.property('host.versionName')
         manifestPlaceholders = [appName: hostAppName, osSplash: hostOsSplash, orientation: hostOrientation]
         ndk { abiFilters 'arm64-v8a' }
-        externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared', '-DANDROID_PLATFORM=android-29', "-DHOST_PHONE=${hostPhone ? 'ON' : 'OFF'}", "-DHOST_WEBRTC=${hostWebrtc ? 'ON' : 'OFF'}", "-DHOST_CANVAS_TEXT=${hostCanvasText ? 'ON' : 'OFF'}", "-DHOST_SVG=${hostSvg ? 'ON' : 'OFF'}", "-DHOST_MICROPHONE=${hostMicrophone ? 'ON' : 'OFF'}", "-DHOST_V8_INTL=${hostIntl ? 'ON' : 'OFF'}", "-DHOST_STORAGE=${hostStorage ? 'ON' : 'OFF'}"; cppFlags '' } }
+        externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared', '-DANDROID_PLATFORM=android-29', "-DHOST_PHONE=${hostPhone ? 'ON' : 'OFF'}", "-DHOST_WEBRTC=${hostWebrtc ? 'ON' : 'OFF'}", "-DHOST_CANVAS_TEXT=${hostCanvasText ? 'ON' : 'OFF'}", "-DHOST_SVG=${hostSvg ? 'ON' : 'OFF'}", "-DHOST_MICROPHONE=${hostMicrophone ? 'ON' : 'OFF'}", "-DHOST_CAMERA=${hostCamera ? 'ON' : 'OFF'}", "-DHOST_V8_INTL=${hostIntl ? 'ON' : 'OFF'}", "-DHOST_STORAGE=${hostStorage ? 'ON' : 'OFF'}"; cppFlags '' } }
 
     }
     externalNativeBuild { cmake { path file('../../host/CMakeLists.txt'); version '3.22.1+' } }
@@ -49,5 +52,6 @@ android {
 }
 androidComponents { onVariants(selector().all()) { variant ->
     if (hostMicrophone) variant.sources.manifests.addStaticManifestFile(file('src/microphone/AndroidManifest.xml').absolutePath)
+    if (hostCamera) variant.sources.manifests.addStaticManifestFile(file('src/camera/AndroidManifest.xml').absolutePath)
     if (hostSharedSpaces) variant.sources.manifests.addStaticManifestFile(file('src/sharedspaces/AndroidManifest.xml').absolutePath)
 } }

@@ -3,6 +3,7 @@
 // (host.json media.microphone, host/microphone.cmake); a build without it has none of this file.
 //   platform                          'android' | 'mac' | 'linux' | 'none'
 //   permission() → 'granted' | 'denied' | 'prompt'
+//   mayAsk() → bool                   'denied' on an earlier run's record alone: request() is still worth one call
 //   request(cb(state))                asks where the platform asks (Android's runtime-permission dialog, macOS's
 //                                     TCC prompt); cb on the loop with the state after it
 //   devices() → [{ deviceId, groupId, label }]   the default input
@@ -16,16 +17,13 @@
 #include "js/natives.h"
 #include <cstdio>
 #include <cstring>
-#include <sys/stat.h>
 #include "core/log.h"
 #include "core/loop.h"
 #include "js/bind.h"
 #include "js/engine.h"
 #include "media/mic.h"
 #ifdef __ANDROID__
-#include "android/jni_env.h"
-#include "android/permissions.h"
-#include "xr/openxr_device.h"
+#include "android/permission_ask.h"
 #endif
 
 namespace host {
@@ -53,46 +51,22 @@ constexpr const char* kPlatform = "none";
 #endif
 
 #ifdef __ANDROID__
-// RECORD_AUDIO is a runtime permission: asked for when the page first calls getUserMedia (not at launch), through
-// Activity.requestPermissions. The dialog's answer never reaches a NativeActivity, so the request is watched from
-// a loop timer: granted as soon as checkSelfPermission says so; denied once the dialog has come and gone (the
-// activity's window lost and regained focus, or the XR session left FOCUSED and came back) without the grant.
-// Android answers at once, with no dialog, for a permission the person denied for good (asked before, and no
-// rationale to show): that is denied without waiting.
-constexpr const char* kRecordAudio = "android.permission.RECORD_AUDIO";
-bool deniedThisRun = false;
-std::string askedMarker() { return g_svc->filesDir + "/.mic-permission-asked"; }
-bool askedBefore() { struct stat st; return stat(askedMarker().c_str(), &st) == 0; }
-bool activityBool(const char* method, const char* sig, const char* arg = nullptr) {
-  if (!g_svc->javaVm || !g_svc->activity) return false;
-  JniEnv e(g_svc->javaVm); if (!e.env) return false;
-  jobject act = (jobject)g_svc->activity; jclass cls = e.env->GetObjectClass(act);
-  jmethodID m = e.env->GetMethodID(cls, method, sig); jboolean r = JNI_FALSE;
-  if (!m) e.env->ExceptionClear();
-  else if (arg) { jstring s = e.env->NewStringUTF(arg); r = e.env->CallBooleanMethod(act, m, s); e.env->DeleteLocalRef(s); }
-  else r = e.env->CallBooleanMethod(act, m);
-  if (e.env->ExceptionCheck()) { e.env->ExceptionClear(); r = JNI_FALSE; }
-  e.env->DeleteLocalRef(cls);
-  return r == JNI_TRUE;
-}
-bool granted() { return hasPermission(g_svc->javaVm, g_svc->activity, kRecordAudio); }
-bool windowFocused() { return activityBool("hasWindowFocus", "()Z"); }
-bool xrFocused() { return g_svc->xr && g_svc->xr->state() == XR_SESSION_STATE_FOCUSED; }
-const char* permissionState() {
-  if (granted()) return "granted";
-  if (deniedThisRun || (askedBefore() && !activityBool("shouldShowRequestPermissionRationale", "(Ljava/lang/String;)Z", kRecordAudio))) return "denied";
-  return "prompt";
-}
-struct Watch { double t0 = 0, backAt = 0; bool focus0 = false, xr0 = false, away = false; uint32_t timer = 0; } g_watch;
+// RECORD_AUDIO is a runtime permission: asked for when the page first calls getUserMedia (android/permission_ask.h).
+PermissionAsk g_ask("mic", {"android.permission.RECORD_AUDIO"}, ".mic-permission-asked");
+const char* permissionState() { return g_ask.state(); }
+bool deniedOnRecordOnly() { return g_ask.deniedOnRecordOnly(); }
 #elif defined(__APPLE__)
 const char* permissionState() { const int s = media::macMicAuthorization(); return s == 3 ? "granted" : s == 0 ? "prompt" : "denied"; }  // AVAuthorizationStatus
 #else
 const char* permissionState() { return "granted"; }  // PulseAudio has no permission of its own
 #endif
+#ifndef __ANDROID__
+bool deniedOnRecordOnly() { return false; }
+#endif
 
 void settle(bool ok) {
   g_requesting = false;
-  HOST_LOGI("mic: permission %s", ok ? "granted" : "denied");
+  HOST_LOGI("mic: permission request %s", ok ? "granted" : "not granted");
   std::vector<v8::Global<v8::Function>> waiters; waiters.swap(g_waiters);
   g_svc->engine->run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) {
     for (auto& w : waiters) { v8::Local<v8::Value> argv[1] = {bind::str(iso, ok ? "granted" : "denied")}; (void)w.Get(iso)->Call(ctx, ctx->Global(), 1, argv); }
@@ -102,30 +76,7 @@ void settle(bool ok) {
 
 void startRequest() {
 #ifdef __ANDROID__
-  if (granted()) { settle(true); return; }
-  if (askedBefore() && !activityBool("shouldShowRequestPermissionRationale", "(Ljava/lang/String;)Z", kRecordAudio)) {
-    HOST_LOGW("mic: RECORD_AUDIO was denied for good; the system shows no dialog (allow it in the app's settings)");
-    deniedThisRun = true; settle(false); return;
-  }
-  requestPermission(g_svc->javaVm, g_svc->activity, kRecordAudio);
-  if (FILE* f = fopen(askedMarker().c_str(), "w")) fclose(f);
-  g_watch = Watch{}; g_watch.t0 = g_svc->loop->now(); g_watch.focus0 = windowFocused(); g_watch.xr0 = xrFocused();
-  HOST_LOGI("mic: asked for RECORD_AUDIO (window focus %d, XR focused %d)", g_watch.focus0, g_watch.xr0);
-  g_watch.timer = g_svc->loop->setTimer(100, true, [] {
-    const double now = g_svc->loop->now();
-    bool done = false, ok = false;
-    if (granted()) { done = ok = true; }
-    else {
-      const bool away = (g_watch.focus0 && !windowFocused()) || (g_watch.xr0 && !xrFocused());
-      if (away) { if (!g_watch.away) HOST_LOGI("mic: permission dialog up (the page lost focus)"); g_watch.away = true; g_watch.backAt = 0; }
-      else if (g_watch.away) { if (g_watch.backAt == 0) g_watch.backAt = now; else if (now - g_watch.backAt >= 400) { done = true; ok = granted(); } }
-      if (!g_watch.away && now - g_watch.t0 > 10000) { HOST_LOGW("mic: no permission dialog appeared in 10 s"); done = true; }
-    }
-    if (!done) return;
-    g_svc->loop->clearTimer(g_watch.timer); g_watch.timer = 0;
-    if (!ok) deniedThisRun = true;
-    settle(ok);
-  });
+  g_ask.request([](bool ok) { settle(ok); });
 #elif defined(__APPLE__)
   if (media::macMicAuthorization() != 0) { settle(media::macMicAuthorization() == 3); return; }
   HOST_LOGI("mic: asking macOS for the microphone (the prompt names the app that started this process)");
@@ -137,6 +88,7 @@ void startRequest() {
 }
 
 void permission(const Args& a) { a.GetReturnValue().Set(bind::str(a.GetIsolate(), permissionState())); }
+void mayAsk(const Args& a) { a.GetReturnValue().Set(deniedOnRecordOnly()); }
 void request(const Args& a) {
   if (a.Length() < 1 || !a[0]->IsFunction()) { bind::throwType(a.GetIsolate(), "request(cb)"); return; }
   g_waiters.emplace_back(a.GetIsolate(), a[0].As<v8::Function>());
@@ -219,6 +171,9 @@ audio::LiveInput* captureInput(uint32_t id) { return id && id < kRemoteTrackBase
 
 void installMedia(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostServices& svc) {
   g_svc = &svc;
+#ifdef __ANDROID__
+  g_ask.init(&svc);
+#endif
   const double tone = svc.config ? svc.config->at("debug").n("micTone", 0) : 0;
   Mic::get().init(svc.loop, tone);
   if (tone > 0) HOST_LOGW("mic: debug.micTone: the capture delivers a %.0f Hz tone, not the microphone", tone);
@@ -232,7 +187,7 @@ void installMedia(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Host
   setAudioLiveInputs(&trackInput);  // __native.audio.setInput (installAudio runs after this)
   v8::Local<v8::Object> o = bind::obj(ctx, native, "media");
   bind::setStr(ctx, o, "platform", kPlatform);
-  bind::fn(ctx, o, "permission", permission); bind::fn(ctx, o, "request", request); bind::fn(ctx, o, "devices", devices);
+  bind::fn(ctx, o, "permission", permission); bind::fn(ctx, o, "mayAsk", mayAsk); bind::fn(ctx, o, "request", request); bind::fn(ctx, o, "devices", devices);
   bind::fn(ctx, o, "capabilities", capabilities); bind::fn(ctx, o, "open", open); bind::fn(ctx, o, "stop", stop); bind::fn(ctx, o, "release", release);
   bind::fn(ctx, o, "setEnabled", setEnabled); bind::fn(ctx, o, "onEvent", onEvent); bind::fn(ctx, o, "stats", stats);
   HOST_LOGI("media: microphone capture (%s), permission %s", kPlatform, permissionState());
