@@ -339,8 +339,8 @@ video.srcObject = stream; await video.play()
 - **Sleep.** When the headset sleeps the cameras close and the tracks fire `mute`; they open again, with `unmute`,
   when it wakes.
 
-`apps/hello-camera` checks all of this and then shows the picture; `apps/hello-camera/xr.json` shows it on a panel
-in an immersive session. `"debug": { "cameraPattern": true }` puts a generated test pattern in the cameras' place,
+`apps/hello-camera` checks all of this and then shows the picture on a panel in an immersive session, inside a
+border that is green when every check passed. `"debug": { "cameraPattern": true }` puts a generated test pattern in the cameras' place,
 on the headset and on the desktop hosts, which have no camera otherwise.
 
 ## Debugging

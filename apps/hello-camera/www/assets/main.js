@@ -14,9 +14,10 @@
 // 11. a second getUserMedia and a clone share the open camera; a constraint it cannot meet is refused
 // 12. where there are two cameras (a headset's left and right), both run at once
 // 13. stop() ends the tracks; the last one closes the camera
-// Then the camera's picture fills the canvas, live. The border is green when all pass, red otherwise; the log ends
-// with "hello-camera: PASS n/n" (or FAIL) and READY. xr.json (the page's query is "?xr") then enters an immersive
-// session and shows the picture on a panel in front of the wearer, logging the camera's rate inside the session.
+// Then the camera's picture, live, inside a border that is green when all pass and red otherwise; the log ends with
+// "hello-camera: PASS n/n" (or FAIL) and READY. Where the host has an immersive session (a headset, which shows
+// nothing of a page outside one) the page enters it and puts the picture on a panel in front of the wearer, logging
+// the camera's rate inside the session ("XR READY"); elsewhere, or with "?flat" as the page's query, it fills the canvas.
 const log = (m) => console.log('hello-camera: ' + m)
 const results = []
 const check = (name, ok, detail = '') => { results.push(!!ok); log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ' (' + detail + ')' : ''}`) }
@@ -58,7 +59,18 @@ function upload(v) {
   uploadMs += performance.now() - t0; uploads++
 }
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
-function drawQuad(m) { gl.useProgram(prog); gl.bindVertexArray(vao); gl.uniformMatrix4fv(uM, false, m); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4) }
+function drawQuad(m, t = tex) { gl.useProgram(prog); gl.bindVertexArray(vao); gl.uniformMatrix4fv(uM, false, m); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, t); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4) }
+// One pixel of the border's colour (the immersive session's panel has no canvas behind it to clear).
+const borderTex = gl.createTexture(); let borderState = ''
+function border() {
+  if (borderState !== state) {
+    borderState = state
+    const c = state === 'pass' ? [26, 179, 51, 255] : state === 'fail' ? [204, 26, 51, 255] : [38, 38, 46, 255]
+    gl.bindTexture(gl.TEXTURE_2D, borderTex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(c))
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+  }
+  return borderTex
+}
 let inXr = false
 function paint() {
   if (!inXr) {
@@ -191,7 +203,7 @@ async function run() {
   shown = null; v.srcObject = null
 }
 
-// ---- xr.json: the picture on a panel in an immersive session -------------------------------------------------
+// ---- on a headset: the picture on a panel in an immersive session ---------------------------------------------
 function mul(a, b) { const o = new Float32Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3]; return o }
 async function immersive(v) {
   const mode = (await navigator.xr.isSessionSupported('immersive-ar')) ? 'immersive-ar' : 'immersive-vr'
@@ -204,6 +216,7 @@ async function immersive(v) {
   log(`xr: ${mode} session`)
   // a panel 1 m wide, 1.5 m in front, at the camera's aspect ratio
   const a = v.videoWidth / v.videoHeight, model = new Float32Array([0.5, 0, 0, 0, 0, 0.5 / a, 0, 0, 0, 0, 1, 0, 0, 0, -1.5, 1])
+  const frameModel = new Float32Array([0.53, 0, 0, 0, 0, 0.5 / a + 0.03, 0, 0, 0, 0, 1, 0, 0, 0, -1.5, 1])  // the border, 3 cm wider all round
   let displayFrames = 0, last = performance.now(), lastTex = texFrames, reports = 0
   const frame = (t, f) => {
     session.requestAnimationFrame(frame)
@@ -214,7 +227,9 @@ async function immersive(v) {
     gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
     for (const view of pose.views) {
       const vp = layer.getViewport(view); gl.viewport(vp.x, vp.y, vp.width, vp.height)
-      if (uploads) drawQuad(mul(mul(view.projectionMatrix, view.transform.inverse.matrix), model))
+      const vpm = mul(view.projectionMatrix, view.transform.inverse.matrix)
+      drawQuad(mul(vpm, frameModel), border())
+      if (uploads) drawQuad(mul(vpm, model))
     }
     displayFrames++
     const now = performance.now()
@@ -243,5 +258,6 @@ try {
   shown = v
   log(`live: ${set.width}x${set.height} at ${set.frameRate} fps`)
   setInterval(() => { if (!inXr && uploads) { log(`live: upload ${(uploadMs / uploads).toFixed(2)} ms a frame over ${uploads} frames`); uploadMs = 0; uploads = 0 } }, 5000)
-  if (location.search.includes('xr') && navigator.xr) await immersive(v)
+  const flat = location.search.includes('flat') || !navigator.xr || !((await navigator.xr.isSessionSupported('immersive-ar')) || (await navigator.xr.isSessionSupported('immersive-vr')))
+  if (!flat) await immersive(v)
 } catch (e) { log(`live: ${e?.name}: ${e?.message ?? e}`) }
