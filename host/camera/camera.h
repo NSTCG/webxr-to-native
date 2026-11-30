@@ -35,6 +35,24 @@ struct Format { int width = 0, height = 0, fps = 0; };
 struct TrackInfo { uint32_t id = 0; std::string deviceId, label, facing; Format format; bool muted = false; };
 struct FrameInfo { uint32_t seq = 0; int width = 0, height = 0; double timeMs = 0; };
 
+// Thins a camera's images to a slower rate by their timestamps. A target time moves on by one frame's interval
+// with every image taken, so a rate that does not divide the camera's comes out right over time: 20 from a camera
+// at 30 is two images of every three, 24 is four of every five. (Passing over whatever came too soon after the last
+// image taken can only halve, third, ... the camera's rate.)
+struct RateLimit {
+  int64_t intervalNs = 0, nextNs = 0; bool started = false;
+  void set(int fps) { intervalNs = fps > 0 ? 1000000000ll / fps : 0; started = false; }  // 0: every image is taken
+  bool take(int64_t tsNs) {
+    if (intervalNs <= 0) return true;
+    if (!started) { started = true; nextNs = tsNs + intervalNs; return true; }
+    // An eighth of an interval of slack: timestamps wobble, and an image a hair early is the one that was due.
+    if (tsNs + intervalNs / 8 < nextNs) return false;
+    nextNs += intervalNs;
+    if (nextNs <= tsNs) nextNs = tsNs + intervalNs;  // the camera stalled: no run of images to catch up
+    return true;
+  }
+};
+
 // The newest frame: written by the capture thread (begin, fill, publish), copied out by the host thread.
 class FrameStore {
  public:

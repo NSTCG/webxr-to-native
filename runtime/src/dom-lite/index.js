@@ -254,6 +254,10 @@ function canPlayType(type) {
   return want.length && want.every(c => codecs.includes(c)) ? 'probably' : ''
 }
 export class HTMLMediaElement extends HTMLElement { constructor(t) { super(t); this.src = ''; this.currentTime = 0; this.duration = NaN; this.paused = true; this.muted = false; this.volume = 1; this.loop = false; this.autoplay = false; this.playsInline = true; this.crossOrigin = null; this.readyState = 0; this.networkState = 0; this.videoWidth = 0; this.videoHeight = 0; this.preload = 'auto' } canPlayType(t) { return canPlayType(t) } play() { const e = new DOMException('media not supported in webxr-host', 'NotSupportedError'); return Promise.reject(e) } pause() {} load() {} addTextTrack() { return null } }
+// readyState's values, on the class and on every element (video.readyState >= video.HAVE_CURRENT_DATA).
+for (const [k, v] of Object.entries({ HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 })) {
+  Object.defineProperty(HTMLMediaElement, k, { value: v, enumerable: true }); Object.defineProperty(HTMLMediaElement.prototype, k, { value: v, enumerable: true })
+}
 export class HTMLVideoElement extends HTMLMediaElement { constructor() { super('video'); this.width = 0; this.height = 0 } requestVideoFrameCallback() { return 0 } cancelVideoFrameCallback() {} getVideoPlaybackQuality() { return { droppedVideoFrames: 0, totalVideoFrames: 0 } } }
 export class HTMLAudioElement extends HTMLMediaElement { constructor() { super('audio') } }
 export class HTMLIFrameElement extends HTMLElement { constructor() { super('iframe'); this.src = ''; this.contentWindow = null; this.contentDocument = null } }

@@ -91,6 +91,25 @@ static void testPattern() {
   assert(nearestSize({}, 640, 480).w == 0);
 }
 
+// Images at `source` a second for ten seconds, their timestamps wobbling by up to a millisecond: how many a second
+// the limiter lets through for `want`.
+static double limited(int source, int want) {
+  RateLimit l; l.set(want); srand(7);
+  int taken = 0; const int n = source * 10;
+  for (int i = 0; i < n; i++) if (l.take((int64_t)i * 1000000000ll / source + (rand() % 2000000 - 1000000))) taken++;
+  return taken / 10.0;
+}
+static void testRate() {
+  RateLimit off; assert(off.take(0) && off.take(1) && off.take(2));  // not set: every image
+  for (auto [source, want] : std::vector<std::pair<int, int>>{{30, 20}, {30, 24}, {30, 15}, {30, 10}, {30, 29}, {30, 1}, {60, 30}, {60, 50}, {60, 24}, {60, 59}}) {
+    const double got = limited(source, want);
+    if (std::abs(got - want) > 0.5) { fprintf(stderr, "rate: %d from %d came out at %.1f\n", want, source, got); abort(); }
+  }
+  // a stall is not made up for with a burst
+  RateLimit l; l.set(10);
+  assert(l.take(0) && !l.take(33000000) && l.take(5000000000ll) && !l.take(5033000000ll) && l.take(5100000000ll));
+}
+
 // Runs the loop until `done` or `ms` passed.
 template <class F> static bool pump(Loop& loop, int ms, F done) {
   const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
@@ -174,6 +193,7 @@ int main() {
          " (scalar only)"
 #endif
   );
+  testRate(); printf("rate limit: ok\n");
   testStore(); printf("frame store: ok\n");
   testPattern(); printf("pattern: ok\n");
   testCamera(); printf("camera: ok\n");

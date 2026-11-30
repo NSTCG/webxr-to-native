@@ -807,6 +807,7 @@ export class WebGL2RenderingContext {
   texImage3D(target, level, internalformat, w, h, d, border, format, type, pixels, srcOffset) {
     this._ensureCurrent()
     if (isImageSource(pixels)) {
+      pixels = frameSource(pixels); if (pixels === null) return  // a <video> with no frame yet uploads nothing
       const u = prepareImageUpload(this._pixel, pixels, format, type, this._scratch, (m) => this._warn(m))
       if (!u) throw new TypeError('texImage3D: the image source carries no pixels')
       this._ensureCurrent()
@@ -817,6 +818,7 @@ export class WebGL2RenderingContext {
   texSubImage3D(target, level, xo, yo, zo, w, h, d, format, type, pixels, srcOffset) {
     this._ensureCurrent()
     if (isImageSource(pixels)) {
+      pixels = frameSource(pixels); if (pixels === null) return
       const u = prepareImageUpload(this._pixel, pixels, format, type, this._scratch, (m) => this._warn(m))
       if (!u) throw new TypeError('texSubImage3D: the image source carries no pixels')
       return N.texSubImage3D(target, level, xo, yo, zo, w, h, d, u.format, u.type, u.data, 0)

@@ -115,6 +115,8 @@ export function install(g) {
     const eps = k === 'aspectRatio' ? 1e-3 : 0
     return !((p.exact !== undefined && Math.abs(v - p.exact) > eps) || (p.min !== undefined && v < p.min - eps) || (p.max !== undefined && v > p.max + eps))
   }
+  // A camera runs at a whole number of frames a second (NTSC's 29.97 is 30 here).
+  const wholeRate = (r) => Math.round(Number(r))
   const VIDEO_KEYS = ['deviceId', 'groupId', 'facingMode', 'resizeMode', 'width', 'height', 'aspectRatio', 'frameRate']
   // The spec's fitness distance of a setting from the ideal values: 0 is a perfect fit.
   function videoDistance(c, d, w, h) {
@@ -152,14 +154,16 @@ export function install(g) {
     if (!(rate > 0)) rate = VIDEO_DEFAULT.frameRate
     if (p.max !== undefined && rate > p.max) rate = p.max
     if (p.min !== undefined && rate < p.min) rate = p.min
-    return { device: best.d, width: best.w, height: best.h, frameRate: Math.max(1, Math.min(Math.round(rate), best.d.maxFrameRate)) }
+    return { device: best.d, width: best.w, height: best.h, frameRate: Math.max(1, Math.min(wholeRate(rate), best.d.maxFrameRate)) }
   }
   // An open camera keeps its size and rate: the first requirement of `c` that what is open does not meet, or null.
   function videoUnmet(c, info) {
     const d = { deviceId: info.deviceId, groupId: info.groupId, facingMode: info.facingMode, maxFrameRate: info.frameRate, first: true }
     for (const k of VIDEO_KEYS) {
       if (c[k] === undefined) continue
-      if (k === 'frameRate') { const p = parse(c[k]); if ((p.exact !== undefined && p.exact !== info.frameRate) || (p.min !== undefined && p.min > info.frameRate) || (p.max !== undefined && p.max < info.frameRate)) return k; continue }
+      // against the whole rate the camera runs at, each bound rounded as videoPlan rounds what it opens with
+      // ({ exact: 29.97 } is a camera at 30)
+      if (k === 'frameRate') { const p = parse(c[k]); if ((p.exact !== undefined && wholeRate(p.exact) !== info.frameRate) || (p.min !== undefined && wholeRate(p.min) > info.frameRate) || (p.max !== undefined && wholeRate(p.max) < info.frameRate)) return k; continue }
       if (!videoMeets(k, c[k], d, info.width, info.height)) return k
     }
     return null
@@ -225,8 +229,11 @@ export function install(g) {
     _end(fire) {
       if (this._state === 'ended') return
       this._state = 'ended'; live.delete(this)
-      if (this._video) { if (this._nid) { C.stop(this._nid); if (reg) reg.register(this, 'v' + this._nid) } }
-      else if (this._nid && !this._remote) { N.stop(this._nid); if (reg) reg.register(this, this._nid) }
+      // Out of the id map: nothing native speaks of an ended track again, and the map would otherwise hold it, and a
+      // camera track's frame buffer (4.9 MB at 1280x960), for as long as the page runs. Once the page lets go of
+      // it too, the registry forgets its native id.
+      if (this._video) { if (this._nid) { C.stop(this._nid); byIdV.delete(this._nid); if (reg) reg.register(this, 'v' + this._nid) } }
+      else if (this._nid && !this._remote) { N.stop(this._nid); byId.delete(this._nid); if (reg) reg.register(this, this._nid) }
       if (fire) this.dispatchEvent(new Event('ended'))
       for (const s of this._streams) s._trackEnded()
     }

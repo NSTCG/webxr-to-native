@@ -298,3 +298,89 @@ test('with the microphone too: one getUserMedia for both, audio track first; a r
   // an audio-only call never touches the camera
   const before = C.calls.length; await md.getUserMedia({ audio: true }); assert.equal(C.calls.length, before)
 })
+
+test('readyState constants are on HTMLMediaElement and its elements', async () => {
+  const { g, C } = sandbox({ perm: 'granted' })
+  assert.deepEqual([g.HTMLMediaElement.HAVE_NOTHING, g.HTMLMediaElement.HAVE_METADATA, g.HTMLMediaElement.HAVE_CURRENT_DATA, g.HTMLMediaElement.HAVE_FUTURE_DATA, g.HTMLMediaElement.HAVE_ENOUGH_DATA], [0, 1, 2, 3, 4])
+  const v = g.document.createElement('video'), a = g.document.createElement('audio')
+  assert.equal(v.HAVE_CURRENT_DATA, 2); assert.equal(a.HAVE_ENOUGH_DATA, 4); assert.equal(g.HTMLVideoElement.HAVE_CURRENT_DATA, 2)
+  // the check pages make before drawing a frame
+  assert.equal(v.readyState >= v.HAVE_CURRENT_DATA, false)
+  v.srcObject = await g.navigator.mediaDevices.getUserMedia({ video: true }); v.play(); C.push('50', 1); await tick()
+  assert.equal(v.readyState >= v.HAVE_CURRENT_DATA, true)
+})
+
+test('a paused <video> given another stream does not keep the first one\'s frame', async () => {
+  const { g, C } = sandbox({ perm: 'granted' })
+  const md = g.navigator.mediaDevices
+  const left = await md.getUserMedia({ video: { deviceId: { exact: '50' } } }), right = await md.getUserMedia({ video: { deviceId: { exact: '51' } } })
+  const v = g.document.createElement('video'); v.srcObject = left; v.play(); C.push('50', 11); await tick()
+  v.pause(); assert.equal(v.__frameSource().__rgba[4], 11)
+  v.srcObject = right
+  assert.equal(v.__frameSource(), null, 'the other camera has delivered nothing yet')
+  await assert.rejects(g.createImageBitmap(v), (e) => e.name === 'InvalidStateError')
+  C.push('51', 22); await tick()
+  assert.equal(v.paused, true); assert.equal(v.__frameSource().__rgba[4], 22)
+})
+
+test('fractional frame rates: a camera runs at the whole rate nearest, and the requirement is held against that', async () => {
+  const { g, C } = sandbox({ perm: 'granted' })
+  const md = g.navigator.mediaDevices
+  const rate = async (frameRate) => { const s = await md.getUserMedia({ video: { frameRate } }); const r = s.getVideoTracks()[0].getSettings().frameRate; s.getTracks()[0].stop(); return r }
+  assert.equal(await rate({ exact: 29.97 }), 30)
+  assert.equal(await rate({ max: 29.97 }), 30)
+  assert.equal(await rate({ min: 29.97 }), 30)
+  assert.equal(await rate({ exact: 23.976 }), 24)
+  assert.equal(await rate({ max: 14.4 }), 14)
+  assert.equal(await rate(59.94), 60)
+  // an open camera at 30 meets { exact: 29.97 } too, and a track's applyConstraints agrees
+  const first = (await md.getUserMedia({ video: true })).getVideoTracks()[0]
+  const second = (await md.getUserMedia({ video: { frameRate: { exact: 29.97 } } })).getVideoTracks()[0]
+  assert.equal(second.getSettings().frameRate, 30)
+  await first.applyConstraints({ frameRate: { exact: 29.97 } })
+  await assert.rejects(first.applyConstraints({ frameRate: { exact: 25 } }), (e) => e.constraint === 'frameRate')
+  await assert.rejects(md.getUserMedia({ video: { frameRate: { min: 30.6 } } }), (e) => e.name === 'OverconstrainedError' && e.constraint === 'frameRate')
+  first.stop(); second.stop(); assert.equal(C.opened.size, 0)
+})
+
+test('texImage3D and texSubImage3D take a <video>\'s frame', async () => {
+  const { g, C, gl } = sandbox({ perm: 'granted' })
+  const v = g.document.createElement('video'); v.srcObject = await g.navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240 } }); v.play()
+  const ctx = g.__hostCreateWebGLContext({ width: 8, height: 8 }, {})
+  const count = (name) => gl.calls.filter((c) => c[0] === name).length
+  // no frame yet: nothing uploaded, nothing thrown
+  ctx.texImage3D(ctx.TEXTURE_2D_ARRAY, 0, ctx.RGBA8, 320, 240, 1, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, v)
+  ctx.texSubImage3D(ctx.TEXTURE_2D_ARRAY, 0, 0, 0, 0, 320, 240, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, v)
+  assert.equal(count('texImage3D'), 0); assert.equal(count('texSubImage3D'), 0)
+  C.push('50', 55, [9, 8, 7]); await tick()
+  ctx.texImage3D(ctx.TEXTURE_2D_ARRAY, 0, ctx.RGBA8, 320, 240, 1, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, v)
+  let c = last(gl, 'texImage3D'); const data = c.find((a) => a instanceof Uint8Array)
+  assert.equal(data.byteLength, 320 * 240 * 4); assert.deepEqual(Array.from(data.subarray(0, 8)), [9, 8, 7, 255, 55, 55, 55, 255])
+  ctx.texSubImage3D(ctx.TEXTURE_2D_ARRAY, 0, 0, 0, 0, 320, 240, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, v)
+  c = last(gl, 'texSubImage3D'); assert.deepEqual(Array.from(c.find((a) => a instanceof Uint8Array).subarray(0, 4)), [9, 8, 7, 255])
+})
+
+test('a stopped camera track is let go: once the page drops it, its native id is released', async () => {
+  const v8 = await import('node:v8'), vm = await import('node:vm')
+  v8.setFlagsFromString('--expose-gc'); const gc = vm.runInNewContext('gc')
+  const { g, C } = sandbox({ perm: 'granted' })
+  // On and off, as a page with a camera toggle does. In a function of its own, so that nothing of a cycle (the
+  // stream, the track, the element) is left in this test's frame; it returns the track's native id.
+  const cycle = async (i) => {
+    const s = await g.navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 960 } })
+    const v = g.document.createElement('video'); v.srcObject = s; v.play(); C.push('50', i); await tick(1)
+    assert.equal(v.__frameSource().__rgba.byteLength, 1280 * 960 * 4)  // the track holds a 4.9 MB frame buffer now
+    const id = [...C.tracks.keys()].at(-1)
+    s.getTracks()[0].stop(); v.srcObject = null
+    return id
+  }
+  const ids = []
+  for (let i = 0; i < 4; i++) ids.push(await cycle(i))
+  const released = () => C.calls.filter((c) => c[0] === 'release').map((c) => c[1])
+  for (let i = 0; i < 40 && released().length < ids.length; i++) { gc(); await tick(25) }
+  assert.deepEqual(released().sort(), ids.slice().sort(), 'every ended track was collected and its id forgotten')
+  // a live track is not collected: it captures whether or not the page holds it
+  const liveId = await (async () => { await g.navigator.mediaDevices.getUserMedia({ video: true }); return [...C.tracks.keys()].at(-1) })()
+  for (let i = 0; i < 4; i++) { gc(); await tick(25) }
+  assert.equal(released().includes(liveId), false); assert.equal(C.opened.size, 1)
+})

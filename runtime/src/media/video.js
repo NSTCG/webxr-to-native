@@ -28,6 +28,7 @@ export function installVideoElement(g, { isCameraTrack }) {
       if (had) had._detach(this)
       for (const w of s.waiting.splice(0)) w.reject(abort())
       s.stream = v ?? null; s.track = null; s.ready = false; s.seq = 0; s.time = 0
+      s.held = null  // the frame a paused element held was the stream's before
       this.readyState = 0; this.videoWidth = 0; this.videoHeight = 0
       if (had) fire(this, 'emptied')
       const track = v && typeof v.getVideoTracks === 'function' ? v.getVideoTracks()[0] : null

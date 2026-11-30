@@ -10,6 +10,7 @@
 #include "xr/openxr_device.h"
 #include "app/native_clear.h"
 #include "android/display.h"
+#include "android/permission_ask.h"
 #include "js/engine.h"
 #include "js/gc.h"
 #include "js/inspector.h"
@@ -90,6 +91,8 @@ class Host {
   double lastFrameStart_ = 0, lastFrameEnd_ = 0;  // the slow-frame diagnostic's
   XrSessionState lastState_ = XR_SESSION_STATE_UNKNOWN;
   bool scenePermissionAsked_ = false;
+  // The scene permission's request, in the app's one queue of them (android/permission_ask.h).
+  PermissionAsk sceneAsk_{"scene", {"com.oculus.permission.USE_SCENE"}, ".scene-permission-asked"};
   // The Quest's page visibility (updateVisibility): hidden_ once the immersive session has been seen VISIBLE/FOCUSED
   // (xrSeenVisible_, per XR session) and left it, or while a flat app is paused.
   bool hidden_ = false, xrSeenVisible_ = false;

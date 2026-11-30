@@ -5,7 +5,8 @@ export function fakeNative(over = {}) {
   return {
     loop: {
       now: () => Date.now() - now0,
-      setTimer: (ms, repeat, cb) => { const id = nextId++; const h = repeat ? setInterval(cb, ms) : setTimeout(cb, ms); timers.set(id, { h, repeat }); return id },
+      // a one-shot timer is forgotten once it has fired, as the host's loop forgets it (its callback, and what that holds, with it)
+      setTimer: (ms, repeat, cb) => { const id = nextId++; const h = repeat ? setInterval(cb, ms) : setTimeout(() => { timers.delete(id); cb() }, ms); timers.set(id, { h, repeat }); return id },
       clearTimer: (id) => { const t = timers.get(id); if (t) { (t.repeat ? clearInterval : clearTimeout)(t.h); timers.delete(id) } },
       postTask: (cb) => setImmediate(cb), onFrame: () => {}, exit: () => {},
     },

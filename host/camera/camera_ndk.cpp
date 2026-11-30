@@ -128,12 +128,12 @@ class NdkSource : public Source {
   ACameraDevice_StateCallbacks devCb_{}; ACameraCaptureSession_stateCallbacks sessCb_{}; AImageReader_ImageListener listener_{};
   std::mutex mu_;        // the image callback against close()
   bool closing_ = false, first_ = true;
-  int64_t lastTs_ = 0, minIntervalNs_ = 0;
+  RateLimit limit_;      // a device that only runs faster than asked: its extra images are passed over
 };
 
 bool NdkSource::open(const DeviceInfo& dev, const Format& want, Format* actual, std::string* err) {
   close();
-  { std::lock_guard<std::mutex> g(mu_); closing_ = false; first_ = true; lastTs_ = 0; }
+  { std::lock_guard<std::mutex> g(mu_); closing_ = false; first_ = true; }
   failed.store(false);
   mgr_ = ACameraManager_create();
   if (!mgr_) { *err = "NotReadableError: no camera service"; return false; }
@@ -157,8 +157,9 @@ bool NdkSource::open(const DeviceInfo& dev, const Format& want, Format* actual, 
     else if (!reaches && !bestReaches && r.second > range.second) range = r;
   }
   const int fps = range.second > 0 && range.second < wantFps ? range.second : wantFps;
-  // A device that only runs faster delivers more than asked: the extra images are passed over (deliver).
-  minIntervalNs_ = range.second > fps ? (int64_t)(750000000ll / fps) : 0;
+  // A device that only runs faster delivers more than asked: the extra images are passed over (deliver), so that
+  // what the page gets is the rate its track reports.
+  limit_.set(range.second > fps ? fps : 0);
 
   media_status_t ms = AImageReader_new(size.w, size.h, AIMAGE_FORMAT_YUV_420_888, 3, &reader_);
   if (ms != AMEDIA_OK || !reader_) { reader_ = nullptr; return fail(err, "no image reader", (int)ms); }
@@ -212,7 +213,7 @@ void NdkSource::onImage(void* ctx, AImageReader* reader) {
 
 void NdkSource::deliver(AImage* img) {
   int64_t ts = 0; AImage_getTimestamp(img, &ts);
-  if (minIntervalNs_ && lastTs_ && ts - lastTs_ < minIntervalNs_) { dropped.fetch_add(1, std::memory_order_relaxed); return; }
+  if (!limit_.take(ts)) { dropped.fetch_add(1, std::memory_order_relaxed); return; }
   int32_t w = 0, h = 0, yStride = 0, uvStride = 0, uvStep = 0; int yLen = 0, uLen = 0, vLen = 0;
   uint8_t *y = nullptr, *u = nullptr, *v = nullptr;
   if (AImage_getWidth(img, &w) != AMEDIA_OK || AImage_getHeight(img, &h) != AMEDIA_OK || w <= 0 || h <= 0) return;
@@ -226,7 +227,6 @@ void NdkSource::deliver(AImage* img) {
     first_ = false; return;
   }
   if (first_) { first_ = false; HOST_LOGI("camera: first image %dx%d, row strides %d/%d, chroma step %d, timestamp %lld ns", w, h, yStride, uvStride, uvStep, (long long)ts); }
-  lastTs_ = ts;
   yuv420ToRgba(y, yStride, u, v, uvStride, uvStep, w, h, frames.begin(w, h));
   frames.publish(loop ? loop->now() : 0);
   if (onFrame) onFrame();

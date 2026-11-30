@@ -50,13 +50,14 @@ gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 
 const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex)
 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
 let texFrames = 0, uploadMs = 0, uploads = 0, texSeen = -1
+let texFilled = false  // the texture holds a frame (the counters above are reset with each report)
 // The <video>'s newest frame into the texture, once per camera frame (the frame callback counts them).
 function upload(v) {
   if (v.readyState < 2 || texSeen === texFrames) return
   texSeen = texFrames
   const t0 = performance.now()
   gl.bindTexture(gl.TEXTURE_2D, tex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v)
-  uploadMs += performance.now() - t0; uploads++
+  uploadMs += performance.now() - t0; uploads++; texFilled = true
 }
 const IDENTITY = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
 function drawQuad(m, t = tex) { gl.useProgram(prog); gl.bindVertexArray(vao); gl.uniformMatrix4fv(uM, false, m); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, t); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4) }
@@ -83,7 +84,7 @@ function paint() {
       // the picture inside a border, at its own aspect ratio
       const a = shown.videoWidth / shown.videoHeight, bw = w * 0.9, bh = h * 0.9, pw = Math.min(bw, bh * a), ph = pw / a
       gl.viewport(Math.round((w - pw) / 2), Math.round((h - ph) / 2), Math.round(pw), Math.round(ph))
-      if (uploads) drawQuad(IDENTITY)
+      if (texFilled) drawQuad(IDENTITY)
     }
   }
   requestAnimationFrame(paint)
@@ -200,7 +201,7 @@ async function run() {
   track.stop(); await sleep(200)
   const end = native()
   check('stop() ends the tracks and closes the camera', track.readyState === 'ended' && !stream.active && inactive === 1 && end.live === 0, `live ${end.live}, inactive events ${inactive}`)
-  shown = null; v.srcObject = null
+  shown = null; v.srcObject = null; texFilled = false
 }
 
 // ---- on a headset: the picture on a panel in an immersive session ---------------------------------------------
@@ -229,7 +230,7 @@ async function immersive(v) {
       const vp = layer.getViewport(view); gl.viewport(vp.x, vp.y, vp.width, vp.height)
       const vpm = mul(view.projectionMatrix, view.transform.inverse.matrix)
       drawQuad(mul(vpm, frameModel), border())
-      if (uploads) drawQuad(mul(vpm, model))
+      if (texFilled) drawQuad(mul(vpm, model))
     }
     displayFrames++
     const now = performance.now()
@@ -237,7 +238,7 @@ async function immersive(v) {
       const cam = (texFrames - lastTex) * 1000 / (now - last), disp = displayFrames * 1000 / (now - last)
       log(`xr: camera ${cam.toFixed(1)} fps, display ${disp.toFixed(1)} fps, upload ${(uploadMs / Math.max(1, uploads)).toFixed(2)} ms a frame`)
       if (++reports === 2) { const want = v.srcObject.getVideoTracks()[0].getSettings().frameRate; log(`${cam > want * 0.6 ? 'PASS' : 'FAIL'} frames keep coming in the XR session (${cam.toFixed(1)} fps of ${want})`); log('XR READY') }
-      displayFrames = 0; last = now; lastTex = texFrames; uploadMs = 0; uploads = 1
+      displayFrames = 0; last = now; lastTex = texFrames; uploadMs = 0; uploads = 0
     }
   }
   session.requestAnimationFrame(frame)

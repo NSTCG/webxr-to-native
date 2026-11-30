@@ -218,7 +218,9 @@ bool Host::xrBegin(const Json& opts, Json& out) {
   if (config_.at("xr").bo("srgbSwapchain", false)) { d.glFormat = 0x8C43; d.srgbView = true; }
   // Scene data is behind a runtime permission (Horizon OS v60+). The dialog's answer never reaches native code:
   // xrTick re-checks on the next FOCUSED and queries again.
-  if (d.scene && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission)) { scenePermissionAsked_ = true; requestPermission(svc_.javaVm, svc_.activity, kScenePermission); }
+  // Asked through the app's one queue of permission requests: made on its own while the page's getUserMedia is
+  // asking for the camera or the microphone, Android would cancel one of the two.
+  if (d.scene && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission)) { scenePermissionAsked_ = true; sceneAsk_.init(&svc_); sceneAsk_.request([](bool) {}); }
   if (!glq::sync("createSwapchain", [&] { return xr_.createSwapchain(d); })) return false;
   xrActive_ = true;
   double rate = opts.n("preferredRate", config_.at("xr").n("preferredRate", 0)); if (rate > 0) xr_.requestRefreshRate((float)rate);
