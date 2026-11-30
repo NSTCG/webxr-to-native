@@ -152,7 +152,6 @@ async function run() {
   check('permission and devices after', status.state === 'granted' && (before === 'granted' || changed === 1) && devAfter.length >= 1 && devAfter.every((d) => d.label !== '' && d.deviceId !== ''),
     `${status.state}, change events ${changed}, ${devAfter.map((d) => `"${d.label}"`).join(', ')}`)
   for (const d of devAfter) { const c = d.getCapabilities(); log(`  ${d.label}: ${c.width.min}-${c.width.max} x ${c.height.min}-${c.height.max}, up to ${c.frameRate.max} fps`) }
-  const opens = native().opens
 
   const t0 = performance.now(), v = await playing(stream)
   check('a <video> plays the stream', v.videoWidth === set.width && v.videoHeight === set.height && v.readyState === 4 && !v.paused, `${v.videoWidth}x${v.videoHeight}, first frame after ${Math.round(performance.now() - t0)} ms`)
@@ -180,6 +179,9 @@ async function run() {
   track.enabled = true; await sleep(100); const on = spread(grab2d(v))
   check('enabled = false is black', so.distinct === 1 && so.mean === 0 && at(off, 5, 5)[3] === 255 && on.distinct > 3, `off: mean ${so.mean}, on again: ${on.distinct} luma values`)
 
+  // Counted from here, not from the first open: the system may pause and resume the app once more as its permission
+  // dialog leaves, and the camera is opened again with the resume.
+  const opens = native().opens
   const second = await md.getUserMedia({ video: true }), copy = track.clone()
   let refused = ''
   try { const other = set.width === 320 ? 640 : 320; (await md.getUserMedia({ video: { deviceId: { exact: set.deviceId }, width: { exact: other } } })).getTracks().forEach((t) => t.stop()) } catch (e) { refused = e.name + ':' + e.constraint }

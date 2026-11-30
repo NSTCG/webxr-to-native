@@ -11,10 +11,17 @@
 //
 // What a dialog that went away without the grant meant is read off Android's rationale flag, which it raises after
 // a first "don't allow" and drops again after the second (or "don't ask again"), and which a dismissal leaves as it
-// was (Android 11+; taken to hold on Horizon OS):
+// was (Android 11+):
 //   not raised before, raised after     refused: 'denied' for this run; Android shows the dialog again another time
 //   raised before, not after            refused for good: remembered with the marker
 //   the same before and after           not answered (dismissed, the system menu, the headset taken off): 'prompt'
+// Horizon OS has its own rule (a person tapping, Quest 3, v210): its dialog asks whether to save the selection.
+// "Don't allow" alone raises the flag and leaves it raised however often it is tapped, and the dialog shows again
+// on every later request; "don't allow" with the selection saved is the refusal for good, from the first dialog on
+// (the flag never raised then). So on a headset "raised before and after" is read as refused, for this run, like
+// the first: it cannot be told from a dismissal, and of the two mistakes the dialog coming straight back after a
+// "don't allow" is the worse one. And a first dialog refused with the selection saved looks like one dismissed
+// (not raised before or after) until the next request, which Android then answers itself.
 // A permission refused for good gets no dialog to answer: Android answers the request itself. On Horizon OS that
 // still starts its permission activity, which finishes at once, so the app loses focus for a few tenths of a second.
 // A dialog gone that fast is "refused for good" too where the marker already said none would come, or when it

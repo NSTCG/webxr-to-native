@@ -158,15 +158,28 @@ void PermissionAsk::start() {
         const char* what = "not answered";
         if (!before && after) { outcome = Outcome::Refused; what = "refused"; }                        // the first "don't allow" raises the flag
         else if (before && !after) { outcome = Outcome::RefusedForGood; what = "refused for good"; }  // the second drops it
-        else if (before) what = "not answered (refused once before)";                                 // raised and still raised: dismissed
+        else if (before) {
+          // Raised and still raised. On Android that is a dismissal (a second "don't allow" would have dropped the
+          // flag). Horizon OS never drops it: a second and a third "don't allow" leave it up (Quest 3, v210, a
+          // person tapping), exactly as a dismissal does, and the dialog comes back with every request. There it is
+          // taken as the refusal it most likely is: a page that asks again must not put the dialog straight back in
+          // front of somebody who just said no. A dialog that was only dismissed costs the rest of this run.
+          if (svc_->formFactor != "phone") { outcome = Outcome::Refused; what = "refused again (or dismissed: Horizon OS does not tell)"; }
+          else what = "not answered (refused once before)";
+        }
         else if (blip) {
           // Never raised, and gone before anybody could have read it: Android answering for a permission refused for
           // good, if the marker said so, or if it happens twice running. Once, with no record, it may as well be a
           // real dialog the system closed as it opened (the headset coming off).
           if (watch_.final || ++blips_ >= 2) { outcome = Outcome::RefusedForGood; what = "refused for good (Android answered it itself)"; }
           else what = "not answered (gone at once: taken as an answer if it happens again)";
+        } else {
+          // Never raised, and a dialog that stayed: dismissed, or, on Horizon OS, "don't allow" with the selection
+          // saved, which makes the refusal final without ever raising the flag. The next request tells the two
+          // apart (Android answers that one itself), so this dialog counts as the first of the two "gone at once".
+          blips_ = 1;
         }
-        if (!blip) blips_ = 0;
+        if (outcome != Outcome::Unanswered) blips_ = 0;
         HOST_LOGI("%s: the dialog went without a grant after %.1f s: %s", tag_, (watch_.backAt - watch_.awayAt) / 1000, what);
       }
     } else if (now - watch_.t0 > (watch_.final ? kNoDialogFinalMs : kNoDialogMs)) {
