@@ -1,0 +1,21 @@
+{
+  "app": {
+    "name": "hello-camera",
+    "package": "gg.dmnshd.webxrhost.hellocamera"
+  },
+  "mode": "js",
+  "web": {
+    "origin": "https://app.local",
+    "query": "?xr"
+  },
+  "media": {
+    "camera": true
+  },
+  "xr": {
+    "autoEnter": false
+  },
+  "debug": {
+    "inspector": true,
+    "port": 9233
+  }
+}

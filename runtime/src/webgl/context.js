@@ -19,7 +19,7 @@ import { generatedMethods, setNative, N, FB, fbReset } from './methods.gen.js'
 import * as methods from './methods.gen.js'
 import { KIND_CLASS, WebGLUniformLocation, WebGLActiveInfo, WebGLShaderPrecisionFormat } from './objects.js'
 import { buildExtensionTable, EXTENSION_ALIASES } from './extensions.js'
-import { UploadScratch, isImageSource, isArrayBufferish, prepareTypedUpload, prepareImageUpload } from './pixels.js'
+import { UploadScratch, isImageSource, isArrayBufferish, frameSource, prepareTypedUpload, prepareImageUpload } from './pixels.js'
 import { rewriteDrawId, drawIdMode, std140Blocks, DRAW_ID_UNIFORM, DRAW_ID_ATTRIB } from './shader-rewrite.js'
 import { MultiDrawIndirect, DRAW_ID_LOC_ATTRIB } from './multidraw.js'
 import { usage } from './switch.js'
@@ -760,6 +760,7 @@ export class WebGL2RenderingContext {
     this._noteFormat(target, level, internalformat)
   }
   _texImage2DSource(target, level, internalformat, width, height, border, format, type, source, sizeFromSource) {
+    source = frameSource(source); if (source === null) return  // a <video> with no frame yet uploads nothing, as in a browser
     if (source.__gl && this._copyFromCanvas(source, target, level, internalformat, 0, 0, sizeFromSource ? source.width | 0 : width | 0, sizeFromSource ? source.height | 0 : height | 0, border | 0, format >>> 0, type >>> 0, true)) return
     const u = prepareImageUpload(this._pixel, source, format, type, this._scratch, (m) => this._warn(m))
     if (!u) throw new TypeError('texImage2D: the image source carries no pixels')
@@ -781,6 +782,7 @@ export class WebGL2RenderingContext {
     N.texSubImage2D(target, level, xo, yo, a4, a5, a6, a7, u.data, u.srcOffset)
   }
   _texSubImage2DSource(target, level, xo, yo, width, height, format, type, source, sizeFromSource) {
+    source = frameSource(source); if (source === null) return
     if (source.__gl && this._copyFromCanvas(source, target, level, 0, xo, yo, sizeFromSource ? source.width | 0 : width | 0, sizeFromSource ? source.height | 0 : height | 0, 0, format >>> 0, type >>> 0, false)) return
     const u = prepareImageUpload(this._pixel, source, format, type, this._scratch, (m) => this._warn(m))
     if (!u) throw new TypeError('texSubImage2D: the image source carries no pixels')

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Camera capture: merged into the Quest's manifest (src/main) only for a game whose host.json says media.camera
+     (android/app/build.gradle, Gradle property host.camera). HEADSET_CAMERA is Horizon OS's runtime permission for
+     the passthrough cameras (Quest 3 and 3S, v74+): the host asks for it when the page first calls getUserMedia with
+     video, not at launch. The feature is optional, so a headset without those cameras still installs the game; there
+     getUserMedia finds no camera. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="horizonos.permission.HEADSET_CAMERA"/>
+    <uses-feature android:name="android.hardware.camera2.any" android:required="false"/>
+</manifest>
