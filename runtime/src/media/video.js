@@ -55,8 +55,12 @@ export function installVideoElement(g, { isCameraTrack }) {
       if (!this.paused) { s.t0 = now(); fire(this, 'playing'); for (const w of s.waiting.splice(0)) w.resolve() }
     }
     else if (w !== this.videoWidth || h !== this.videoHeight) { this.videoWidth = w; this.videoHeight = h; fire(this, 'resize') }  // the camera changed its size
-    if (this.paused || !s.callbacks.size) { if (!this.paused) s.frames++; return }
-    s.frames++
+    // A frame is presented once: this runs for each of native's frame events and once off the srcObject setter,
+    // and the two can be about the same frame.
+    const n = t._seqNow()
+    if (this.paused || n === s.seq) return
+    s.seq = n; s.frames++
+    if (!s.callbacks.size) return
     const cbs = s.callbacks; s.callbacks = new Map()
     const ts = now(), meta = { presentationTime: ts, expectedDisplayTime: ts, width: w, height: h, mediaTime: this.currentTime, presentedFrames: s.frames, captureTime: ts }
     for (const cb of cbs.values()) { try { cb(ts, meta) } catch (e) { report(e) } }

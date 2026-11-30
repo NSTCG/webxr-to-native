@@ -1,5 +1,6 @@
 // media.camera: the YUV conversion (NEON against the scalar arithmetic it must equal), the frame store, the test
 // pattern and the device/track bookkeeping over the pattern source. No camera, no V8.
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -180,6 +181,121 @@ static void testCamera() {
   cam.onEvent = nullptr;
 }
 
+// A source the test drives: it opens (or refuses to), and the test delivers its frames and fails it.
+struct TestSource : Source {
+  static TestSource* last; static int opens; static bool refuse, failOnOpen;
+  static std::atomic<int> closeMs, closing, closed, openedWhileClosing;
+  bool open(const DeviceInfo&, const Format&, Format* actual, std::string* err) override {
+    opens++; last = this; failed.store(false);
+    if (closing.load() > 0) openedWhileClosing++;
+    if (refuse) { *err = "NotReadableError: refused"; return false; }
+    actual->width = 2; actual->height = 2; actual->fps = 30;
+    if (failOnOpen) failed.store(true);  // the system closes it again before it delivers anything
+    return true;
+  }
+  void close() override {
+    if (closeMs.load() <= 0) return;
+    closing++; std::this_thread::sleep_for(std::chrono::milliseconds(closeMs.load())); closing--; closed++;
+  }
+  void deliver() { memset(frames.begin(2, 2), 9, 16); frames.publish(0); }
+};
+TestSource* TestSource::last = nullptr; int TestSource::opens = 0; bool TestSource::refuse = false, TestSource::failOnOpen = false;
+std::atomic<int> TestSource::closeMs{0}, TestSource::closing{0}, TestSource::closed{0}, TestSource::openedWhileClosing{0};
+
+// A lost camera is back with its first frame, not with its open; attempts that deliver nothing end the tracks, and
+// so does a camera that keeps going away.
+static void testReopen() {
+  Loop loop; Camera& cam = Camera::get();
+  cam.init(&loop, true);
+  cam.sourceFactory = [] { return std::unique_ptr<Source>(new TestSource()); };
+  const Camera::Tuning stock = cam.tuning;
+  cam.tuning.retryMs = 20; cam.tuning.tickMs = 5; cam.tuning.firstFrameMs = 60;
+  std::vector<std::string> events;
+  cam.onEvent = [&](const char* kind, uint32_t) { events.push_back(kind); };
+  auto count = [&](const char* e) { int n = 0; for (auto& x : events) if (x == e) n++; return n; };
+  auto fresh = [&] { events.clear(); TestSource::opens = 0; TestSource::refuse = TestSource::failOnOpen = false; TrackInfo t; std::string err; const uint32_t id = cam.open("pattern", {}, &t, &err); assert(id); TestSource::last->deliver(); return id; };
+
+  // 1. each reopen opens and is closed again before a frame: five attempts, then ended; never unmuted in between
+  cam.tuning.retries = 5; cam.tuning.lossesPerWindow = 100;
+  uint32_t id = fresh();
+  TestSource::failOnOpen = true; TestSource::last->failed.store(true);
+  assert(pump(loop, 3000, [&] { return count("ended") == 1; }));
+  assert(count("mute") == 1 && count("unmute") == 0 && TestSource::opens == 1 + 5 && cam.live() == 0);
+  cam.release(id); loop.runOnce();
+
+  // 2. it opens and delivers nothing, without failing either: the same, after the wait for a first frame
+  id = fresh();
+  TestSource::last->failed.store(true);
+  assert(pump(loop, 5000, [&] { return count("ended") == 1; }));
+  assert(count("mute") == 1 && count("unmute") == 0 && TestSource::opens == 1 + 5);
+  cam.release(id); loop.runOnce();
+
+  // 3. it refuses to open: as before, five attempts
+  id = fresh();
+  TestSource::refuse = true; TestSource::last->failed.store(true);
+  assert(pump(loop, 3000, [&] { return count("ended") == 1; }));
+  assert(count("mute") == 1 && count("unmute") == 0 && TestSource::opens == 1 + 5);
+  cam.release(id); loop.runOnce();
+
+  // 4. one bad attempt, then a good one: unmuted with the frame, and the count starts over
+  id = fresh();
+  TestSource::failOnOpen = true; TestSource::last->failed.store(true);
+  assert(pump(loop, 2000, [&] { return TestSource::opens >= 3; }));  // the loss, then two attempts closed at once
+  TestSource::failOnOpen = false;
+  assert(pump(loop, 2000, [&] { return !TestSource::last->failed.load(); }));  // an attempt that stays open
+  loop.runOnce(); assert(count("unmute") == 0);                               // open, but nothing delivered yet
+  TestSource::last->deliver();
+  assert(pump(loop, 2000, [&] { return count("unmute") == 1; }) && count("mute") == 1 && count("ended") == 0);
+  const int opened = TestSource::opens;
+  TestSource::failOnOpen = true; TestSource::last->failed.store(true);       // lost again: five fresh attempts
+  assert(pump(loop, 3000, [&] { return count("ended") == 1; }) && TestSource::opens == opened + 5 && count("mute") == 2);
+  cam.release(id); loop.runOnce();
+
+  // 5. a camera that comes back and goes away again and again: more than three losses in the window end it
+  cam.tuning.lossesPerWindow = 3;
+  id = fresh();
+  for (int loss = 1; loss <= 4; loss++) {
+    TestSource::last->failed.store(true);
+    if (loss == 4) break;
+    assert(pump(loop, 2000, [&] { return count("mute") == loss && TestSource::opens == 1 + loss && !TestSource::last->failed.load(); }));
+    TestSource::last->deliver();
+    assert(pump(loop, 2000, [&] { return count("unmute") == loss; }));
+  }
+  assert(pump(loop, 2000, [&] { return count("ended") == 1; }));
+  assert(count("mute") == 4 && count("unmute") == 3 && cam.live() == 0);
+  cam.release(id); loop.runOnce();
+
+  // 6. paused and resumed: unmuted with the first frame after the resume, and a pause counts as no loss
+  cam.tuning.lossesPerWindow = 1;
+  id = fresh();
+  for (int i = 1; i <= 3; i++) {
+    cam.pause(); cam.resume();
+    assert(pump(loop, 2000, [&] { return TestSource::opens == 1 + i; }));
+    loop.runOnce(); assert(count("unmute") == i - 1);
+    TestSource::last->deliver();
+    assert(pump(loop, 2000, [&] { return count("unmute") == i; }));
+  }
+  assert(count("ended") == 0 && count("mute") == 3);
+  cam.release(id); loop.runOnce(); assert(loop.timerCount() == 0);
+
+  // 7. a camera that is slow to close: the last track's stop does not wait for it, an open of the same camera does
+  using clock = std::chrono::steady_clock;
+  auto ms = [](clock::time_point a) { return (int)std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - a).count(); };
+  id = fresh(); TestSource::closeMs = 300;
+  auto t0 = clock::now(); cam.stop(id);
+  assert(ms(t0) < 100 && cam.live() == 0 && cam.seq(id) == 0 && TestSource::closed == 0);  // back at once, the camera gone from here
+  TrackInfo t; std::string err;
+  const uint32_t again = cam.open("pattern", {}, &t, &err);
+  assert(again && TestSource::closed == 1 && TestSource::openedWhileClosing == 0 && ms(t0) >= 300);  // opened once the close was through
+  // ended by the camera itself (it could not be brought back): closed off the thread too
+  TestSource::last->deliver(); TestSource::refuse = true; TestSource::last->failed.store(true); events.clear();
+  assert(pump(loop, 3000, [&] { return count("ended") == 1; }));
+  cam.drain(); assert(TestSource::closed == 3 && TestSource::closing == 0);  // the loss's own close (it keeps the source), then the end's
+  cam.release(id); cam.release(again); loop.runOnce();
+  TestSource::closeMs = 0;
+  cam.sourceFactory = nullptr; cam.tuning = stock; cam.onEvent = nullptr;
+}
+
 int main() {
   testPixels();
   for (int step = 1; step <= 2; step++)
@@ -197,5 +313,7 @@ int main() {
   testStore(); printf("frame store: ok\n");
   testPattern(); printf("pattern: ok\n");
   testCamera(); printf("camera: ok\n");
+  testReopen(); printf("reopen and close: ok\n");
+  Camera::get().drain();
   return 0;
 }

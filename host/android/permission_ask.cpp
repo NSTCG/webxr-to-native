@@ -56,12 +56,12 @@ const char* PermissionAsk::state() const {
   if (deniedThisRun_ || (deniedBefore() && !rationale())) return "denied";
   return "prompt";
 }
+bool PermissionAsk::deniedOnRecordOnly() const { return !deniedThisRun_ && !granted() && deniedBefore() && !rationale(); }
 
 namespace {
 // The app's one permission request at a time: who is being asked, who waits, and since when the next has been
 // held back for the dialog before it to leave.
-struct Queue { std::deque<PermissionAsk*> waiting; PermissionAsk* active = nullptr; uint32_t timer = 0; double heldSince = -1; } g_queue;
-constexpr double kHoldMs = 5000;  // at most this long for the app to be resumed again before the next request
+struct Queue { std::deque<PermissionAsk*> waiting; PermissionAsk* active = nullptr; uint32_t timer = 0; } g_queue;
 constexpr double kNoDialogMs = 10000;     // a request that shows no dialog in this long shows none
 constexpr double kNoDialogFinalMs = 2000; // the same where the marker says none will come (they show within half a second)
 constexpr double kBackMs = 400;           // the app has to stay back this long for the dialog to count as gone
@@ -81,18 +81,14 @@ void PermissionAsk::request(std::function<void(bool)> done) {
 
 void PermissionAsk::pump(HostServices* svc) {
   if (g_queue.active || g_queue.waiting.empty()) return;
-  // Not while the app is paused: a dialog (the request before this one, answered a moment ago) is still leaving,
-  // and Android would cancel a request made under it.
-  const double now = svc->loop->now();
+  // Not while the app is paused, however long that lasts: a dialog is over it (the request before this one,
+  // answered a moment ago and still leaving, or given up on and still up), and Android would cancel a request made
+  // under it. Nothing a page asked for can use a permission before the app is back anyway.
   if (svc->appResumed && !*svc->appResumed) {
-    if (g_queue.heldSince < 0) g_queue.heldSince = now;
-    if (now - g_queue.heldSince < kHoldMs) {
-      if (!g_queue.timer) g_queue.timer = svc->loop->setTimer(100, true, [svc] { pump(svc); });
-      return;
-    }
+    if (!g_queue.timer) g_queue.timer = svc->loop->setTimer(100, true, [svc] { pump(svc); });
+    return;
   }
   if (g_queue.timer) { svc->loop->clearTimer(g_queue.timer); g_queue.timer = 0; }
-  g_queue.heldSince = -1;
   PermissionAsk* a = g_queue.waiting.front(); g_queue.waiting.pop_front();
   g_queue.active = a;
   a->start();
@@ -126,6 +122,7 @@ void PermissionAsk::start() {
   for (const std::string& n : names_) if (!hasPermission(svc_->javaVm, svc_->activity, n.c_str())) ask.push_back(n);
   requestPermissions(svc_->javaVm, svc_->activity, ask);
   signals(svc_, watch_.seen);
+  watch_.front0 = watch_.seen[0] || watch_.seen[1] || watch_.seen[2];
   HOST_LOGI("%s: asked for %s (resumed %d, window focus %d, XR focused %d%s)", tag_, names().c_str(), watch_.seen[0], watch_.seen[1], watch_.seen[2],
             watch_.final ? "; refused for good before, no dialog expected" : "");
   timer_ = svc_->loop->setTimer(100, true, [this] {
@@ -164,8 +161,9 @@ void PermissionAsk::start() {
       }
     } else if (now - watch_.t0 > (watch_.final ? kNoDialogFinalMs : kNoDialogMs)) {
       // No dialog: Android answered the request itself, as it does for a permission refused for good. Only where
-      // the app was in front to see one: with nothing to watch (it was paused all along) a dialog may be up unseen.
-      const bool inFront = watch_.seen[0] || watch_.seen[1] || watch_.seen[2];
+      // the app was in front when it asked: a request made from behind something else may have been cancelled, or
+      // its dialog be up unseen, and the app coming to the front later says nothing about either.
+      const bool inFront = watch_.front0;
       if (!inFront) HOST_LOGW("%s: the app was not in front to see a dialog; not taken as an answer", tag_);
       else if (!watch_.final) HOST_LOGW("%s: no permission dialog appeared in %.0f s; taken as refused for good", tag_, kNoDialogMs / 1000);
       finished = true; outcome = inFront ? Outcome::RefusedForGood : Outcome::Unanswered;

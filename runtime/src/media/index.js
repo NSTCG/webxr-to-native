@@ -246,6 +246,8 @@ export function install(g) {
     // ---- video: frames ----
     // Has the camera delivered a frame (a <video> is ready from then on)?
     _hasFrame() { return this._frameNow !== null || (this._state === 'live' && C.seq(this._nid) > 0) }
+    // The newest frame's number, without reading its pixels (a <video> tells a new frame from one it has presented).
+    _seqNow() { return this._state === 'live' ? C.seq(this._nid) : this._frameNow !== null ? this._frameNow.seq : 0 }
     // The current frame as an image source, { width, height, __rgba, __premultiplied, seq, time }, or null before
     // the first. Copied out of native only when its number moved; the object and its buffer are reused, so a
     // caller that keeps pixels copies them. A disabled track is black; an ended or muted one keeps its last frame.
@@ -407,7 +409,10 @@ export function install(g) {
       for (const [wanted, p] of [[c.audio, micPermission], [c.video, camPermission]]) {
         if (!wanted) continue
         let state = p.native.permission(), dismissed = false
-        if (state === 'prompt') {
+        // 'denied' on an earlier run's record alone is asked about once more (native's mayAsk): the permission may
+        // have been reset since, in the system's settings or by Android's auto-reset of an unused app, and only a
+        // request finds that out. Where it is still refused the answer comes at once, and settles it for this run.
+        if (state === 'prompt' || (state === 'denied' && typeof p.native.mayAsk === 'function' && p.native.mayAsk() === true)) {
           const ok = await p.ask()
           state = ok ? 'granted' : p.native.permission()
           dismissed = state === 'prompt'  // not answered: the next call asks again, as after a dismissed prompt in a browser

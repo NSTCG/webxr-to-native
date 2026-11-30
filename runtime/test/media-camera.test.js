@@ -16,9 +16,11 @@ function fakeCamera({ answer = 'granted', perm = 'prompt', hidden = false } = {}
   ]
   const C = {
     platform: 'test', calls, tracks, opened, answer,
+    // record: the state is 'denied' on an earlier run's marker alone (native's mayAsk); a request clears that
+    record: false, mayAsk: () => C.record,
     permission: () => perm,
     // answer 'dismiss': the dialog went away unanswered (the request is refused, the permission stays 'prompt')
-    request: (cb) => { calls.push(['request']); setImmediate(() => { if (C.answer === 'dismiss') return cb('denied'); perm = C.answer; cb(C.answer) }) },
+    request: (cb) => { calls.push(['request']); setImmediate(() => { C.record = false; if (C.answer === 'dismiss') { perm = 'prompt'; return cb('denied') } perm = C.answer; cb(C.answer) }) },
     devices: () => (hidden && perm !== 'granted' ? [] : list),
     open: (deviceId, width, height, frameRate) => {
       calls.push(['open', deviceId, width, height, frameRate]); if (perm !== 'granted') return 'NotAllowedError: not granted'
@@ -445,4 +447,43 @@ test('a camera that delivers another size than it opened with: the frame is show
   assert.deepEqual([f.width, f.height, f.__rgba.byteLength], [1280, 960, 1280 * 960 * 4]); assert.deepEqual(Array.from(f.__rgba.subarray(0, 4)), [9, 9, 9, 255])
   const canvas = new g.OffscreenCanvas(1280, 960).getContext('2d'); canvas.drawImage(v, 0, 0)
   assert.deepEqual(Array.from(canvas.getImageData(1279, 959, 1, 1).data), [4, 4, 4, 255])
+})
+
+test("'denied' on an earlier run's record alone is asked about once more: a reset permission prompts again", async () => {
+  // still refused: one request, answered at once, and that settles it for this run
+  const a = sandbox({ perm: 'denied', answer: 'denied' }); a.C.record = true
+  const status = await a.g.navigator.permissions.query({ name: 'camera' }); assert.equal(status.state, 'denied')
+  await assert.rejects(a.g.navigator.mediaDevices.getUserMedia({ video: true }), (e) => e.name === 'NotAllowedError' && /denied/.test(e.message))
+  await assert.rejects(a.g.navigator.mediaDevices.getUserMedia({ video: true }), (e) => e.name === 'NotAllowedError')
+  assert.equal(a.C.calls.filter((c) => c[0] === 'request').length, 1); assert.equal(status.state, 'denied')
+  // reset since (the system's settings, Android's auto-reset): the dialog shows and its answer counts
+  const b = sandbox({ perm: 'denied', answer: 'granted' }); b.C.record = true
+  const st = await b.g.navigator.permissions.query({ name: 'camera' }); let changes = 0; st.onchange = () => changes++
+  const s = await b.g.navigator.mediaDevices.getUserMedia({ video: true })
+  assert.equal(s.getVideoTracks()[0].readyState, 'live'); assert.equal(st.state, 'granted'); assert.equal(changes, 1)
+  // reset, and the dialog then dismissed: back to 'prompt', asked again next time
+  const c = sandbox({ perm: 'denied', answer: 'dismiss' }); c.C.record = true
+  await assert.rejects(c.g.navigator.mediaDevices.getUserMedia({ video: true }), (e) => /dismissed/.test(e.message))
+  assert.equal((await c.g.navigator.permissions.query({ name: 'camera' })).state, 'prompt')
+  // refused in this run: never asked again
+  const d = sandbox({ perm: 'denied' })
+  await assert.rejects(d.g.navigator.mediaDevices.getUserMedia({ video: true }), (e) => e.name === 'NotAllowedError')
+  assert.equal(d.C.calls.filter((c) => c[0] === 'request').length, 0)
+})
+
+test('one camera frame runs a <video>\'s frame callbacks once, whichever way the element hears of it', async () => {
+  const { g, C } = sandbox({ perm: 'granted' })
+  const s = await g.navigator.mediaDevices.getUserMedia({ video: true })
+  const first = g.document.createElement('video'); first.srcObject = s; first.play(); C.push('50', 1); await tick()  // the camera is running
+  // a second element: its srcObject setter looks at the track off a timer, and a frame event lands before that
+  const v = g.document.createElement('video'); let calls = 0; const cb = () => { calls++; v.requestVideoFrameCallback(cb) }
+  v.srcObject = s; v.play(); v.requestVideoFrameCallback(cb)
+  C.push('50', 2)                      // the frame event: frame 2 is presented
+  assert.equal(calls, 1)
+  await tick()                         // the setter's timer: the same frame, nothing new to present
+  assert.equal(calls, 1); assert.equal(v.getVideoPlaybackQuality().totalVideoFrames, 1)
+  C.push('50', 3); assert.equal(calls, 2); assert.equal(v.getVideoPlaybackQuality().totalVideoFrames, 2)
+  // paused: nothing presented; playing again, the next frame is
+  v.pause(); C.push('50', 4); assert.equal(calls, 2)
+  await v.play(); C.push('50', 5); assert.equal(calls, 3); assert.equal(v.getVideoPlaybackQuality().totalVideoFrames, 3)
 })

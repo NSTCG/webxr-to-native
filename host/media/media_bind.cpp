@@ -3,6 +3,7 @@
 // (host.json media.microphone, host/microphone.cmake); a build without it has none of this file.
 //   platform                          'android' | 'mac' | 'linux' | 'none'
 //   permission() → 'granted' | 'denied' | 'prompt'
+//   mayAsk() → bool                   'denied' on an earlier run's record alone: request() is still worth one call
 //   request(cb(state))                asks where the platform asks (Android's runtime-permission dialog, macOS's
 //                                     TCC prompt); cb on the loop with the state after it
 //   devices() → [{ deviceId, groupId, label }]   the default input
@@ -53,10 +54,14 @@ constexpr const char* kPlatform = "none";
 // RECORD_AUDIO is a runtime permission: asked for when the page first calls getUserMedia (android/permission_ask.h).
 PermissionAsk g_ask("mic", {"android.permission.RECORD_AUDIO"}, ".mic-permission-asked");
 const char* permissionState() { return g_ask.state(); }
+bool deniedOnRecordOnly() { return g_ask.deniedOnRecordOnly(); }
 #elif defined(__APPLE__)
 const char* permissionState() { const int s = media::macMicAuthorization(); return s == 3 ? "granted" : s == 0 ? "prompt" : "denied"; }  // AVAuthorizationStatus
 #else
 const char* permissionState() { return "granted"; }  // PulseAudio has no permission of its own
+#endif
+#ifndef __ANDROID__
+bool deniedOnRecordOnly() { return false; }
 #endif
 
 void settle(bool ok) {
@@ -83,6 +88,7 @@ void startRequest() {
 }
 
 void permission(const Args& a) { a.GetReturnValue().Set(bind::str(a.GetIsolate(), permissionState())); }
+void mayAsk(const Args& a) { a.GetReturnValue().Set(deniedOnRecordOnly()); }
 void request(const Args& a) {
   if (a.Length() < 1 || !a[0]->IsFunction()) { bind::throwType(a.GetIsolate(), "request(cb)"); return; }
   g_waiters.emplace_back(a.GetIsolate(), a[0].As<v8::Function>());
@@ -181,7 +187,7 @@ void installMedia(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Host
   setAudioLiveInputs(&trackInput);  // __native.audio.setInput (installAudio runs after this)
   v8::Local<v8::Object> o = bind::obj(ctx, native, "media");
   bind::setStr(ctx, o, "platform", kPlatform);
-  bind::fn(ctx, o, "permission", permission); bind::fn(ctx, o, "request", request); bind::fn(ctx, o, "devices", devices);
+  bind::fn(ctx, o, "permission", permission); bind::fn(ctx, o, "mayAsk", mayAsk); bind::fn(ctx, o, "request", request); bind::fn(ctx, o, "devices", devices);
   bind::fn(ctx, o, "capabilities", capabilities); bind::fn(ctx, o, "open", open); bind::fn(ctx, o, "stop", stop); bind::fn(ctx, o, "release", release);
   bind::fn(ctx, o, "setEnabled", setEnabled); bind::fn(ctx, o, "onEvent", onEvent); bind::fn(ctx, o, "stats", stats);
   HOST_LOGI("media: microphone capture (%s), permission %s", kPlatform, permissionState());

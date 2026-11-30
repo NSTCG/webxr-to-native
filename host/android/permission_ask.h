@@ -24,7 +24,8 @@
 // One request at a time, for the whole app: Android cancels a requestPermissions made while another is pending, and
 // a watcher started then would take the other request's dialog for its own. Every asker (the microphone, the
 // camera, the scene data of an XR session) goes through one queue; the next request is made once the dialog before
-// it has left the screen, and its watcher starts then. Loop thread only.
+// it has left the screen (the app is resumed again, however long that takes: a request made under a dialog would be
+// cancelled, and its silence read as an answer), and its watcher starts then. Loop thread only.
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -41,6 +42,11 @@ class PermissionAsk {
   void init(HostServices* svc) { svc_ = svc; }
   bool granted() const;
   const char* state() const;                      // "granted" | "denied" | "prompt"
+  // The state is "denied" on the marker alone: nothing was refused in this run. A request is still worth making
+  // then (once: its answer settles the state for the run), since the marker cannot know of a permission reset
+  // since, in the system's settings or by Android's auto-reset of an unused app. Where Android still refuses, the
+  // request costs a few tenths of a second and the marker stays; where it shows the dialog, the marker goes.
+  bool deniedOnRecordOnly() const;
   // done(granted) once, from the loop (or at once). A second call while this asker waits or is being asked hears
   // the same answer.
   void request(std::function<void(bool)> done);
@@ -58,7 +64,8 @@ class PermissionAsk {
   bool deniedThisRun_ = false;
   bool deniedBefore() const;
   // final: the marker said no dialog would come. rationale0: Android's rationale flag when the request was made.
-  struct Watch { double t0 = 0, backAt = 0, grantedAt = 0, awayAt = 0; bool seen[3] = {false, false, false}; bool away = false, final = false, rationale0 = false; } watch_;
+  // front0: the app was in front then (only such a request can be said to have shown no dialog).
+  struct Watch { double t0 = 0, backAt = 0, grantedAt = 0, awayAt = 0; bool seen[3] = {false, false, false}; bool away = false, final = false, rationale0 = false, front0 = false; } watch_;
   uint32_t timer_ = 0;
   bool queued_ = false;                           // waiting in the queue or being asked
   std::vector<std::function<void(bool)>> waiters_;

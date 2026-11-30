@@ -3,8 +3,9 @@
 // without a headset always carry it, with the test pattern as their only device.
 //   platform                          'android' | 'pattern' | 'none'
 //   permission() → 'granted' | 'denied' | 'prompt'
+//   mayAsk() → bool                   'denied' on an earlier run's record alone: request() is still worth one call
 //   request(cb(state))                asks where the platform asks (Android's runtime-permission dialog); cb on
-//                                     the loop with the state after it
+//                                     the loop with 'granted' or 'denied' for this request
 //   devices() → [{ deviceId, groupId, label, facingMode, sizes: [w, h, w, h, ...], maxFrameRate }]
 //   open(deviceId, width, height, frameRate) → { id, deviceId, groupId, label, facingMode, width, height,
 //       frameRate, muted } | 'NotReadableError: ...' (a string). The device's nearest size; an open device is shared.
@@ -43,8 +44,10 @@ PermissionAsk g_headset("camera", {"horizonos.permission.HEADSET_CAMERA"}, ".cam
 PermissionAsk g_android("camera", {"android.permission.CAMERA"}, ".camera-permission-asked");
 PermissionAsk& ask() { return g_svc->formFactor == "phone" ? g_android : g_headset; }
 const char* permissionState() { return g_pattern ? "granted" : ask().state(); }
+bool deniedOnRecordOnly() { return !g_pattern && ask().deniedOnRecordOnly(); }
 #else
 const char* permissionState() { return "granted"; }  // the test pattern has none
+bool deniedOnRecordOnly() { return false; }
 #endif
 
 void settle(bool ok) {
@@ -58,6 +61,7 @@ void settle(bool ok) {
 }
 
 void permission(const Args& a) { a.GetReturnValue().Set(bind::str(a.GetIsolate(), permissionState())); }
+void mayAsk(const Args& a) { a.GetReturnValue().Set(deniedOnRecordOnly()); }
 void request(const Args& a) {
   if (a.Length() < 1 || !a[0]->IsFunction()) { bind::throwType(a.GetIsolate(), "request(cb)"); return; }
   g_waiters.emplace_back(a.GetIsolate(), a[0].As<v8::Function>());
@@ -150,7 +154,7 @@ void installCamera(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Hos
   };
   v8::Local<v8::Object> o = bind::obj(ctx, native, "camera");
   bind::setStr(ctx, o, "platform", cam.platform());
-  bind::fn(ctx, o, "permission", permission); bind::fn(ctx, o, "request", request); bind::fn(ctx, o, "devices", devices);
+  bind::fn(ctx, o, "permission", permission); bind::fn(ctx, o, "mayAsk", mayAsk); bind::fn(ctx, o, "request", request); bind::fn(ctx, o, "devices", devices);
   bind::fn(ctx, o, "open", open); bind::fn(ctx, o, "stop", stop); bind::fn(ctx, o, "release", release);
   bind::fn(ctx, o, "seq", seq); bind::fn(ctx, o, "frame", frame); bind::fn(ctx, o, "watch", watch);
   bind::fn(ctx, o, "onEvent", onEvent); bind::fn(ctx, o, "stats", stats);

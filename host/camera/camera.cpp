@@ -2,6 +2,7 @@
 // See camera.h; the Android source is camera_ndk.cpp.
 #include "camera/camera.h"
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -120,10 +121,34 @@ void platformHeadset(bool) {}
 #endif
 
 // ------------------------------------------------------------------------------------- devices and their tracks
+// ------------------------------------------------------------------------------------ closing off the host thread
 namespace {
-constexpr int kRetries = 5;            // reopen attempts after a device was lost, kRetryMs apart
-constexpr double kRetryMs = 1000, kTickMs = 250;
+// The closes under way, by device: a count each, so that an open of the same device can wait for them. Shared with
+// the closing threads, which may outlive everything else here.
+struct Closing { std::mutex mu; std::condition_variable cv; std::map<std::string, int> busy; };
+std::shared_ptr<Closing> closing() { static std::shared_ptr<Closing> c = std::make_shared<Closing>(); return c; }
+void closeLater(std::unique_ptr<Source> src, const std::string& id) {
+  if (!src) return;
+  std::shared_ptr<Closing> c = closing();
+  { std::lock_guard<std::mutex> g(c->mu); c->busy[id]++; }
+  std::thread([c, id, s = std::move(src)]() mutable {
+    s->close(); s.reset();
+    { std::lock_guard<std::mutex> g(c->mu); if (--c->busy[id] <= 0) c->busy.erase(id); }
+    c->cv.notify_all();
+  }).detach();
+}
+void waitClosed(const std::string& id) {
+  std::shared_ptr<Closing> c = closing();
+  std::unique_lock<std::mutex> l(c->mu);
+  c->cv.wait(l, [&] { return c->busy.find(id) == c->busy.end(); });
+}
 }  // namespace
+
+void Camera::drain() {
+  std::shared_ptr<Closing> c = closing();
+  std::unique_lock<std::mutex> l(c->mu);
+  c->cv.wait(l, [&] { return c->busy.empty(); });
+}
 
 Camera& Camera::get() { static Camera c; return c; }
 
@@ -132,7 +157,7 @@ std::vector<DeviceInfo> Camera::devices() {
   return platformDevices();
 }
 std::unique_ptr<Source> Camera::makeSource() {
-  std::unique_ptr<Source> s = pattern_ ? std::unique_ptr<Source>(new PatternSource()) : platformSource();
+  std::unique_ptr<Source> s = sourceFactory ? sourceFactory() : pattern_ ? std::unique_ptr<Source>(new PatternSource()) : platformSource();
   if (s) s->loop = loop_;
   return s;
 }
@@ -140,13 +165,13 @@ std::unique_ptr<Source> Camera::makeSource() {
 bool Camera::start(Dev& d, std::string* err) {
   if (!d.src) d.src = makeSource();
   if (!d.src) { *err = "NotFoundError: this host has no camera"; return false; }
-  Dev* dp = &d; const std::string key = d.info.id;
+  const std::string key = d.info.id; const std::shared_ptr<Dev::Notify> n = d.notify;
   // The frame numbers carry on over a reopen: the page tells a new frame by its number.
-  d.src->onFrame = [this, dp, key] {
-    if (!watch_.load(std::memory_order_relaxed) || dp->framePending.exchange(true)) return;
-    loop_->post([this, key] {
-      auto it = open_.find(key); if (it == open_.end()) return;
-      it->second->framePending.store(false);
+  d.src->onFrame = [this, n, key] {
+    if (n->gone.load(std::memory_order_relaxed) || !watch_.load(std::memory_order_relaxed) || n->pending.exchange(true)) return;
+    loop_->post([this, n, key] {
+      n->pending.store(false);
+      if (n->gone.load() || open_.find(key) == open_.end()) return;
       fire(key, "frame");
     });
   };
@@ -165,6 +190,7 @@ uint32_t Camera::open(const std::string& deviceId, const Format& want, TrackInfo
   if (!info) { *err = "NotFoundError: Requested device not found"; return 0; }
   auto it = open_.find(info->id);
   if (it == open_.end()) {
+    waitClosed(info->id);  // stopped a moment ago and still closing: the system has it until that is done
     // Listed before it starts: a first frame's event looks the device up, and may come before start() returns.
     it = open_.emplace(info->id, std::unique_ptr<Dev>(new Dev())).first;
     Dev& n = *it->second; n.info = *info; n.want = want;
@@ -175,7 +201,7 @@ uint32_t Camera::open(const std::string& deviceId, const Format& want, TrackInfo
       n.format.width = z.w; n.format.height = z.h; n.format.fps = want.fps > 0 ? (want.fps > info->maxFps ? info->maxFps : want.fps) : 30;
       n.muted = true;
       HOST_LOGI("camera: %s asked for while the app is paused; it opens on resume", info->label.c_str());
-    } else if (!start(n, err)) { HOST_LOGW("camera: %s", err->c_str()); open_.erase(it); return 0; }
+    } else if (!start(n, err)) { HOST_LOGW("camera: %s", err->c_str()); n.notify->gone.store(true); open_.erase(it); return 0; }
     timer(true);
   }
   Dev& d = *it->second;
@@ -192,7 +218,9 @@ void Camera::stop(uint32_t id) {
   auto it = open_.find(t->second.dev); if (it == open_.end()) return;
   Dev& d = *it->second;
   if (--d.live > 0) return;
-  if (d.src) d.src->close();
+  // Closed on a thread of its own (camera.h): the device is gone from here at once, its frames with it.
+  d.notify->gone.store(true);
+  closeLater(std::move(d.src), d.info.id);
   HOST_LOGI("camera: %s closed (its last track stopped)", d.info.label.c_str());
   open_.erase(it);
   if (open_.empty()) timer(false);
@@ -228,7 +256,7 @@ void Camera::fire(const std::string& key, const char* kind) {
 // caller fires "mute" once it is done walking open_: a handler may stop a track and so close a device).
 bool Camera::lost(Dev& d, const char* why) {
   if (d.src) d.src->close();
-  d.up = false;
+  d.up = false; d.reopening = false;
   HOST_LOGW("camera: %s lost (%s)", d.info.label.c_str(), why);
   if (d.muted) return false;
   d.muted = true; return true;
@@ -236,7 +264,8 @@ bool Camera::lost(Dev& d, const char* why) {
 void Camera::endDevice(const std::string& key, const char* why) {
   auto it = open_.find(key); if (it == open_.end()) return;
   HOST_LOGW("camera: %s ended (%s)", it->second->info.label.c_str(), why);
-  if (it->second->src) it->second->src->close();
+  it->second->notify->gone.store(true);
+  closeLater(std::move(it->second->src), key);
   std::vector<uint32_t> ids;
   for (auto& kv : tracks_) if (!kv.second.ended && kv.second.dev == key) { kv.second.ended = true; live_--; ids.push_back(kv.first); }
   open_.erase(it);
@@ -249,19 +278,32 @@ void Camera::tick() {
   std::vector<std::string> muted, unmuted, ended;
   for (auto& kv : open_) {
     Dev& d = *kv.second;
-    if (d.up && d.src && d.src->failed.load()) { if (lost(d, "the system closed it")) muted.push_back(kv.first); d.retryAt = now + kRetryMs; }
+    if (d.up && d.src) {
+      const bool failed = d.src->failed.load();
+      if (d.reopening && !failed && d.src->frames.seq() != d.seq0) {
+        // Back: it delivers again.
+        d.reopening = false; d.retries = 0;
+        if (d.muted) { d.muted = false; unmuted.push_back(kv.first); }
+      } else if (failed || (d.reopening && now - d.openedAt > tuning.firstFrameMs)) {
+        const bool attempt = d.reopening;  // lost before its first frame: the attempt failed
+        if (lost(d, failed ? "the system closed it" : "it delivered no frame")) muted.push_back(kv.first);
+        if (now - d.lossWindowStart > tuning.lossWindowMs) { d.lossWindowStart = now; d.losses = 0; }
+        if ((attempt && ++d.retries >= tuning.retries) || ++d.losses > tuning.lossesPerWindow) { ended.push_back(kv.first); continue; }
+        d.retryAt = now + tuning.retryMs;
+      }
+    }
     if (d.up || paused_ || now < d.retryAt) continue;
     std::string err;
-    if (start(d, &err)) { d.retries = 0; d.muted = false; unmuted.push_back(kv.first); continue; }
-    HOST_LOGW("camera: %s did not reopen (%s), attempt %d of %d", d.info.label.c_str(), err.c_str(), d.retries + 1, kRetries);
-    if (++d.retries >= kRetries) ended.push_back(kv.first); else d.retryAt = now + kRetryMs;
+    if (start(d, &err)) { d.reopening = true; d.seq0 = d.src->frames.seq(); d.openedAt = now; continue; }
+    HOST_LOGW("camera: %s did not reopen (%s), attempt %d of %d", d.info.label.c_str(), err.c_str(), d.retries + 1, tuning.retries);
+    if (++d.retries >= tuning.retries) ended.push_back(kv.first); else d.retryAt = now + tuning.retryMs;
   }
   for (const std::string& key : muted) fire(key, "mute");
   for (const std::string& key : unmuted) fire(key, "unmute");
-  for (const std::string& key : ended) endDevice(key, "it could not be opened again");
+  for (const std::string& key : ended) endDevice(key, "it could not be brought back");
 }
 void Camera::timer(bool on) {
-  if (on && !timer_) timer_ = loop_->setTimer(kTickMs, true, [this] { tick(); });
+  if (on && !timer_) timer_ = loop_->setTimer(tuning.tickMs, true, [this] { tick(); });
   else if (!on && timer_) { loop_->clearTimer(timer_); timer_ = 0; }
 }
 
