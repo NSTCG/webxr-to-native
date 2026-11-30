@@ -123,8 +123,8 @@ void PermissionAsk::start() {
   requestPermissions(svc_->javaVm, svc_->activity, ask);
   signals(svc_, watch_.seen);
   watch_.front0 = watch_.seen[0] || watch_.seen[1] || watch_.seen[2];
-  HOST_LOGI("%s: asked for %s (resumed %d, window focus %d, XR focused %d%s)", tag_, names().c_str(), watch_.seen[0], watch_.seen[1], watch_.seen[2],
-            watch_.final ? "; refused for good before, no dialog expected" : "");
+  HOST_LOGI("%s: asked for %s (resumed %d, window focus %d, XR focused %d%s%s)", tag_, names().c_str(), watch_.seen[0], watch_.seen[1], watch_.seen[2],
+            watch_.rationale0 ? "; refused once before" : "", watch_.final ? "; refused for good before, no dialog expected" : "");
   timer_ = svc_->loop->setTimer(100, true, [this] {
     const double now = svc_->loop->now();
     bool sig[3]; signals(svc_, sig);
@@ -154,10 +154,20 @@ void PermissionAsk::start() {
         // The dialog is gone without the grant. Android's rationale flag tells a "don't allow" from a dialog that
         // was only dismissed, and one that answered itself is gone before anybody could have read it (see the header).
         finished = true;
-        const bool after = rationale(), self = watch_.backAt - watch_.awayAt < kSelfAnswerMs;
-        outcome = after ? Outcome::Refused : (watch_.rationale0 || self) ? Outcome::RefusedForGood : Outcome::Unanswered;
-        HOST_LOGI("%s: the dialog went without a grant after %.1f s: %s", tag_, (watch_.backAt - watch_.awayAt) / 1000,
-                  after ? "refused" : watch_.rationale0 ? "refused for good" : self ? "refused for good (Android answered it itself)" : "not answered");
+        const bool before = watch_.rationale0, after = rationale(), blip = watch_.backAt - watch_.awayAt < kSelfAnswerMs;
+        const char* what = "not answered";
+        if (!before && after) { outcome = Outcome::Refused; what = "refused"; }                        // the first "don't allow" raises the flag
+        else if (before && !after) { outcome = Outcome::RefusedForGood; what = "refused for good"; }  // the second drops it
+        else if (before) what = "not answered (refused once before)";                                 // raised and still raised: dismissed
+        else if (blip) {
+          // Never raised, and gone before anybody could have read it: Android answering for a permission refused for
+          // good, if the marker said so, or if it happens twice running. Once, with no record, it may as well be a
+          // real dialog the system closed as it opened (the headset coming off).
+          if (watch_.final || ++blips_ >= 2) { outcome = Outcome::RefusedForGood; what = "refused for good (Android answered it itself)"; }
+          else what = "not answered (gone at once: taken as an answer if it happens again)";
+        }
+        if (!blip) blips_ = 0;
+        HOST_LOGI("%s: the dialog went without a grant after %.1f s: %s", tag_, (watch_.backAt - watch_.awayAt) / 1000, what);
       }
     } else if (now - watch_.t0 > (watch_.final ? kNoDialogFinalMs : kNoDialogMs)) {
       // No dialog: Android answered the request itself, as it does for a permission refused for good. Only where

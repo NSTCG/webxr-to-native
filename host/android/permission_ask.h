@@ -10,16 +10,19 @@
 // is given up on, so one request can never hold up the ones behind it for good.
 //
 // What a dialog that went away without the grant meant is read off Android's rationale flag, which it raises after
-// a first "don't allow" and drops again after the second (or "don't ask again"):
-//   raised afterwards            refused: 'denied' for this run; Android shows the dialog again another time
-//   raised before, not after     refused for good: remembered with the marker
-//   never raised                 not answered (dismissed, the system menu, the headset taken off): still 'prompt'
+// a first "don't allow" and drops again after the second (or "don't ask again"), and which a dismissal leaves as it
+// was (Android 11+; taken to hold on Horizon OS):
+//   not raised before, raised after     refused: 'denied' for this run; Android shows the dialog again another time
+//   raised before, not after            refused for good: remembered with the marker
+//   the same before and after           not answered (dismissed, the system menu, the headset taken off): 'prompt'
 // A permission refused for good gets no dialog to answer: Android answers the request itself. On Horizon OS that
-// still starts its permission activity, which finishes at once, so the app loses focus for a few tenths of a second;
-// a dialog gone that fast, like a request that showed none at all, is "refused for good" too, and is what the
-// marker remembers. With the marker the state is 'denied' from the start of a later run. The request is made all
-// the same wherever something asks, and a dialog that then stays removes the marker: the person reset the
-// permission in the system's settings.
+// still starts its permission activity, which finishes at once, so the app loses focus for a few tenths of a second.
+// A dialog gone that fast is "refused for good" too where the marker already said none would come, or when it
+// happens twice running; once, with no record, it is left as not answered (a real dialog the system closed as it
+// opened looks the same). So is a request that showed no dialog at all. The marker is what remembers "refused for
+// good": with it the state is 'denied' from the start of a later run. The request is made all the same wherever
+// something asks, and a dialog that then stays removes the marker: the person reset the permission in the
+// system's settings.
 //
 // One request at a time, for the whole app: Android cancels a requestPermissions made while another is pending, and
 // a watcher started then would take the other request's dialog for its own. Every asker (the microphone, the
@@ -47,6 +50,8 @@ class PermissionAsk {
   // since, in the system's settings or by Android's auto-reset of an unused app. Where Android still refuses, the
   // request costs a few tenths of a second and the marker stays; where it shows the dialog, the marker goes.
   bool deniedOnRecordOnly() const;
+  // Refused in this run, by a person or by Android itself: asking again before the next run changes nothing.
+  bool refusedThisRun() const { return deniedThisRun_; }
   // done(granted) once, from the loop (or at once). A second call while this asker waits or is being asked hears
   // the same answer.
   void request(std::function<void(bool)> done);
@@ -62,6 +67,7 @@ class PermissionAsk {
   const char* tag_; std::vector<std::string> names_; const char* marker_;
   HostServices* svc_ = nullptr;
   bool deniedThisRun_ = false;
+  int blips_ = 0;                                 // dialogs gone at once, running (see the header)
   bool deniedBefore() const;
   // final: the marker said no dialog would come. rationale0: Android's rationale flag when the request was made.
   // front0: the app was in front then (only such a request can be said to have shown no dialog).

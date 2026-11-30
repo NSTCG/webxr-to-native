@@ -27,15 +27,16 @@ export function installVideoElement(g, { isCameraTrack }) {
       const s = state(this), had = s.track
       if (had) had._detach(this)
       for (const w of s.waiting.splice(0)) w.reject(abort())
-      s.stream = v ?? null; s.track = null; s.ready = false; s.seq = 0; s.time = 0
+      s.stream = v ?? null; s.track = null; s.ready = false; s.seq = 0; s.time = 0; s.t0 = now()
       s.held = null  // the frame a paused element held was the stream's before
       this.readyState = 0; this.videoWidth = 0; this.videoHeight = 0
       if (had) fire(this, 'emptied')
       const track = v && typeof v.getVideoTracks === 'function' ? v.getVideoTracks()[0] : null
       if (!track || !isCameraTrack(track)) return
       s.track = track; track._attach(this)
-      // currentTime runs while it plays (the constructor made it a plain 0)
-      Object.defineProperty(this, 'currentTime', { configurable: true, enumerable: true, get: () => (this.paused ? s.time : s.time + (now() - s.t0) / 1000), set() {} })
+      // currentTime runs while it plays this stream (the constructor made it a plain 0): from its first frame, and
+      // not at all once the stream is taken off again
+      Object.defineProperty(this, 'currentTime', { configurable: true, enumerable: true, get: () => (this.paused || !s.ready ? s.time : s.time + (now() - s.t0) / 1000), set() {} })
       // A camera that is already delivering (a second element on a running track) makes it ready without waiting
       // for the next frame; either way off this call, as a browser's load is.
       g.setTimeout(() => { if (s.track === track) this.__videoFrame() }, 0)
@@ -64,6 +65,13 @@ export function installVideoElement(g, { isCameraTrack }) {
     const cbs = s.callbacks; s.callbacks = new Map()
     const ts = now(), meta = { presentationTime: ts, expectedDisplayTime: ts, width: w, height: h, mediaTime: this.currentTime, presentedFrames: s.frames, captureTime: ts }
     for (const cb of cbs.values()) { try { cb(ts, meta) } catch (e) { report(e) } }
+  }
+  // The track ended (media/index.js). An element that never got a frame will not get one: a play() still waiting for
+  // it is refused, as a browser refuses one whose source turns out to have nothing to play.
+  proto.__videoEnded = function __videoEnded() {
+    const s = state(this)
+    if (s.ready) return
+    for (const w of s.waiting.splice(0)) w.reject(new g.DOMException('The camera ended before its first frame.', 'NotSupportedError'))
   }
   // The current frame for texImage2D / drawImage / createImageBitmap; null before the first one. A paused element
   // keeps the frame it was paused on.

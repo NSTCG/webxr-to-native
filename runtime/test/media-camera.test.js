@@ -145,7 +145,7 @@ test('constraints pick the camera, size and rate: the nearest size by fitness di
   await over({ width: { min: 2000 } }, 'width')
   await over({ deviceId: { exact: 'elsewhere' } }, 'deviceId')
   await over({ frameRate: { min: 90 } }, 'frameRate')
-  await over({ width: { exact: 1280 }, height: { exact: 480 } }, 'width')  // each is possible, not together: the first named
+  await over({ width: { exact: 1280 }, height: { exact: 480 } }, 'height')  // each is possible, not together: the one that could not be added
   assert.equal(C.opened.size, 0, 'nothing left open')
 })
 
@@ -155,8 +155,8 @@ test('a camera is shared: a second getUserMedia and a clone get what is open; th
   const a = (await md.getUserMedia({ video: { width: 1280, height: 960 } })).getVideoTracks()[0]
   const b = (await md.getUserMedia({ video: true })).getVideoTracks()[0]
   assert.equal(b.getSettings().width, 1280, 'the open camera keeps its size')
-  await assert.rejects(md.getUserMedia({ video: { width: { exact: 640 } } }), (e) => e.name === 'OverconstrainedError' && e.constraint === 'width')
-  assert.equal(C.opened.get('50').live, 2, 'the refused track was stopped again')
+  await assert.rejects(md.getUserMedia({ video: { deviceId: { exact: '50' }, width: { exact: 640 } } }), (e) => e.name === 'OverconstrainedError' && e.constraint === 'width')
+  assert.equal(C.opened.get('50').live, 2); assert.equal(C.calls.filter((c) => c[0] === 'open').length, 2, 'refused before anything was opened')
   const c = a.clone()
   assert.equal(c.kind, 'video'); assert.equal(c.readyState, 'live'); assert.notEqual(c.id, a.id); assert.equal(C.opened.get('50').live, 3)
   await assert.rejects(a.applyConstraints({ width: { exact: 640 } }), (e) => e.constraint === 'width')
@@ -298,7 +298,7 @@ test('with the microphone too: one getUserMedia for both, audio track first; a r
   assert.deepEqual((await md.enumerateDevices()).map((d) => d.kind), ['audioinput', 'videoinput', 'videoinput'])
   // the camera is open at 1280: an exact 640 fails, and the microphone track made for that call is not left running
   const opens = mic.calls.filter((c) => c[0] === 'open').length
-  await assert.rejects(md.getUserMedia({ audio: true, video: { width: { exact: 640 } } }), (e) => e.name === 'OverconstrainedError')
+  await assert.rejects(md.getUserMedia({ audio: true, video: { deviceId: { exact: '50' }, width: { exact: 640 } } }), (e) => e.name === 'OverconstrainedError')
   assert.equal(mic.calls.filter((c) => c[0] === 'open').length, opens, 'the camera is tried first: no microphone was opened')
   assert.equal(C.opened.get('50').live, 1)
   // an audio-only call never touches the camera
@@ -345,7 +345,8 @@ test('fractional frame rates: a camera runs at the whole rate nearest, and the r
   assert.equal(second.getSettings().frameRate, 30)
   await first.applyConstraints({ frameRate: { exact: 29.97 } })
   await assert.rejects(first.applyConstraints({ frameRate: { exact: 25 } }), (e) => e.constraint === 'frameRate')
-  await assert.rejects(md.getUserMedia({ video: { frameRate: { min: 30.6 } } }), (e) => e.name === 'OverconstrainedError' && e.constraint === 'frameRate')
+  await assert.rejects(md.getUserMedia({ video: { deviceId: { exact: '50' }, frameRate: { min: 30.6 } } }), (e) => e.name === 'OverconstrainedError' && e.constraint === 'frameRate')
+  await assert.rejects(md.getUserMedia({ video: { frameRate: { min: 60.6 } } }), (e) => e.name === 'OverconstrainedError' && e.constraint === 'frameRate')
   first.stop(); second.stop(); assert.equal(C.opened.size, 0)
 })
 
@@ -486,4 +487,83 @@ test('one camera frame runs a <video>\'s frame callbacks once, whichever way the
   // paused: nothing presented; playing again, the next frame is
   v.pause(); C.push('50', 4); assert.equal(calls, 2)
   await v.play(); C.push('50', 5); assert.equal(calls, 3); assert.equal(v.getVideoPlaybackQuality().totalVideoFrames, 3)
+})
+
+test('a camera that is open counts as what it runs at: a requirement it cannot meet goes to the other camera', async () => {
+  const { g, C } = sandbox({ perm: 'granted' })
+  const md = g.navigator.mediaDevices
+  const settings = async (video) => { const s = (await md.getUserMedia({ video })).getVideoTracks()[0].getSettings(); return [s.deviceId, s.width, s.height, s.frameRate] }
+  assert.deepEqual(await settings({ width: 1280, height: 960 }), ['50', 1280, 960, 30])  // the left camera, running from here on
+  // no requirement, or one the open camera meets: it is shared, no second camera opened
+  assert.deepEqual(await settings(true), ['50', 1280, 960, 30])
+  assert.deepEqual(await settings({ width: { min: 1000 } }), ['50', 1280, 960, 30])
+  assert.deepEqual(await settings({ frameRate: { exact: 29.97 } }), ['50', 1280, 960, 30])
+  assert.equal(C.opened.size, 1)
+  // a size it cannot have while it runs: the other camera can
+  assert.deepEqual(await settings({ width: { exact: 640 } }), ['51', 640, 480, 30])
+  assert.equal(C.opened.size, 2)
+  // both running now, at 1280x960 and 640x480, both at 30: a rate or a size neither has is refused before anything opens
+  const opens = C.calls.filter((c) => c[0] === 'open').length
+  await assert.rejects(md.getUserMedia({ video: { frameRate: { exact: 60 } } }), (e) => e.name === 'OverconstrainedError' && e.constraint === 'frameRate')
+  await assert.rejects(md.getUserMedia({ video: { width: { exact: 320 } } }), (e) => e.name === 'OverconstrainedError' && e.constraint === 'width')
+  assert.equal(C.calls.filter((c) => c[0] === 'open').length, opens)
+  // an ideal picks the running camera that fits it better
+  assert.deepEqual(await settings({ width: 640 }), ['51', 640, 480, 30])
+  assert.deepEqual(await settings({ width: 1280 }), ['50', 1280, 960, 30])
+})
+
+test('play() on a track that ends before its first frame is refused, not left waiting', async () => {
+  const { g, C } = sandbox({ perm: 'granted' })
+  const s = await g.navigator.mediaDevices.getUserMedia({ video: true }), t = s.getVideoTracks()[0]
+  const v = g.document.createElement('video'); v.srcObject = s
+  const p = v.play(); t.stop()
+  await assert.rejects(p, (e) => e.name === 'NotSupportedError')
+  assert.equal(v.readyState, 0)
+  // the camera going away under the page does the same
+  const s2 = await g.navigator.mediaDevices.getUserMedia({ video: true }); v.srcObject = s2
+  const p2 = v.play(); C.emit('ended', [...C.tracks.keys()].at(-1))
+  await assert.rejects(p2, (e) => e.name === 'NotSupportedError')
+  // one that got its frame just before the end plays it: the element is ready with the last frame
+  const s3 = await g.navigator.mediaDevices.getUserMedia({ video: true }); const w = g.document.createElement('video'); w.srcObject = s3
+  const p3 = w.play(); C.opened.get('50').seq++; C.opened.get('50').px = new Uint8Array(640 * 480 * 4).fill(3)  // a frame, its event not yet delivered
+  s3.getVideoTracks()[0].stop(); await p3
+  assert.equal(w.readyState, 4); assert.equal(w.__frameSource().__rgba[0], 3)
+})
+
+test('currentTime is the time this stream has played on the element', async () => {
+  const { g, C } = sandbox({ perm: 'granted' })
+  const md = g.navigator.mediaDevices
+  const a = await md.getUserMedia({ video: { deviceId: { exact: '50' } } }), b = await md.getUserMedia({ video: { deviceId: { exact: '51' } } })
+  const v = g.document.createElement('video'); assert.equal(v.currentTime, 0)
+  v.srcObject = a; v.play(); await tick(15); assert.equal(v.currentTime, 0, 'nothing played before the first frame')
+  C.push('50', 1); await tick(30); const played = v.currentTime; assert.ok(played >= 0.02)
+  // another stream on the playing element: its time starts over, and with its own first frame
+  v.srcObject = b; assert.equal(v.currentTime, 0)
+  await tick(30); assert.equal(v.currentTime, 0)
+  C.push('51', 2); await tick(20); assert.ok(v.currentTime > 0 && v.currentTime < played + 0.02)
+  // taken off: it stops
+  v.srcObject = null; assert.equal(v.currentTime, 0); await tick(15); assert.equal(v.currentTime, 0)
+})
+
+test('a <video> the page dropped with its srcObject still set stops counting as one that wants frames', async () => {
+  const v8 = await import('node:v8'), vm = await import('node:vm')
+  v8.setFlagsFromString('--expose-gc'); const gc = vm.runInNewContext('gc')
+  const { g, C } = sandbox({ perm: 'granted' })
+  const s = await g.navigator.mediaDevices.getUserMedia({ video: true }), t = s.getVideoTracks()[0]
+  let calls = 0
+  // three elements made, played and let go of without clearing srcObject (in a function of their own: nothing of them stays in this frame)
+  await (async () => {
+    for (let i = 0; i < 3; i++) { const v = g.document.createElement('video'); v.srcObject = s; v.play(); v.requestVideoFrameCallback(() => calls++) }
+    C.push('50', 1); await tick()
+  })()
+  assert.equal(calls, 3); assert.equal(C.watching(), true); assert.equal(t._elements.size, 3)
+  for (let i = 0; i < 40 && t._elements.size; i++) { gc(); await tick(25) }
+  assert.equal(t._elements.size, 0, 'collected'); assert.equal(C.watching(), false, 'no frame events for nobody')
+  assert.equal(t.readyState, 'live')
+  // an element that is kept still gets its frames, and taking it off balances the count
+  const keep = g.document.createElement('video'); keep.srcObject = s; keep.play(); keep.requestVideoFrameCallback(() => calls++)
+  assert.equal(C.watching(), true); C.push('50', 2); assert.equal(calls, 4)
+  for (let i = 0; i < 4; i++) { gc(); await tick(25) }
+  assert.equal(t._elements.size, 1); keep.srcObject = null; assert.equal(C.watching(), false)
+  assert.deepEqual(C.calls.filter((c) => c[0] === 'watch').map((c) => c[1]), [true, false, true, false])
 })

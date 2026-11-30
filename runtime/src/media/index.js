@@ -100,12 +100,22 @@ export function install(g) {
   const list = (v) => (v === undefined ? [] : [].concat(v))
   // The cameras, each with its sizes as [w, h] pairs.
   const cameras = () => C.devices().map((d) => { const sizes = []; for (let i = 0; i + 1 < d.sizes.length; i += 2) sizes.push([d.sizes[i], d.sizes[i + 1]]); return { ...d, sizes } })
+  // The cameras as getUserMedia can have them now: one that is open (a live track on it) has the one size and rate it
+  // runs at, whatever it lists, so a requirement it cannot meet goes to another camera that can.
+  const camerasNow = () => {
+    const open = new Map()
+    for (const t of byIdV.values()) if (t._state === 'live') open.set(t._info.deviceId, t._info)
+    return cameras().map((d) => { const o = open.get(d.deviceId); return o ? { ...d, sizes: [[o.width, o.height]], openRate: o.frameRate } : d })
+  }
   // What one setting (a camera at one of its sizes) has for each constraint. frameRate: any rate up to the camera's.
   const videoValue = (k, d, w, h) => (k === 'width' ? w : k === 'height' ? h : k === 'aspectRatio' ? w / h : k === 'facingMode' ? d.facingMode : k === 'resizeMode' ? 'none' : d[k])
   // Does the setting meet constraint k's requirement (exact, min, max)?
   function videoMeets(k, c, d, w, h) {
     const p = parse(c)
-    if (k === 'frameRate') return !((p.exact !== undefined && (p.exact > d.maxFrameRate || p.exact <= 0)) || (p.min !== undefined && p.min > d.maxFrameRate) || (p.max !== undefined && p.max <= 0))
+    if (k === 'frameRate') {
+      if (d.openRate !== undefined) return !((p.exact !== undefined && wholeRate(p.exact) !== d.openRate) || (p.min !== undefined && wholeRate(p.min) > d.openRate) || (p.max !== undefined && wholeRate(p.max) < d.openRate))
+      return !((p.exact !== undefined && (p.exact > d.maxFrameRate || p.exact <= 0)) || (p.min !== undefined && p.min > d.maxFrameRate) || (p.max !== undefined && p.max <= 0))
+    }
     const v = videoValue(k, d, w, h)
     if (k === 'deviceId' || k === 'groupId' || k === 'facingMode' || k === 'resizeMode') {
       if (p.exact === undefined) return true
@@ -134,27 +144,34 @@ export function install(g) {
   // The camera, size and rate for a getUserMedia video constraint set: { device, width, height, frameRate }, or
   // { unmet: name } for the first requirement no camera meets at any size.
   function videoPlan(c, devices) {
-    devices.forEach((d, i) => { d.first = i === 0 })
+    devices.forEach((d, i) => { d.first = i === 0; d.index = i })
     const all = []
     for (const d of devices) for (const [w, h] of d.sizes) all.push({ d, w, h })
     if (!all.length) return { none: true }
     const required = VIDEO_KEYS.filter((k) => c[k] !== undefined)
     const ok = all.filter((s) => required.every((k) => videoMeets(k, c[k], s.d, s.w, s.h)))
-    if (!ok.length) return { unmet: required.find((k) => !all.some((s) => videoMeets(k, c[k], s.d, s.w, s.h))) ?? required.find((k) => { const p = parse(c[k]); return p.exact !== undefined || p.min !== undefined || p.max !== undefined }) ?? 'width' }
-    // With no size asked for at all, a browser's default is the ideal; otherwise it only breaks ties.
-    const sized = ['width', 'height', 'aspectRatio'].some((k) => c[k] !== undefined)
+    if (!ok.length) {
+      // The requirement to name: the first that, with those before it, leaves no camera and size (a camera asked
+      // for by id that is open at another size than the one required fails on the size, not on the id).
+      let left = all
+      for (const k of required) { left = left.filter((s) => videoMeets(k, c[k], s.d, s.w, s.h)); if (!left.length) return { unmet: k } }
+      return { unmet: required[0] ?? 'width' }
+    }
+    // How far a size is from a browser's default: what decides among settings that fit the constraints equally.
     const near = (s) => Math.abs(s.w - VIDEO_DEFAULT.width) / Math.max(s.w, VIDEO_DEFAULT.width) + Math.abs(s.h - VIDEO_DEFAULT.height) / Math.max(s.h, VIDEO_DEFAULT.height)
+    // The best fit; among equals the first camera (the default device: an open one is shared before another is
+    // opened), and of its sizes the one nearest the default.
     let best = null, bestD = Infinity, bestN = Infinity
     for (const s of ok) {
-      const dist = videoDistance(c, s.d, s.w, s.h) + (sized ? 0 : near(s)), n = near(s)
-      if (dist < bestD - 1e-9 || (Math.abs(dist - bestD) <= 1e-9 && n < bestN - 1e-9)) { best = s; bestD = dist; bestN = n }
+      const dist = videoDistance(c, s.d, s.w, s.h), n = near(s), tied = Math.abs(dist - bestD) <= 1e-9
+      if (dist < bestD - 1e-9 || (tied && (s.d.index < best.d.index || (s.d.index === best.d.index && n < bestN - 1e-9)))) { best = s; bestD = dist; bestN = n }
     }
     const p = c.frameRate === undefined ? {} : parse(c.frameRate)
     let rate = Number(p.exact ?? p.ideal ?? VIDEO_DEFAULT.frameRate)
     if (!(rate > 0)) rate = VIDEO_DEFAULT.frameRate
     if (p.max !== undefined && rate > p.max) rate = p.max
     if (p.min !== undefined && rate < p.min) rate = p.min
-    return { device: best.d, width: best.w, height: best.h, frameRate: Math.max(1, Math.min(wholeRate(rate), best.d.maxFrameRate)) }
+    return { device: best.d, width: best.w, height: best.h, frameRate: best.d.openRate ?? Math.max(1, Math.min(wholeRate(rate), best.d.maxFrameRate)) }
   }
   // An open camera keeps its size and rate: the first requirement of `c` that what is open does not meet, or null.
   function videoUnmet(c, info) {
@@ -200,6 +217,11 @@ export function install(g) {
   // ------------------------------------------------------------------------------------------------- tracks
   const INFO = new Float64Array(4)  // __native.camera.frame's [seq, width, height, timeMs]
   let watching = 0                  // <video> elements playing a camera: 'frame' events only while there are some
+  // A track knows its elements weakly (a WeakRef each, kept on the element): a <video> the page dropped with its
+  // srcObject still set is collected, and stops counting as one that wants frame events.
+  const refOf = (el) => el.__videoRef ?? Object.defineProperty(el, '__videoRef', { value: typeof WeakRef === 'function' ? new WeakRef(el) : { deref: () => el } }).__videoRef
+  const unwatch = () => { if (--watching === 0) C.watch(false) }
+  const dropped = g.FinalizationRegistry ? new g.FinalizationRegistry(({ track, ref }) => { if (track._elements.delete(ref)) unwatch() }) : null
   class MediaStreamTrack extends EventTarget {
     constructor(key, info, constraints, kind = 'audio') {
       if (key !== TOKEN) throw new TypeError('Illegal constructor')
@@ -239,7 +261,9 @@ export function install(g) {
       else if (this._nid && !this._remote) { N.stop(this._nid); byId.delete(this._nid); if (reg) reg.register(this, this._nid) }
       // Its <video> elements keep its last frame, but no frame event is owed them any more (the last one gone,
       // native stops sending them).
-      if (this._video) for (const el of [...this._elements]) this._detach(el)
+      // Each element hears of the last frame, if it has not yet, and one still waiting for a first frame is told
+      // there will be none (video.js: its play() is refused).
+      if (this._video) for (const el of this._shown()) { el.__videoFrame(); this._detach(el); el.__videoEnded() }
       if (fire) this.dispatchEvent(new Event('ended'))
       for (const s of this._streams) s._trackEnded()
     }
@@ -282,8 +306,20 @@ export function install(g) {
       return b
     }
     // A <video> shows this track (video.js): it hears of each new frame while it does.
-    _attach(el) { if (this._state !== 'live' || this._elements.has(el)) return; this._elements.add(el); if (++watching === 1) C.watch(true) }
-    _detach(el) { if (!this._elements.delete(el)) return; if (--watching === 0) C.watch(false) }
+    _attach(el) {
+      const ref = refOf(el)
+      if (this._state !== 'live' || this._elements.has(ref)) return
+      this._elements.add(ref); if (dropped) dropped.register(el, { track: this, ref }, ref)
+      if (++watching === 1) C.watch(true)
+    }
+    _detach(el) {
+      const ref = refOf(el)
+      if (!this._elements.delete(ref)) return
+      if (dropped) dropped.unregister(ref)
+      unwatch()
+    }
+    // The elements showing this track that are still there.
+    _shown() { const out = []; for (const ref of this._elements) { const el = ref.deref(); if (el) out.push(el) } return out }
     _setMuted(m) { if (this._muted === m || this._state !== 'live') return; this._muted = m; this.dispatchEvent(new Event(m ? 'mute' : 'unmute')) }
     clone() {
       if (this._video) {
@@ -332,7 +368,7 @@ export function install(g) {
   })
   if (C) C.onEvent((kind, id) => {
     const t = byIdV.get(id); if (!t) return
-    if (kind === 'frame') { for (const el of [...t._elements]) el.__videoFrame() }
+    if (kind === 'frame') { for (const el of t._shown()) el.__videoFrame() }
     else if (kind === 'ended') t._end(true)
     else if (kind === 'mute') t._setMuted(true)
     else if (kind === 'unmute') t._setMuted(false)
@@ -423,7 +459,7 @@ export function install(g) {
       const tracks = [], fail = (e) => { for (const t of tracks) t.stop(); throw e }
       if (c.video) {
         // The cameras are listed once the permission is there (a headset shows none before).
-        const plan = videoPlan(vc, cameras())
+        const plan = videoPlan(vc, camerasNow())
         if (plan.none) fail(err('NotFoundError', 'Requested device not found'))
         if (plan.unmet) fail(new OverconstrainedError(plan.unmet, `${plan.unmet} cannot be satisfied`))
         const r = C.open(plan.device.deviceId, plan.width, plan.height, plan.frameRate)
