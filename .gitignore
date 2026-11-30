@@ -26,3 +26,4 @@ build-linux-*/
 build-ci/
 apps/*/last.png
 build-tests/
+test-video-app/
