@@ -36,6 +36,10 @@ export function makeImageBitmap(g) {
       return Promise.resolve({ width: image.width, height: image.height, rgba: image.__rgba, premultiplied: image.__premultiplied })
     }
     if (typeof image === 'object') {
+      if (typeof image.__frameSource === 'function') {  // a <video> playing a camera (media/video.js): its current frame
+        image = image.__frameSource()
+        if (image === null) return Promise.reject(domError(g, 'InvalidStateError', 'createImageBitmap: the video has no frame yet'))
+      }
       if (image.__imageState === 'error') return Promise.reject(domError(g, 'InvalidStateError', 'createImageBitmap: the image is broken'))
       if (image.__imageState === 'loading' || image.__imageState === 'empty') return Promise.reject(domError(g, 'InvalidStateError', 'createImageBitmap: the image is not loaded'))
       const px = image.__rgba  // read once: on a secondary WebGL canvas this is a readback

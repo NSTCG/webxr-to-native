@@ -1050,6 +1050,8 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
     }
 
     drawImage(image, a, b, c, d, e, f, h, i) {
+      // A <video> playing a camera (media/video.js) draws its current frame; with none yet it draws nothing.
+      if (image !== null && typeof image === 'object' && typeof image.__frameSource === 'function') { image = image.__frameSource(); if (image === null) return }
       let pixels = sourcePixels(image)
       if (!pixels) return
       if (!this.canvas.__rgba) return

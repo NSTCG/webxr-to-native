@@ -45,8 +45,16 @@ export function isArrayBufferish(v) {
 
 // Anything texImage2D may take that is not a typed array, a PBO offset or null.
 export function isImageSource(v) {
+  if (typeof v === 'object' && v !== null && typeof v.__frameSource === 'function') return true  // a <video> (frameSource below)
   return typeof v === 'object' && v !== null && !isArrayBufferish(v) &&
     typeof v.width === 'number' && typeof v.height === 'number' && ('__rgba' in v || v.data != null)  // `in`, not a read: a WebGL canvas's __rgba is a getter that reads the whole drawing buffer back
+}
+
+// A source whose picture changes under it (a <video> playing a camera, media/video.js) hands out its current frame
+// as a plain image source, { width, height, __rgba, __premultiplied }, or null while it has none. Anything else is
+// its own source.
+export function frameSource(source) {
+  return source !== null && typeof source === 'object' && typeof source.__frameSource === 'function' ? source.__frameSource() : source
 }
 
 export class UploadScratch {
