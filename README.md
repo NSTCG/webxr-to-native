@@ -237,6 +237,9 @@ anchors themselves are in the headset's storage; the list `session.persistentAnc
 file, so clearing the app's data forgets the handles. An anchor saved in one room cannot be restored in another:
 `restorePersistentAnchor` rejects, and the handle stays listed for when the person is back.
 
+`apps/hello-anchors` checks the feature in one launch, and `apps/hello-persistent-anchors` saving and restoring
+(launch it twice: the second launch restores what the first left saved). Both run on the desktop hosts too.
+
 ### Shared spaces
 
 `xr.sharedSpaces: true` adds Quest Browser's experimental
@@ -262,6 +265,10 @@ Natively this is one spatial anchor shared to a group (`XR_META_spatial_entity_g
 `XR_META_colocation_discovery` (Horizon OS v71 or later, Quest 2 and later). It needs both headsets online, the
 app known to the store, and "Enhanced Spatial Services" switched on in each headset's settings; where any of that
 is missing the space stays the headset's own, with an empty `UUId`, and the log says which call failed.
+
+`apps/hello-shared` asks for the space, waits for it to settle and then logs its `UUId` and where the headset is
+in it every five seconds; it lays a square on the floor at the space's origin. Run on two headsets in one room,
+both should log the same `UUId` and show the square in the same place.
 
 ## Steam Frame
 
@@ -494,7 +501,8 @@ host/        the native host (C++20, CMake): app/ core/ gl/ js/ xr/ audio/ img/ 
              ios/ vision/, wamr/ the WebAssembly interpreter build, tests/ native unit tests
 runtime/     the browser surface in JavaScript (runtime/src) and its tests (runtime/test)
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
-apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-storage, hello-sw,
+apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-anchors,
+             hello-persistent-anchors, hello-shared, hello-storage, hello-sw,
              gl-bench) and the IWSDK benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain
