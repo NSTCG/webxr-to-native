@@ -562,6 +562,18 @@ if(HOST_TESTS)
   add_executable(camera_test tests/camera_test.cpp camera/camera.cpp core/loop.cpp)
   target_include_directories(camera_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(camera_test Threads::Threads)
+  # video.elements: the Y'CbCr conversion and the WebM demuxer's video track; with a libvpx on this machine
+  # (pkg-config), the player over the clips in tests/data too.
+  add_executable(video_test tests/video_test.cpp audio/webm.cpp video/decode.cpp video/player.cpp)
+  target_include_directories(video_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(VPX IMPORTED_TARGET vpx)
+  endif()
+  if(VPX_FOUND)
+    target_compile_definitions(video_test PRIVATE HOST_HAS_VPX)
+    target_link_libraries(video_test PkgConfig::VPX)
+  endif()
   # WP-26: the SQLite store under IndexedDB and the Cache API (no V8), when tools/setup-storage.sh has fetched SQLite.
   if(EXISTS ${TP}/sqlite/sqlite3.c)
     host_sqlite_library()
