@@ -1,16 +1,19 @@
-// hello-video: a <video> that plays a file (host.json video.elements): WebM with VP9 or VP8, decoded by libvpx.
+// hello-video: a <video> that plays a file (host.json video.elements): WebM with VP9 or VP8, decoded by the
+// platform's hardware decoder where there is one (a Quest) and by libvpx otherwise; the log says which.
 // The clip, assets/bars.webm (host/tests/video_test.cpp says how it is made): five bars, black, white, red, green
 // and blue, under a strip that is 0x20, 0x60, 0xA0 then 0xE0 grey for half a second each; 128x72, 24 fps, 2 s.
+// assets/tone.webm is its first second in VP8 with a 440 Hz tone beside it (Vorbis).
 //  1. canPlayType answers for WebM as pages ask it, and not for MP4
 //  2. setting src loads the video: metadata, the first frame, paused
 //  3. the colours are the clip's: black is black and white is white (studio range stretched), the primaries pure
 //  4. texImage2D(video) gives WebGL the same picture as drawImage
-//  5. a seek while paused shows the frame at its time; seeking then seeked fire
+//  5. a seek while paused brings the frame at its time; seeking then seeked fire
 //  6. playing: frames keep coming at the clip's rate, the clock runs at real time
 //  7. at the end: ended fires, paused; play() starts over
 //  8. loop goes around instead of ending
 //  9. two elements with one src are two playbacks
-// 10. a file that is not there: error fires, play() rejects
+// 10. a video with sound (VP8 and Vorbis) plays through unmuted, at the sound's pace
+// 11. a file that is not there: error fires, play() rejects
 // Then the clip, looping, inside a border that is green when all pass and red otherwise; the log ends with
 // "hello-video: PASS n/n" (or FAIL) and READY. Where the host has an immersive session (a headset, which shows
 // nothing of a page outside one) the page enters it and puts the picture on a panel in front of the wearer, logging
@@ -21,7 +24,9 @@ const check = (name, ok, detail = '') => { results.push(!!ok); log(`${ok ? 'PASS
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const timeout = (p, ms, what) => { let t; return Promise.race([p, new Promise((_, r) => { t = setTimeout(() => r(new Error(what + ' timed out')), ms) })]).finally(() => clearTimeout(t)) }
 const once = (el, type, ms = 5000) => timeout(new Promise((r) => el.addEventListener(type, r, { once: true })), ms, `'${type}'`)
-const SRC = '/assets/bars.webm'
+const SRC = '/assets/bars.webm', TONE = '/assets/tone.webm'
+// Which decoder plays an element, from the host (not a web API): "MediaCodec c2.qti.vp9.decoder", "libvpx VP9".
+const decoderOf = (v) => { const st = globalThis.__native?.video?.stats?.(v.__vstate?.handle); return st ? `${st.decoder}${st.hardware ? ', hardware' : ', software'}` : 'unknown' }
 
 let state = 'running', shown = null  // what the canvas shows: the border's colour, the <video> to draw
 const canvas = document.createElement('canvas'); document.body.appendChild(canvas)
@@ -136,6 +141,7 @@ async function run() {
   await once(v, 'canplay')
   check('src loads the video', v.videoWidth === 128 && v.videoHeight === 72 && Math.abs(v.duration - 2) < 0.05 && v.readyState === 4 && v.paused && v.currentTime === 0 &&
     seen.join() === 'loadedmetadata,loadeddata,canplay', `${v.videoWidth}x${v.videoHeight}, ${v.duration.toFixed(3)} s, loaded in ${Math.round(performance.now() - t0)} ms, events ${seen.join(' ')}`)
+  log(`decoder: ${decoderOf(v)}`)
   shown = v; v.requestVideoFrameCallback(function cb() { texFrames++; v.requestVideoFrameCallback(cb) }); texFrames++
 
   const first = grab2d(v)
@@ -146,12 +152,14 @@ async function run() {
   check('texImage2D(video) gives WebGL the same picture', viaGl.complete && worst === 0, `largest channel difference ${worst} over a grid of samples`)
 
   seen.length = 0
+  const s0 = performance.now()
   v.currentTime = 1.2
-  const atOnce = grab2d(v), wasSeeking = v.seeking
+  const wasSeeking = v.seeking, clockAtOnce = v.currentTime
   await once(v, 'seeked')
-  check('a seek while paused shows its frame', stripIs(atOnce, 0xA0) && barsOk(atOnce) && wasSeeking && !v.seeking && v.paused && Math.abs(v.currentTime - 1.2) < 0.001 && seen.join() === 'seeking,seeked',
-    `strip ${strip(atOnce)} at ${v.currentTime.toFixed(3)} s, events ${seen.join(' ')}`)
-  v.currentTime = 0.6; const back = grab2d(v); await once(v, 'seeked')
+  const sought = grab2d(v), took = performance.now() - s0
+  check('a seek while paused brings its frame', stripIs(sought, 0xA0) && barsOk(sought) && wasSeeking && !v.seeking && v.paused && Math.abs(clockAtOnce - 1.2) < 0.001 && Math.abs(v.currentTime - 1.2) < 0.001 && seen.join() === 'seeking,seeked',
+    `strip ${strip(sought)} at ${v.currentTime.toFixed(3)} s after ${took.toFixed(0)} ms, events ${seen.join(' ')}`)
+  v.currentTime = 0.6; await once(v, 'seeked'); const back = grab2d(v)
   check('a seek back too', stripIs(back, 0x60), `strip ${strip(back)}`)
 
   v.currentTime = 0; await once(v, 'seeked'); seen.length = 0
@@ -176,10 +184,25 @@ async function run() {
   w.currentTime = 1.7; await once(w, 'seeked')
   v.pause(); v.currentTime = 0.2; await once(v, 'seeked')
   const fv = grab2d(v), tv = v.currentTime; const fw = grab2d(w)
+  log(`second element's decoder: ${decoderOf(w)}`)
   await w.play(); await sleep(200)
   check('two elements with one src are two playbacks', stripIs(fv, 0x20) && stripIs(fw, 0xE0) && v.paused && !w.paused && v.currentTime === tv && w.currentTime > 1.7,
     `one paused at ${v.currentTime.toFixed(2)} s (strip ${strip(fv)}), one playing at ${w.currentTime.toFixed(2)} s (strip ${strip(fw)})`)
   w.pause(); w.removeAttribute('src'); w.load()
+
+  // Sound: the element is not muted, so its audio track is decoded and played, and the picture follows its clock.
+  const t = document.createElement('video'); t.volume = 0.2; const tSeen = []
+  for (const e of ['playing', 'ended', 'error']) t.addEventListener(e, () => tSeen.push(e))
+  t.src = TONE
+  try {
+    const a0 = performance.now(); await timeout(t.play(), 5000, 'play() of the clip with sound')
+    await sleep(500); const half = t.currentTime, mid = grab2d(t)
+    await once(t, 'ended', 4000)
+    const wall = (performance.now() - a0) / 1000
+    check('a video with sound plays through unmuted', t.duration > 0.95 && t.duration < 1.05 && half > 0.3 && half < 0.7 && barsOk(mid, 12) && t.ended && wall > 0.9 && wall < 1.6 && tSeen.join() === 'playing,ended',
+      `${decoderOf(t)}; ${t.duration.toFixed(2)} s played in ${wall.toFixed(2)} s, at ${half.toFixed(2)} s after half a second, events ${tSeen.join(' ')}`)
+  } catch (e) { check('a video with sound plays through unmuted', false, `${e?.name}: ${e?.message ?? e}; ${t.error?.message ?? ''}`) }
+  t.removeAttribute('src'); t.load()
 
   const bad = document.createElement('video'); let errored = false; bad.addEventListener('error', () => { errored = true })
   bad.src = '/assets/nothing-here.webm'
@@ -221,7 +244,8 @@ async function immersive(v) {
     const now = performance.now()
     if (now - last >= 2000) {
       const vid = (texFrames - lastTex) * 1000 / (now - last), disp = displayFrames * 1000 / (now - last)
-      log(`xr: video ${vid.toFixed(1)} fps, display ${disp.toFixed(1)} fps, upload ${(uploadMs / Math.max(1, uploads)).toFixed(2)} ms a frame`)
+      const q = v.getVideoPlaybackQuality()
+      log(`xr: video ${vid.toFixed(1)} fps, display ${disp.toFixed(1)} fps, upload ${(uploadMs / Math.max(1, uploads)).toFixed(2)} ms a frame, ${q.droppedVideoFrames} of ${q.totalVideoFrames} frames passed over, ${decoderOf(v)}`)
       if (++reports === 2) { log(`${vid > 24 * 0.75 ? 'PASS' : 'FAIL'} frames keep coming in the XR session (${vid.toFixed(1)} fps of 24)`); log('XR READY') }
       displayFrames = 0; last = now; lastTex = texFrames; uploadMs = 0; uploads = 0
     }

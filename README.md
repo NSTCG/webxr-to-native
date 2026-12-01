@@ -76,11 +76,14 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   `srcObject` plays it (`videoWidth`, the load events, `requestVideoFrameCallback`), and its frames go into
   `texImage2D`, `drawImage` and `createImageBitmap`, in and out of an XR session. See
   [The headset's cameras](#the-headsets-cameras).
-- **Video** (opt-in, `video.elements`): a `<video>` plays a WebM file with VP9 or VP8 (libvpx), fetched whole and
-  decoded as it plays. Its frames go into `texImage2D`, `drawImage` and `createImageBitmap`, in and out of an XR
-  session, so a Three.js `VideoTexture` works as it is: `play`, `pause`, `loop`, `currentTime` (a seek shows its
-  frame at once, paused too), `ended`, the load and seek events, `requestVideoFrameCallback`, `canPlayType`. On
-  Quest, Android phones, macOS and Linux. See the limits below.
+- **Video** (opt-in, `video.elements`): a `<video>` plays a WebM file with VP9 or VP8, fetched whole and decoded
+  as it plays, on a thread of its own: by the headset's hardware decoder (MediaCodec) on Quest and Android phones,
+  by libvpx on macOS and Linux and wherever the hardware decoder is missing or fails. Its frames go into
+  `texImage2D`, `drawImage` and `createImageBitmap`, in and out of an XR session, so a Three.js `VideoTexture`
+  works as it is: `play`, `pause`, `loop`, `currentTime` (`seeking` until the frame is there, paused too), `ended`,
+  the load and seek events, `requestVideoFrameCallback`, `getVideoPlaybackQuality`, `canPlayType`. The file's audio
+  track (Vorbis, Opus) plays through the Web Audio graph at the element's `volume`, and the picture follows its
+  clock. See the limits below.
 - **Network and storage**:
   - `fetch` and `XMLHttpRequest` read from the bundled assets, and from an allow-list of HTTPS origins.
   - `localStorage` and `Blob` URLs.
@@ -120,10 +123,10 @@ What it does not do:
   scene. Where a page's HTML UI would make a choice (a "VR" button, a privacy prompt), a short boot script can
   make it: `web.inject` below.
 - A `<video>` plays a file only with `video.elements`, and then WebM with 8-bit VP9 or VP8 only: no MP4 / H.264 /
-  AV1, no 10-bit video, no `<source>` children, no streaming (Media Source Extensions) and no sound, since a
-  video's audio track is not played (play the sound from an `<audio>` or the Web Audio graph beside it). Frames are
-  decoded on the page's thread, in software: sized for clips and textures, not for a 4K film. Not in the Windows,
-  iOS and visionOS hosts.
+  AV1, no 10-bit video, no `<source>` children, no streaming (Media Source Extensions). The file is held in memory
+  whole, and so is its sound once decoded (at the first unmuted play; a minute of stereo is about 23 MB). Each
+  frame reaches the page as RGBA, converted and uploaded on the CPU whichever decoder made it: fine for clips and
+  video textures, not the way to show a 4K film. Not in the Windows, iOS and visionOS hosts.
 - No WebGPU.
 - No WebXR `camera-access` (Quest Browser has none either), and no camera pose or lens data: a page gets the
   cameras' pictures, not where they were taken from. No camera on the phone build or on a Quest 2 or Pro.
@@ -394,7 +397,8 @@ leaves one off carries none of its native code or permissions, and its page does
 | `gl.withholdExtensions` | `[]` | WebGL extension names to hide from the page |
 | `gc.*` | | when V8 collects garbage: `enabled`, `semiSpaceMB` (16), `minorAfterSubmit` (0.25), `idle`, `idleMarginMs`, `flags` |
 | `audio.elements` | `false` | `<audio>` / `new Audio()` play through the Web Audio graph (fetched and decoded whole) |
-| `video.elements` | `false` | `<video>` plays WebM files with VP9 or VP8 (libvpx, built for Android on first need by `tools/setup-video.sh`; macOS and Linux link the system's: `brew install libvpx pkg-config`, `libvpx-dev`) |
+| `video.elements` | `false` | `<video>` plays WebM files with VP9 or VP8 (libvpx is built for Android on first need by `tools/setup-video.sh`; macOS and Linux link the system's: `brew install libvpx pkg-config`, `libvpx-dev`) |
+| `video.hardware` | `true` | Android: decode with the platform's hardware decoder (MediaCodec) where it has one for the codec; `false`: libvpx always |
 | `audio.maxNodes` | `512` | the audio graph's node limit |
 | `android.formFactor` | `quest` | `phone` builds a phone APK: no OpenXR, a phone manifest, touch input |
 | `android.frameRate` | `60` | phones: the page's frame rate on a 90/120 Hz display |
