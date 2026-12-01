@@ -95,6 +95,7 @@ bool Host::startJs() {
 #ifdef HOST_HAS_MICROPHONE
     installMedia(ctx, native, svc_);  // host.json media.microphone (WP-25); before installAudio, which binds its tracks
 #endif
+    if (config_.at("media").bo("camera", false)) installCamera(ctx, native, svc_);  // host.json media.camera: here the test pattern (debug.cameraPattern)
     installWebGL(ctx, native, svc_); installImages(ctx, native, svc_); installAudio(ctx, native, svc_); installXr(ctx, native, svc_); installWorkers(ctx, native, svc_); installPlatform(ctx, native, svc_); installWasmInterp(ctx, native, svc_); installRtc(ctx, native, svc_);
 #ifdef HOST_HAS_VPX
     installVideo(ctx, native, svc_);

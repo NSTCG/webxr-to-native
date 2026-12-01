@@ -49,6 +49,11 @@ development and experiments; the Quest is the main target, and the Steam Frame r
     runtime's alpha-blend environment mode where there is none, as on the Steam Frame). `offerSession` is supported.
   - **Spaces:** `local`, `local-floor` and `bounded-floor` reference spaces; `xr.baseSpace: "local-floor"` makes
     `XR_EXT_local_floor` the base space where the runtime has it.
+  - **Anchors:** `XRFrame.createAnchor` and `trackedAnchors` over the runtime's spatial anchors, in VR and AR, and
+    Quest Browser's persistent anchors (`requestPersistentHandle`, `persistentAnchors`, `restorePersistentAnchor`,
+    `deletePersistentAnchor`): an object placed on a real table is there on the next launch.
+  - **A space shared by the headsets in a room:** Quest Browser's experimental `shared` feature and reference
+    space, with its `UUId` (opt-in, `xr.sharedSpaces`; see [Shared spaces](#shared-spaces)).
   - **Layers:** projection layers (`XRWebGLBinding`, texture arrays for multiview), and `XRWebGLLayer` with 4x MSAA.
   - **Input:** Touch controllers with gamepads and haptics, hand tracking with 25 joints, the hand's menu gesture;
     the input profile names the page sees are configurable (`xr.controllerProfiles`).
@@ -66,6 +71,11 @@ development and experiments; the Quest is the main target, and the Steam Frame r
     (volume, `muted`, pause, `ended`); a `srcObject` stream plays live.
   - `AnalyserNode`, and, opt-in with `media.microphone`, the microphone: `getUserMedia({ audio })` (the headset's
     permission prompt, echo cancellation) into a `MediaStreamAudioSourceNode`.
+- **Camera** (opt-in, `media.camera`): `getUserMedia({ video })` gives the Quest 3 and 3S passthrough cameras, the
+  way Quest Browser does. The left and right camera are two devices; a `<video>` with the stream as its
+  `srcObject` plays it (`videoWidth`, the load events, `requestVideoFrameCallback`), and its frames go into
+  `texImage2D`, `drawImage` and `createImageBitmap`, in and out of an XR session. See
+  [The headset's cameras](#the-headsets-cameras).
 - **Network and storage**:
   - `fetch` and `XMLHttpRequest` read from the bundled assets, and from an allow-list of HTTPS origins.
   - `localStorage` and `Blob` URLs.
@@ -90,8 +100,12 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   - A light DOM: `document`, the elements `index.html` declares, events, pointer and keyboard input outside XR.
   - `index.html`'s classic inline scripts, run before the entry as in a browser (opt-in: `web.inlineScripts`).
   - `navigator.userAgent` reads like Quest Browser's (Chrome for Android's in a phone build).
-  - `navigator.horizon` exposes the Meta Platform SDK (entitlement, user, leaderboards, achievements) when the
-    app bundles it.
+  - `navigator.horizon` exposes the Meta Platform SDK (entitlement, user, age category, leaderboards,
+    achievements, in-app purchases) when the app bundles it.
+  - In-app purchases the way a Horizon Store PWA makes them in Quest Browser: the Digital Goods API
+    (`getDigitalGoodsService('https://quest.meta.com/billing')`: `getDetails`, `listPurchases`, `consume`) and a
+    `PaymentRequest` for the checkout, so a shop written for the PWA runs as it is. The same calls by SKU are
+    `navigator.horizon.iap` (`products`, `purchases`, `purchase`, `consume`).
   - Steamworks, with `steam.appId`: `__native.steam` (the account, Web API tickets, ownership, friends, lobbies and
     invitations, rich presence, join requests), for the game's own bridge to build on; not a web API.
   - `window.close()` ends the app.
@@ -100,7 +114,18 @@ What it does not do:
 - The page's HTML and CSS are never laid out or drawn: there is no layout engine. Menus have to be in the 3D
   scene. Where a page's HTML UI would make a choice (a "VR" button, a privacy prompt), a short boot script can
   make it: `web.inject` below.
-- No `<video>` playback (`<audio>` with `audio.elements`), no camera, no WebGPU.
+- No `<video>` playback of a file (`<audio>` with `audio.elements`; a `<video>` plays a camera with
+  `media.camera`), no WebGPU.
+- No WebXR `camera-access` (Quest Browser has none either), and no camera pose or lens data: a page gets the
+  cameras' pictures, not where they were taken from. No camera on the phone build or on a Quest 2 or Pro.
+- Purchases are the Horizon Store's add-ons (durables and consumables): no subscriptions, as in Quest Browser, and
+  nothing for Steam, whose purchases go through a game's own server. Without the Meta Platform SDK (the desktop
+  hosts, a phone build) `getDigitalGoodsService` is absent, as in a browser without the API.
+- Anchors need the runtime's spatial anchors (`XR_FB_spatial_entity`): where a runtime lists none, an optional
+  `anchors` is dropped and a required one refused. The Vision Pro host has none yet. The desktop hosts stand in
+  fixed poses for them, saved between launches, so a game's anchor code can be tried at a desk.
+- A shared space is shared between installs of the same app. The native build and the game's page in Quest Browser
+  are different apps to the headset, so a player in one cannot join a space of the other.
 
 ## How it works
 
@@ -182,6 +207,69 @@ never as arguments. The inspector is off in a release build, and the runtime shi
 map (0.7 MB instead of 2.6). Uploading to a store is up to the game (Meta's `ovr-platform-util` takes the APK as it
 is).
 
+## Store features on the Quest
+
+### In-app purchases
+
+With the Meta Platform SDK bundled and `app.metaAppId` set, a page buys add-ons as a Horizon Store PWA does:
+
+```js
+const service = await window.getDigitalGoodsService('https://quest.meta.com/billing')
+const [item] = await service.getDetails(['hat_red'])          // itemId, title, description, price { currency, value }
+const request = new PaymentRequest([{ supportedMethods: 'https://quest.meta.com/billing', data: { sku: 'hat_red' } }],
+  { total: { label: 'Total', amount: { currency: 'USD', value: '0' } } })
+const response = await request.show()                         // the store's checkout, over the game
+await response.complete('success')
+await service.consume(response.details.purchaseToken)         // a consumable, once it has been granted
+const owned = await service.listPurchases()                   // [{ itemId, purchaseToken }]
+```
+
+The purchase token is the store's purchase id. `navigator.horizon.iap` has the same by SKU, with what the SDK
+knows beyond the web API (`formattedPrice` in the viewer's currency, the product type, grant and expiry times).
+The store answers only for an app and a viewer it knows: the add-ons defined in the Developer Dashboard,
+"In-app purchases and/or downloadable content" granted in the app's Data Use Checkup, and a viewer entitled to
+the app. Where the SDK cannot initialise, every call rejects.
+
+### Anchors
+
+Nothing to configure: `anchors` is granted when asked for. A persistent handle is the anchor's UUID. The saved
+anchors themselves are in the headset's storage; the list `session.persistentAnchors` answers from is the app's own
+file, so clearing the app's data forgets the handles. An anchor saved in one room cannot be restored in another:
+`restorePersistentAnchor` rejects, and the handle stays listed for when the person is back.
+
+`apps/hello-anchors` checks the feature in one launch, and `apps/hello-persistent-anchors` saving and restoring
+(launch it twice: the second launch restores what the first left saved). Both run on the desktop hosts too.
+
+### Shared spaces
+
+`xr.sharedSpaces: true` adds Quest Browser's experimental
+[shared space](https://github.com/cabanier/shared-spaces): a page that asks for the `shared` feature and then for
+the `shared` reference space gets a space whose origin and `UUId` are the same on every headset in the room that
+runs the same app, so poses can be sent between them as they are and the `UUId` is the key they find each other by
+on the game's own server.
+
+```js
+const session = await navigator.xr.requestSession('immersive-ar', { optionalFeatures: ['shared'] })
+const shared = await session.requestReferenceSpace('shared')
+shared.addEventListener('reset', () => join(shared.UUId))    // this headset joined a space another one made
+// shared.UUId is '' until the space has settled; a headset that made the space gets no reset: poll it too
+```
+
+As in the browser, the space starts as the headset's own floor origin with an empty `UUId`. The host listens a few
+seconds for a space in the room. Hearing one, it loads that space's anchor, moves the origin onto it, sets the
+`UUId` and fires `reset`. Hearing none, it makes one at its own origin (no `reset`) and announces it; the others
+join. Every headset in a space announces it, so it lasts until the last one leaves, and two headsets that each
+made one at the same moment settle on one of them.
+
+Natively this is one spatial anchor shared to a group (`XR_META_spatial_entity_group_sharing`) and found through
+`XR_META_colocation_discovery` (Horizon OS v71 or later, Quest 2 and later). It needs both headsets online, the
+app known to the store, and "Enhanced Spatial Services" switched on in each headset's settings; where any of that
+is missing the space stays the headset's own, with an empty `UUId`, and the log says which call failed.
+
+`apps/hello-shared` asks for the space, waits for it to settle and then logs its `UUId` and where the headset is
+in it every five seconds; it lays a square on the floor at the space's origin. Run on two headsets in one room,
+both should log the same `UUId` and show the square in the same place.
+
 ## Steam Frame
 
 The Frame runs Android apps in Lepton, Valve's Android 11 container on SteamOS, so an APK from this toolkit runs
@@ -247,7 +335,7 @@ with the same key (`--release --keystore`): Android won't install an APK over on
 ## host.json
 
 Paths are relative to the `host.json`. Every key is optional except `app.package` for an APK and `web.dist` for a
-game. The web features a WebGL game rarely needs (Intl on Android, the microphone, IndexedDB, the Cache API,
+game. The web features a WebGL game rarely needs (Intl on Android, the microphone, the camera, IndexedDB, the Cache API,
 service workers, Canvas text, SVG, inline scripts, WebRTC) are off unless the game turns them on. A game that
 leaves one off carries none of its native code or permissions, and its page does not see the API.
 
@@ -275,6 +363,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `storage.indexedDB`, `storage.cache` | `false` | IndexedDB, the Cache API (SQLite, under the app's files) |
 | `storage.quotaMB` | `1024` | the origin's databases together; past it a write fails with `QuotaExceededError` |
 | `media.microphone` | `false` | `getUserMedia` for audio; adds the `RECORD_AUDIO` permission, asked for on first use (Android, macOS) |
+| `media.camera` | `false` | `getUserMedia` for video: the passthrough cameras of a Quest 3 or 3S; adds the `HEADSET_CAMERA` permission, asked for on first use |
 | `js.intl` | `false` | Android: link the V8 with ICU (+4.5 MB APK) for `Intl`; the other hosts always have it |
 | `xr.autoEnter` | `false` | grant the page's `offerSession` at launch (enter XR without a click) |
 | `xr.preferredRate` | the runtime's | display refresh rate to ask for (72, 80, 90, 120) |
@@ -283,6 +372,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `xr.invalidate` | `true` | discard depth after each frame (saves bandwidth on tilers) |
 | `xr.baseSpace` | `stage` | `local-floor`: the base space is `XR_EXT_local_floor` where the runtime has it |
 | `xr.controllerProfiles` | Touch's | the WebXR input profiles the page sees for the controllers, most specific first |
+| `xr.sharedSpaces` | `false` | the `shared` feature and reference space: asks the runtime for colocation discovery and anchor sharing, and adds their two permissions to the manifest ([Shared spaces](#shared-spaces)) |
 | `xr.renderModels` | `false` | the runtime's own controller models (`XR_EXT_render_model`) as `XRFrame.getRenderModel(inputSource)` |
 | `xr.srgbSwapchain` | `false` | an sRGB swapchain with alpha, drawn through RGBA8 texture views (runtimes with no RGBA8 swapchain and GL without `EXT_sRGB_write_control`) |
 | `xr.clearFrame` | `false` | clear an `XRWebGLLayer` before each frame, as a browser does (one queued GL op); for engines that do not clear it themselves, like Wonderland |
@@ -303,6 +393,36 @@ leaves one off carries none of its native code or permissions, and its page does
 | `debug.inspector`, `debug.port` | `true`, `9229` | the V8 inspector and the debug bridge (off in release builds) |
 | `debug.workers` | `false` | log every worker message |
 | `mode` | `js` | `native-clear`: no page at all, only a cleared stereo frame (a bring-up test) |
+
+## The headset's cameras
+
+With `"media": { "camera": true }` a page reaches the passthrough cameras of a Quest 3 or 3S (Horizon OS v74 or
+later) through `getUserMedia`, as it does in Quest Browser:
+
+```js
+const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 960 } })
+video.srcObject = stream; await video.play()
+// each frame: gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video)
+```
+
+- **Devices.** `enumerateDevices()` lists two `videoinput`s once the permission is granted, the left camera first:
+  `camera2 50, facing back (left)` and `camera2 51, facing back (right)`. Both are `facingMode: 'environment'`;
+  `deviceId` picks one, and the two run side by side.
+- **Sizes and rates.** A camera captures at the sizes it lists, from 320x240 to 1280x960, 1280x1280 and 1728x1728,
+  at up to 60 frames a second. Nothing is scaled: a track gets the listed size nearest its constraints, and
+  640x480 at 30 with none, a browser's default. A camera that is open keeps its size, so a second
+  `getUserMedia` on it gets the same one, or `OverconstrainedError` where it requires another.
+- **Permission.** Asked for at the page's first `getUserMedia({ video })`, with the system's dialog;
+  `navigator.permissions.query({ name: 'camera' })` follows it. Camera frames are user data under Meta's
+  Developer Data Use Policy.
+- **Cost.** Frames are converted to RGBA off the page's thread, and copied into the texture when the page
+  uploads one: about 1 ms of the page's frame for 1280x960 on a Quest 3.
+- **Sleep.** When the headset sleeps the cameras close and the tracks fire `mute`; they open again, with `unmute`,
+  when it wakes.
+
+`apps/hello-camera` checks all of this and then shows the picture on a panel in an immersive session, inside a
+border that is green when every check passed. `"debug": { "cameraPattern": true }` puts a generated test pattern in the cameras' place,
+on the headset and on the desktop hosts, which have no camera otherwise.
 
 ## Debugging
 
@@ -363,7 +483,7 @@ ANGLE slice, plus 10 to 17 GB of checkouts. Each archive carries the licences of
 npm run test:runtime                                   # the JS runtime against fake natives (node --test)
 cmake -S host -B build-tests -G Ninja -DHOST_TESTS=ON && ninja -C build-tests
 # no Ninja on PATH? the SDK's: -DCMAKE_MAKE_PROGRAM="$(ls tools/sdk/android/cmake/*/bin/ninja)"
-for t in json_test loop_test audio_test image_test gl_queue_test render_models_test storage_test; do build-tests/$t; done
+for t in json_test loop_test audio_test image_test gl_queue_test render_models_test anchors_test camera_test storage_test; do build-tests/$t; done
 node tools/test.mjs                                    # on a headset: every app in apps/ against its expected.png
 ```
 
@@ -376,12 +496,13 @@ costs (`tools/bench.mjs`).
 
 ```
 host/        the native host (C++20, CMake): app/ core/ gl/ js/ xr/ audio/ img/ net/ store/ platform/ rtc/
-             media/ (microphone) storage/ (IndexedDB, Cache API) steam/ (Steamworks),
+             media/ (microphone) camera/ storage/ (IndexedDB, Cache API) steam/ (Steamworks),
              android/ the Quest and phone glue, emu/ the emulated headset of the desktop hosts, mac/ win/ linux/
              ios/ vision/, wamr/ the WebAssembly interpreter build, tests/ native unit tests
 runtime/     the browser surface in JavaScript (runtime/src) and its tests (runtime/test)
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
-apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-storage, hello-sw,
+apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-anchors,
+             hello-persistent-anchors, hello-shared, hello-storage, hello-sw,
              gl-bench) and the IWSDK benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain

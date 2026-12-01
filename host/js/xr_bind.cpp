@@ -35,7 +35,7 @@ void xrBegin(const v8::FunctionCallbackInfo<v8::Value>& a) {
     else if (kv.second.type == Json::Array) { v8::Local<v8::Array> arr = v8::Array::New(iso, (int)kv.second.arr.size()); for (size_t i = 0; i < kv.second.arr.size(); ++i) arr->Set(ctx, (uint32_t)i, v8::Number::New(iso, kv.second.arr[i].num)).Check(); bind::set(ctx, r, kv.first.c_str(), arr); } }
   a.GetReturnValue().Set(r);
 }
-void xrEnd(const v8::FunctionCallbackInfo<v8::Value>&) { if (g_svc->xrEnd) g_svc->xrEnd(); }
+void xrEnd(const v8::FunctionCallbackInfo<v8::Value>&) { if (g_svc->xr) g_svc->xr->anchors().endSession(); if (g_svc->xrEnd) g_svc->xrEnd(); }
 void xrOnFrame(const v8::FunctionCallbackInfo<v8::Value>& a) { if (a[0]->IsFunction()) g_onFrame.Reset(a.GetIsolate(), a[0].As<v8::Function>()); else g_onFrame.Reset(); }
 void xrOnEvent(const v8::FunctionCallbackInfo<v8::Value>& a) { if (a[0]->IsFunction()) g_onEvent.Reset(a.GetIsolate(), a[0].As<v8::Function>()); else g_onEvent.Reset(); }
 void xrSetDepthRange(const v8::FunctionCallbackInfo<v8::Value>& a) { if (g_svc->xr) g_svc->xr->setDepthRange((float)bind::num(a, 0), (float)bind::num(a, 1)); }
@@ -48,6 +48,8 @@ void xrCaps(const v8::FunctionCallbackInfo<v8::Value>& a) {
   OpenXrDevice* xr = g_svc->xr;
   bind::setBool(ctx, o, "passthrough", xr && xr->passthroughSupported()); bind::setBool(ctx, o, "scene", xr && xr->sceneSupported());
   bind::setBool(ctx, o, "capture", xr && xr->scene().captureSupported()); bind::setBool(ctx, o, "hands", xr && xr->hasHandTracking());
+  bind::setBool(ctx, o, "anchors", xr && xr->anchors().supported()); bind::setBool(ctx, o, "persistentAnchors", xr && xr->anchors().persistenceSupported());
+  bind::setBool(ctx, o, "shared", xr && xr->anchors().sharedSupported());
   a.GetReturnValue().Set(o);
 }
 void xrSetPassthrough(const v8::FunctionCallbackInfo<v8::Value>& a) { if (g_svc->xr) g_svc->xr->scene().setPassthroughVisible(bind::boolean(a, 0, true)); }
@@ -127,6 +129,58 @@ void xrRenderModelPoses(const v8::FunctionCallbackInfo<v8::Value>& a) {
   }
   a.GetReturnValue().Set(g_renderModelPoses.Get(iso));
 }
+// Spatial anchors and the room's shared space (xr/xr_anchors.h). An operation the runtime answers later returns an
+// operation id (0: refused) and ends in one 'anchor' event (id, then the anchor's slot, -2 for done without one,
+// -1 for failed), sent ahead of a frame's callback.
+//   anchorCreate(px, py, pz, qx, qy, qz, qw) -> op     a pose in the base space, at the running frame's time
+//   anchorRelease(slot)                                 the page deleted the anchor
+//   anchorPersist(slot) -> op, anchorRestore(uuid) -> op, anchorErase(uuid) -> op
+//   anchorUuid(slot) -> string, anchorsPersisted() -> [uuid], anchorsEnd()
+//   anchorPoses() -> Float32Array((64 + 1) x 8): valid, pos xyz, quat xyzw per slot; the last block is the shared space
+//   sharedStart(px, py, pz, qx, qy, qz, qw) -> bool     the page's local-floor origin in the base space
+//   sharedStop(), sharedUuid() -> string ('' until settled); a 'shared' event (moved 0 | 1) when it settles
+void readPose(const v8::FunctionCallbackInfo<v8::Value>& a, float pos[3], float quat[4]) {
+  for (int i = 0; i < 3; ++i) pos[i] = (float)bind::num(a, i);
+  for (int i = 0; i < 4; ++i) quat[i] = (float)bind::num(a, 3 + i, i == 3 ? 1 : 0);
+}
+void xrAnchorCreate(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  OpenXrDevice* xr = g_svc->xr; float pos[3], quat[4]; readPose(a, pos, quat);
+  a.GetReturnValue().Set(xr ? xr->anchors().create(xr->baseSpace(), xr->displayTime(), pos, quat) : 0u);
+}
+void xrAnchorRelease(const v8::FunctionCallbackInfo<v8::Value>& a) { if (g_svc->xr) g_svc->xr->anchors().release(bind::i32(a, 0, -1)); }
+void xrAnchorPersist(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(g_svc->xr ? g_svc->xr->anchors().persist(bind::i32(a, 0, -1)) : 0u); }
+void xrAnchorRestore(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(g_svc->xr ? g_svc->xr->anchors().restore(bind::string(a, 0)) : 0u); }
+void xrAnchorErase(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(g_svc->xr ? g_svc->xr->anchors().erase(bind::string(a, 0)) : 0u); }
+void xrAnchorUuid(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(bind::str(a.GetIsolate(), g_svc->xr ? g_svc->xr->anchors().uuidOf(bind::i32(a, 0, -1)) : std::string())); }
+void xrAnchorsPersisted(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext(); v8::Local<v8::Array> arr = v8::Array::New(iso);
+  if (g_svc->xr) { uint32_t n = 0; for (const std::string& id : g_svc->xr->anchors().persisted()) arr->Set(ctx, n++, bind::str(iso, id)).Check(); }
+  a.GetReturnValue().Set(arr);
+}
+void xrAnchorsEnd(const v8::FunctionCallbackInfo<v8::Value>&) { if (g_svc->xr) g_svc->xr->anchors().endSession(); }
+v8::Global<v8::Float32Array> g_anchorPoses; float* g_anchorPosesCopy = nullptr;  // the copy: where V8 cannot alias the device's record
+void xrAnchorPoses(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  v8::Isolate* iso = a.GetIsolate();
+  if (!g_svc->xr) { a.GetReturnValue().SetNull(); return; }
+  if (g_anchorPoses.IsEmpty()) {
+    const size_t bytes = (size_t)XrAnchors::kPoseRecordLength * sizeof(float);
+#ifdef V8_ENABLE_SANDBOX
+    auto store = v8::ArrayBuffer::NewBackingStore(iso, bytes);
+    g_anchorPosesCopy = (float*)store->Data();
+#else
+    auto store = v8::ArrayBuffer::NewBackingStore((void*)g_svc->xr->anchors().poseRecord(), bytes, [](void*, size_t, void*) {}, nullptr);
+#endif
+    g_anchorPoses.Reset(iso, v8::Float32Array::New(v8::ArrayBuffer::New(iso, std::move(store)), 0, (size_t)XrAnchors::kPoseRecordLength));
+  }
+  a.GetReturnValue().Set(g_anchorPoses.Get(iso));
+}
+void xrSharedStart(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  float pos[3], quat[4]; readPose(a, pos, quat);
+  a.GetReturnValue().Set(g_svc->xr && g_svc->loop && g_svc->xr->anchors().startShared(pos, quat, g_svc->loop->now()));
+}
+void xrSharedStop(const v8::FunctionCallbackInfo<v8::Value>&) { if (g_svc->xr) g_svc->xr->anchors().stopShared(); }
+void xrSharedUuid(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(bind::str(a.GetIsolate(), g_svc->xr ? g_svc->xr->anchors().sharedUuid() : std::string())); }
+
 void xrState(const v8::FunctionCallbackInfo<v8::Value>& a) {
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext(); v8::Local<v8::Object> o = v8::Object::New(iso);
   bool running = g_svc->xr && g_svc->xr->sessionRunning(); XrSessionState st = g_svc->xr ? g_svc->xr->state() : XR_SESSION_STATE_UNKNOWN;
@@ -144,6 +198,12 @@ void installXr(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostSer
   bind::fn(ctx, xr, "caps", xrCaps); bind::fn(ctx, xr, "setPassthrough", xrSetPassthrough); bind::fn(ctx, xr, "requestSceneCapture", xrRequestSceneCapture);
   bind::fn(ctx, xr, "sceneRefresh", xrSceneRefresh); bind::fn(ctx, xr, "scenePoses", xrScenePoses); bind::fn(ctx, xr, "sceneEntities", xrSceneEntities);
   bind::fn(ctx, xr, "renderModels", xrRenderModels); bind::fn(ctx, xr, "renderModelPoses", xrRenderModelPoses);
+  bind::fn(ctx, xr, "anchorCreate", xrAnchorCreate); bind::fn(ctx, xr, "anchorRelease", xrAnchorRelease); bind::fn(ctx, xr, "anchorPersist", xrAnchorPersist);
+  bind::fn(ctx, xr, "anchorRestore", xrAnchorRestore); bind::fn(ctx, xr, "anchorErase", xrAnchorErase); bind::fn(ctx, xr, "anchorUuid", xrAnchorUuid);
+  bind::fn(ctx, xr, "anchorsPersisted", xrAnchorsPersisted); bind::fn(ctx, xr, "anchorsEnd", xrAnchorsEnd); bind::fn(ctx, xr, "anchorPoses", xrAnchorPoses);
+  bind::fn(ctx, xr, "sharedStart", xrSharedStart); bind::fn(ctx, xr, "sharedStop", xrSharedStop); bind::fn(ctx, xr, "sharedUuid", xrSharedUuid);
+  // The saved anchors' UUIDs are the app's own list, beside its other files.
+  if (svc.xr && !svc.filesDir.empty()) svc.xr->anchors().setIndexPath(svc.filesDir + "/xr-anchors.txt");
 }
 
 bool xrHasFrameCallback() { return !g_onFrame.IsEmpty(); }
@@ -166,6 +226,14 @@ void xrDispatchFrame(v8::Isolate* iso, v8::Local<v8::Context> ctx, const XrFrame
   { float* o = g_inputPtr + 2 * HAND_STRIDE; const XrInputState& in = f.input;   // the gaze (record.js I.GAZE_*)
     o[0] = in.gazeActive; o[1] = in.gaze.valid; for (int i = 0; i < 3; ++i) o[2 + i] = in.gaze.pos[i]; for (int i = 0; i < 4; ++i) o[5 + i] = in.gaze.quat[i];
     o[9] = in.gazePressed; o[10] = in.gazeValue; }
+  // What the anchors finished since the last frame, ahead of this frame's callback: the page's promises settle
+  // with the anchor already posed.
+  if (g_svc->xr) {
+    XrAnchors& an = g_svc->xr->anchors();
+    if (g_anchorPosesCopy) memcpy(g_anchorPosesCopy, an.poseRecord(), (size_t)XrAnchors::kPoseRecordLength * sizeof(float));
+    XrAnchors::Done d; while (an.takeDone(d)) xrDispatchEvent(iso, ctx, "anchor", d.op, !d.ok ? -1 : d.slot >= 0 ? d.slot : -2);
+    bool moved = false; if (an.takeSharedChange(moved)) xrDispatchEvent(iso, ctx, "shared", moved ? 1 : 0, 0);
+  }
   v8::HandleScope hs(iso); v8::Context::Scope cs(ctx); v8::TryCatch tc(iso);
   v8::Local<v8::Value> argv[2] = {g_frame.Get(iso), g_input.Get(iso)};
   (void)g_onFrame.Get(iso)->Call(ctx, ctx->Global(), 2, argv);

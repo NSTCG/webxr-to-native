@@ -1,4 +1,4 @@
-// WP-09: Meta Platform SDK → __native.platform (entitlement, user, leaderboards, achievements).
+// WP-09: Meta Platform SDK → __native.platform (entitlement, user, leaderboards, achievements, in-app purchases).
 // Compiled with the real SDK only when third_party/ovr_platform_sdk/Include/OVR_Platform.h exists
 // (CMake defines HOST_HAS_OVR_PLATFORM); otherwise installPlatform installs nothing and
 // navigator.horizon stays absent, which is the web providers' cue.
@@ -8,6 +8,7 @@
 #include "core/log.h"
 #include <map>
 #include <string>
+#include <vector>
 
 #ifdef HOST_HAS_OVR_PLATFORM
 #include <OVR_Platform.h>
@@ -18,7 +19,7 @@ namespace host {
 namespace {
 HostServices* g_svc = nullptr;
 bool g_inited = false;
-struct Pending { v8::Global<v8::Promise::Resolver> resolver; std::string kind; };
+struct Pending { v8::Global<v8::Promise::Resolver> resolver; std::string kind; v8::Global<v8::Array> rows; };  // rows: a paged answer's pages so far
 std::map<ovrRequest, Pending> g_pending;
 
 v8::Local<v8::Promise> promiseFor(v8::Isolate* iso, ovrRequest req, const char* kind) {
@@ -53,6 +54,46 @@ void pAchUnlock(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue
 void pAchAdd(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_Achievements_AddCount(bind::string(a, 0).c_str(), (unsigned long long)bind::num(a, 1, 1)), "achAdd")); }
 void pAchBits(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_Achievements_AddFields(bind::string(a, 0).c_str(), bind::string(a, 1).c_str()), "achBits")); }
 void pAchAll(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_Achievements_GetAllProgress(), "achAll")); }
+// In-app purchases (add-ons: durables and consumables). iapProducts(skus[]) -> [{ sku, name, description, type,
+// formattedPrice, currency, amountInHundredths }]; iapPurchases() -> [{ sku, purchaseId, type, grantTime,
+// expirationTime, developerPayload }]; iapCheckout(sku) -> that purchase (rejects when the person backs out);
+// iapConsume(sku) -> true. type: "durable" | "consumable" | "subscription" | "unknown".
+void pIapProducts(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  std::vector<std::string> skus;
+  if (a.Length() && a[0]->IsArray()) { auto arr = a[0].As<v8::Array>(); for (uint32_t i = 0; i < arr->Length(); ++i) { v8::Local<v8::Value> v; if (arr->Get(ctx, i).ToLocal(&v)) { v8::String::Utf8Value u(iso, v); if (u.length()) skus.emplace_back(*u, u.length()); } } }
+  if (skus.empty()) { auto r = v8::Promise::Resolver::New(ctx).ToLocalChecked(); r->Resolve(ctx, v8::Array::New(iso)).Check(); a.GetReturnValue().Set(r->GetPromise()); return; }
+  std::vector<const char*> ptrs; for (auto& s : skus) ptrs.push_back(s.c_str());
+  a.GetReturnValue().Set(promiseFor(iso, ovr_IAP_GetProductsBySKU(ptrs.data(), (int)ptrs.size()), "iapProducts"));
+}
+void pIapPurchases(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_IAP_GetViewerPurchases(), "iapPurchases")); }
+void pIapCheckout(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_IAP_LaunchCheckoutFlow(bind::string(a, 0).c_str()), "iapCheckout")); }
+void pIapConsume(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(promiseFor(a.GetIsolate(), ovr_IAP_ConsumePurchase(bind::string(a, 0).c_str()), "iapConsume")); }
+
+const char* productType(ovrProductType t) { return t == ovrProductType_DURABLE ? "durable" : t == ovrProductType_CONSUMABLE ? "consumable" : t == ovrProductType_SUBSCRIPTION ? "subscription" : "unknown"; }
+const char* orEmpty(const char* s) { return s ? s : ""; }
+v8::Local<v8::Object> productObject(v8::Isolate* iso, v8::Local<v8::Context> ctx, ovrProductHandle p) {
+  v8::Local<v8::Object> o = v8::Object::New(iso);
+  bind::setStr(ctx, o, "sku", orEmpty(ovr_Product_GetSKU(p))); bind::setStr(ctx, o, "name", orEmpty(ovr_Product_GetName(p))); bind::setStr(ctx, o, "description", orEmpty(ovr_Product_GetDescription(p)));
+  bind::setStr(ctx, o, "type", productType(ovr_Product_GetType(p))); bind::setStr(ctx, o, "formattedPrice", orEmpty(ovr_Product_GetFormattedPrice(p)));
+  ovrPriceHandle price = ovr_Product_GetPrice(p);
+  bind::setStr(ctx, o, "currency", price ? orEmpty(ovr_Price_GetCurrency(price)) : ""); bind::setNum(ctx, o, "amountInHundredths", price ? (double)ovr_Price_GetAmountInHundredths(price) : 0);
+  return o;
+}
+v8::Local<v8::Object> purchaseObject(v8::Isolate* iso, v8::Local<v8::Context> ctx, ovrPurchaseHandle p) {
+  v8::Local<v8::Object> o = v8::Object::New(iso);
+  bind::setStr(ctx, o, "sku", orEmpty(ovr_Purchase_GetSKU(p))); bind::setStr(ctx, o, "purchaseId", orEmpty(ovr_Purchase_GetPurchaseStrID(p))); bind::setStr(ctx, o, "type", productType(ovr_Purchase_GetType(p)));
+  bind::setNum(ctx, o, "grantTime", (double)ovr_Purchase_GetGrantTime(p)); bind::setNum(ctx, o, "expirationTime", (double)ovr_Purchase_GetExpirationTime(p)); bind::setStr(ctx, o, "developerPayload", orEmpty(ovr_Purchase_GetDeveloperPayload(p)));
+  return o;
+}
+// A paged answer: this page's rows after the ones before it; with another page to come the promise moves to that request.
+template <class Elem> bool pageRows(v8::Isolate* iso, v8::Local<v8::Context> ctx, Pending& p, size_t n, Elem elem, bool more, ovrRequest next) {
+  v8::Local<v8::Array> rows = p.rows.IsEmpty() ? v8::Array::New(iso) : p.rows.Get(iso);
+  uint32_t at = rows->Length();
+  for (size_t i = 0; i < n; ++i) rows->Set(ctx, at++, elem(i)).Check();
+  if (more && next != invalidRequestID) { Pending q; q.resolver.Reset(iso, p.resolver.Get(iso)); q.kind = p.kind; q.rows.Reset(iso, rows); g_pending[next] = std::move(q); return false; }
+  p.resolver.Get(iso)->Resolve(ctx, rows).Check(); return true;
+}
 
 void settle(v8::Isolate* iso, v8::Local<v8::Context> ctx, Pending& p, ovrMessageHandle m) {
   v8::Local<v8::Promise::Resolver> r = p.resolver.Get(iso);
@@ -73,6 +114,12 @@ void settle(v8::Isolate* iso, v8::Local<v8::Context> ctx, Pending& p, ovrMessage
   if (k == "achAll") { ovrAchievementProgressArrayHandle arr = ovr_Message_GetAchievementProgressArray(m); size_t n = ovr_AchievementProgressArray_GetSize(arr); v8::Local<v8::Array> rows = v8::Array::New(iso, (int)n);
     for (size_t i = 0; i < n; ++i) { ovrAchievementProgressHandle p2 = ovr_AchievementProgressArray_GetElement(arr, i); v8::Local<v8::Object> o = v8::Object::New(iso); bind::setStr(ctx, o, "name", ovr_AchievementProgress_GetName(p2)); bind::setBool(ctx, o, "unlocked", ovr_AchievementProgress_GetIsUnlocked(p2)); bind::setNum(ctx, o, "count", (double)ovr_AchievementProgress_GetCount(p2)); bind::setStr(ctx, o, "bitfield", ovr_AchievementProgress_GetBitfield(p2) ? ovr_AchievementProgress_GetBitfield(p2) : ""); bind::setNum(ctx, o, "unlockTime", (double)ovr_AchievementProgress_GetUnlockTime(p2)); rows->Set(ctx, (uint32_t)i, o).Check(); }
     r->Resolve(ctx, rows).Check(); return; }
+  if (k == "iapProducts") { ovrProductArrayHandle arr = ovr_Message_GetProductArray(m); bool more = arr && ovr_ProductArray_HasNextPage(arr);
+    pageRows(iso, ctx, p, arr ? ovr_ProductArray_GetSize(arr) : 0, [&](size_t i) { return productObject(iso, ctx, ovr_ProductArray_GetElement(arr, i)); }, more, more ? ovr_IAP_GetNextProductArrayPage(arr) : invalidRequestID); return; }
+  if (k == "iapPurchases") { ovrPurchaseArrayHandle arr = ovr_Message_GetPurchaseArray(m); bool more = arr && ovr_PurchaseArray_HasNextPage(arr);
+    pageRows(iso, ctx, p, arr ? ovr_PurchaseArray_GetSize(arr) : 0, [&](size_t i) { return purchaseObject(iso, ctx, ovr_PurchaseArray_GetElement(arr, i)); }, more, more ? ovr_IAP_GetNextPurchaseArrayPage(arr) : invalidRequestID); return; }
+  if (k == "iapCheckout") { ovrPurchaseHandle pu = ovr_Message_GetPurchase(m); if (pu) r->Resolve(ctx, purchaseObject(iso, ctx, pu)).Check(); else r->Reject(ctx, v8::Exception::Error(bind::str(iso, "iapCheckout: no purchase"))).Check(); return; }
+  if (k == "iapConsume") { r->Resolve(ctx, v8::Boolean::New(iso, true)).Check(); return; }
   r->Resolve(ctx, v8::Undefined(iso)).Check();
 }
 }  // namespace
@@ -82,6 +129,7 @@ void installPlatform(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, H
   bind::fn(ctx, p, "init", pInit); bind::fn(ctx, p, "entitled", pEntitled); bind::fn(ctx, p, "user", pUser); bind::fn(ctx, p, "ageCategory", pAge);
   bind::fn(ctx, p, "lbWrite", pLbWrite); bind::fn(ctx, p, "lbRead", pLbRead);
   bind::fn(ctx, p, "achUnlock", pAchUnlock); bind::fn(ctx, p, "achAdd", pAchAdd); bind::fn(ctx, p, "achBits", pAchBits); bind::fn(ctx, p, "achAll", pAchAll);
+  bind::fn(ctx, p, "iapProducts", pIapProducts); bind::fn(ctx, p, "iapPurchases", pIapPurchases); bind::fn(ctx, p, "iapCheckout", pIapCheckout); bind::fn(ctx, p, "iapConsume", pIapConsume);
   bind::setBool(ctx, p, "available", true);
 }
 

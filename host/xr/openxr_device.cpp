@@ -75,6 +75,14 @@ bool OpenXrDevice::createInstance(android_app* app) {
   opt(XR_FB_SCENE_EXTENSION_NAME, sceneExt_.scene);
   opt(XR_FB_SCENE_CAPTURE_EXTENSION_NAME, sceneExt_.sceneCapture);
   opt(XR_META_SPATIAL_ENTITY_MESH_EXTENSION_NAME, sceneExt_.meshMeta);
+  // Anchors ride on the spatial entity extensions above. The room's shared space (host.json xr.sharedSpaces): one
+  // anchor shared to a group, and the discovery of nearby headsets running this app.
+  anchorExt_.spatialEntity = sceneExt_.spatialEntity; anchorExt_.query = sceneExt_.query; anchorExt_.storage = sceneExt_.storage;
+  if (sharedSpaces_) {
+    opt(XR_META_SPATIAL_ENTITY_SHARING_EXTENSION_NAME, anchorExt_.sharing);
+    opt(XR_META_SPATIAL_ENTITY_GROUP_SHARING_EXTENSION_NAME, anchorExt_.groupSharing);
+    opt(XR_META_COLOCATION_DISCOVERY_EXTENSION_NAME, anchorExt_.colocation);
+  }
 
   XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
 #ifdef __ANDROID__
@@ -188,6 +196,7 @@ bool OpenXrDevice::createSession(Egl& egl) {
   }
   enumerateRefreshRates();
   scene_.init(instance_, session_, sceneExt_);
+  anchors_.init(instance_, session_, anchorExt_);
   if (!input_.create(instance_, session_, extHand_, extHandAim_)) HOST_LOGW("input setup failed; continuing without controllers");
   renderModels_.create(instance_, session_, extRenderModel_, extInteractionModel_);
   return true;
@@ -417,7 +426,7 @@ bool OpenXrDevice::pollEvents() {
           applyPerfLevels();
         }
         break; }
-      default: scene_.handleEvent(ev); break;
+      default: if (!anchors_.handleEvent(ev)) scene_.handleEvent(ev); break;
     }
     ev = {XR_TYPE_EVENT_DATA_BUFFER};
   }
@@ -486,6 +495,7 @@ void OpenXrDevice::locateWaited(XrFrameInfo& out, double loopNowMs) {
   }
   if (scene_.sceneActive()) scene_.locate(base, out.displayTime);
   out.sceneGeneration = scene_.generation();
+  anchors_.locate(base, out.displayTime, loopNowMs);
   const double tD = xrNowMs(); prof_[2] += tD - tC;
   input_.sync(session_, base, out.displayTime, out.input);
   renderModels_.update(input_.gripSpaces(), out.displayTime);
@@ -551,6 +561,7 @@ void OpenXrDevice::destroy() {
   renderModels_.destroy();
   input_.destroy();
   scene_.destroy();
+  anchors_.destroy();
   destroySwapchain();
   if (localSpace_) xrDestroySpace(localSpace_); if (stageSpace_) xrDestroySpace(stageSpace_); if (viewSpace_) xrDestroySpace(viewSpace_);
   if (floorSpace_) xrDestroySpace(floorSpace_);

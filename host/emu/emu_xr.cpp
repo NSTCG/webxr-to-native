@@ -79,6 +79,8 @@ bool OpenXrDevice::createSession(Egl& egl) {
   const float hz = emu::displayRate(); rate_ = hz > 0 ? hz : 60.f; rates_ = {rate_};
   // No lifecycle to wait for: the session runs and has focus from the start, as on a worn headset.
   running_ = true; state_ = XR_SESSION_STATE_FOCUSED;
+  // Anchors as fixed poses in the emulated room, saved between launches (emu/emu_anchors.cpp).
+  anchorExt_.spatialEntity = anchorExt_.query = anchorExt_.storage = true; anchors_.init(XR_NULL_HANDLE, XR_NULL_HANDLE, anchorExt_);
   HOST_LOGI("xr (emulated): eye %dx%d, %.0f Hz (the display's vsync)", recW_, recH_, rate_);
   return true;
 }
@@ -192,6 +194,7 @@ bool OpenXrDevice::beginFrame(XrFrameInfo& out, double loopNowMs) {
 
   // --- the image to draw into ---
   out.displayTime = (XrTime)(wakeMs_ * 1e6); out.displayTimeMs = loopNowMs + 1000.0 / rate_;
+  anchors_.locate(XR_NULL_HANDLE, out.displayTime, loopNowMs);
   out.shouldRender = !scImages_.empty();
   out.width = scW_; out.height = scH_; out.arraySize = scArray_;
   out.colorTexture = 0;

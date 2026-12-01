@@ -1,0 +1,18 @@
+{
+  "app": {
+    "name": "hello-anchors",
+    "package": "gg.dmnshd.webxrhost.helloanchors"
+  },
+  "mode": "js",
+  "web": {
+    "origin": "https://app.local",
+    "query": ""
+  },
+  "xr": {
+    "autoEnter": false
+  },
+  "debug": {
+    "inspector": true,
+    "port": 9235
+  }
+}

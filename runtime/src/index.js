@@ -30,7 +30,7 @@ installWebAudio(g)
 installWebXR(g)
 installPlatform(g)
 installRtc(g)  // only with __native.rtc (host.json network.webrtc)
-installMedia(g)  // only with __native.media (host.json media.microphone); after webaudio/: createMediaStreamSource
+installMedia(g)  // only with __native.media (host.json media.microphone) or __native.camera (media.camera); after webaudio/: createMediaStreamSource
 installIntl(g)  // only with __native.intl (host.json js.intl: the Android V8 with ICU)
 installStorage(g)  // only with __native.storage (host.json storage.indexedDB / storage.cache)
 installVideo(g)  // only with __native.video (host.json video.elements)

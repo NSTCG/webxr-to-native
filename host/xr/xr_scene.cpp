@@ -137,8 +137,10 @@ std::string XrScene::uuidHex(const XrUuidEXT& u) {
 
 bool XrScene::handleEvent(const XrEventDataBuffer& ev) {
   switch (ev.type) {
-    case XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB: { auto* e = (const XrEventDataSpaceQueryResultsAvailableFB*)&ev; retrieveResults(e->requestId); return true; }
-    case XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB: { auto* e = (const XrEventDataSpaceQueryCompleteFB*)&ev; queryPending_ = false; HOST_LOGI("scene query complete: %d, %zu entities", (int)e->result, entities_.size()); return true; }
+    // Only this query's answers: a result set replaces the scene list, and other queries run on the same session
+    // (an anchor loaded by UUID, xr/xr_anchors.cpp).
+    case XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB: { auto* e = (const XrEventDataSpaceQueryResultsAvailableFB*)&ev; if (!queryPending_ || e->requestId != queryId_) return false; retrieveResults(e->requestId); return true; }
+    case XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB: { auto* e = (const XrEventDataSpaceQueryCompleteFB*)&ev; if (!queryPending_ || e->requestId != queryId_) return false; queryPending_ = false; HOST_LOGI("scene query complete: %d, %zu entities", (int)e->result, entities_.size()); return true; }
     case XR_TYPE_EVENT_DATA_SPACE_SET_STATUS_COMPLETE_FB: {
       auto* e = (const XrEventDataSpaceSetStatusCompleteFB*)&ev;
       SceneEntity* ent = find(e->space);

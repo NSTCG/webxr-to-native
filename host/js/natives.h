@@ -27,6 +27,9 @@ struct HostServices {
   // for one) or "phone". pageInput: __native.input exists (js/dom_input.h); flatScaled: the window host scales the
   // page's main canvas into the window when their sizes differ.
   std::string formFactor = "quest"; bool pageInput = false, flatScaled = false;
+  // Android: is the activity resumed (between APP_CMD_RESUME and APP_CMD_PAUSE)? A system dialog over the app, a
+  // permission request's, pauses it (android/permission_ask.h). Null on the hosts without an activity.
+  const bool* appResumed = nullptr;
 };
 
 // Creates __native with loop/assets/net/store/clone/log/config/info and returns it.
@@ -59,6 +62,11 @@ void setRtcLiveInputs(audio::LiveInput* (*resolve)(uint32_t trackId));
 // A capture track's input, with one reference for the caller (null if unknown or ended), for what the rtc binding
 // sends. Host thread only. media/media_bind.cpp, so only in a build with the microphone.
 audio::LiveInput* captureInput(uint32_t trackId);
+// __native.camera: camera capture (camera/camera_bind.cpp), for host.json media.camera: on Android only in a build
+// with HOST_CAMERA, on the hosts without a headset always (the test pattern, debug.cameraPattern).
+void installCamera(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostServices& svc);
+// The app left the foreground / came back: the cameras close and open again (no-ops before installCamera).
+void cameraPause(); void cameraResume();
 // __native.storage: IndexedDB + Cache API over SQLite (storage/storage_bind.cpp, WP-26), only in a build with
 // HOST_STORAGE (host.json storage.indexedDB / storage.cache). Installed on the page's __native and on every worker's.
 void installStorage(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostServices& svc);

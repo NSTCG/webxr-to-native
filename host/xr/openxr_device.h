@@ -14,6 +14,7 @@
 #include <vector>
 #include "xr/xr_input.h"
 #include "xr/xr_scene.h"
+#include "xr/xr_anchors.h"
 #include "xr/xr_render_models.h"
 
 struct android_app;
@@ -146,6 +147,13 @@ class OpenXrDevice {
   bool hasHandTracking() const { return extHand_; }
   XrInput& input() { return input_; }
   XrScene& scene() { return scene_; }
+  // Spatial anchors and the room's shared space (xr/xr_anchors.h).
+  XrAnchors& anchors() { return anchors_; }
+  // host.json xr.sharedSpaces: the extensions behind the `shared` reference space are asked for (set before
+  // createInstance). Off by default: they come with manifest permissions a game has to declare.
+  void setSharedSpaces(bool on) { sharedSpaces_ = on; }
+  // The predicted display time of the frame being run (what an anchor made during it is created at).
+  XrTime displayTime() const { return frameState_.predictedDisplayTime; }
   // The runtime's controller models (host.json xr.renderModels; set before createInstance).
   void setRenderModels(bool on) { renderModels_.setEnabled(on); }
   XrRenderModels& renderModels() { return renderModels_; }
@@ -203,6 +211,7 @@ class OpenXrDevice {
   XrInput input_;
   XrRenderModels renderModels_; bool extRenderModel_ = false, extInteractionModel_ = false;
   XrScene scene_; SceneExtensions sceneExt_; bool blendAlpha_ = false, unpremultiplied_ = false;
+  XrAnchors anchors_; AnchorExtensions anchorExt_; bool sharedSpaces_ = false;
 };
 
 const char* xrResultName(XrInstance inst, XrResult r);

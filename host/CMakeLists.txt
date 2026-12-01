@@ -12,6 +12,8 @@ option(HOST_V8_INTL "Android: V8 with ICU (third_party/v8-intl) for Intl (host.j
 include(${CMAKE_CURRENT_SOURCE_DIR}/webrtc.cmake)
 option(HOST_MICROPHONE "Microphone capture: getUserMedia, MediaStreamAudioSourceNode (host.json media.microphone, WP-25)" OFF)
 include(${CMAKE_CURRENT_SOURCE_DIR}/microphone.cmake)
+option(HOST_CAMERA "Android: camera capture, getUserMedia video (host.json media.camera)" OFF)
+include(${CMAKE_CURRENT_SOURCE_DIR}/camera.cmake)
 option(HOST_STORAGE "IndexedDB + Cache API over SQLite (host.json storage.indexedDB / storage.cache, WP-26)" OFF)
 include(${CMAKE_CURRENT_SOURCE_DIR}/storage.cmake)
 option(HOST_VIDEO "Video element support: VP9/VP8 through libvpx (host.json video.elements)" OFF)
@@ -109,7 +111,7 @@ if(ANDROID)
 
   # Relative paths, so the filter sees only the source tree (a checkout under some ".../mac/..." must not match).
   file(GLOB_RECURSE HOST_SOURCES RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
-  list(FILTER HOST_SOURCES EXCLUDE REGEX "^(tests|emu|mac|win|ios|linux|media|storage)/|^net/http_curl\\.cpp$")  # the experimental hosts' own sources; media/: HOST_MICROPHONE; storage/: HOST_STORAGE
+  list(FILTER HOST_SOURCES EXCLUDE REGEX "^(tests|emu|mac|win|ios|linux|media|camera|storage)/|^net/http_curl\\.cpp$")  # the experimental hosts' own sources; media/: HOST_MICROPHONE; camera/: HOST_CAMERA; storage/: HOST_STORAGE
   if(NOT HOST_CANVAS_TEXT)
     list(FILTER HOST_SOURCES EXCLUDE REGEX "^img/text\\.cpp$")
   endif()
@@ -136,6 +138,9 @@ if(ANDROID)
   if(HOST_MICROPHONE)
     host_enable_microphone(webxrhost)
   endif()
+  if(HOST_CAMERA)
+    host_enable_camera(webxrhost)
+  endif()
   if(HOST_STORAGE)
     host_enable_storage(webxrhost)
   endif()
@@ -155,8 +160,9 @@ if(NOT ANDROID AND NOT HOST_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/img/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/audio/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/store/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/platform/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/app/native_clear.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/net/assets.cpp ${CMAKE_CURRENT_SOURCE_DIR}/net/http_common.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/emu/host_emu.cpp ${CMAKE_CURRENT_SOURCE_DIR}/emu/emu_xr.cpp ${CMAKE_CURRENT_SOURCE_DIR}/emu/splash.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/rtc/rtc_bind.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/emu/host_emu.cpp ${CMAKE_CURRENT_SOURCE_DIR}/emu/emu_xr.cpp ${CMAKE_CURRENT_SOURCE_DIR}/emu/emu_anchors.cpp ${CMAKE_CURRENT_SOURCE_DIR}/emu/splash.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/rtc/rtc_bind.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/camera/camera.cpp ${CMAKE_CURRENT_SOURCE_DIR}/camera/camera_bind.cpp)
   if(NOT HOST_CANVAS_TEXT)
     list(FILTER EMU_SOURCES EXCLUDE REGEX "/img/text\\.cpp$")
   endif()
@@ -312,10 +318,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND NOT HOST_TESTS)
   if(HOST_LINUX_XR)
     pkg_check_modules(OPENXR REQUIRED IMPORTED_TARGET openxr)
     set(LINUX_XR_SOURCES ${EMU_SOURCES})
-    list(FILTER LINUX_XR_SOURCES EXCLUDE REGEX "/emu/emu_xr\\.cpp$")
+    list(FILTER LINUX_XR_SOURCES EXCLUDE REGEX "/emu/emu_(xr|anchors)\\.cpp$")
     add_executable(webxrhost-linux-xr ${LINUX_XR_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/linux/main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/linux/xr_glue.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/emu/glfw_input.cpp ${CMAKE_CURRENT_SOURCE_DIR}/net/http_curl.cpp
-      ${CMAKE_CURRENT_SOURCE_DIR}/xr/openxr_device.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_input.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_scene.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_render_models.cpp)
+      ${CMAKE_CURRENT_SOURCE_DIR}/xr/openxr_device.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_input.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_scene.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_anchors.cpp ${CMAKE_CURRENT_SOURCE_DIR}/xr/xr_render_models.cpp)
     # The pinned OpenXR headers (third_party/openxr, 1.1.49) ahead of the distribution's; the loader is the system's.
     target_include_directories(webxrhost-linux-xr BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TP}/stb ${TP}/dr_libs ${TP}/openxr/include)
     get_target_property(_defs webxrhost-linux COMPILE_DEFINITIONS)
@@ -548,6 +554,14 @@ if(HOST_TESTS)
   add_executable(render_models_test tests/render_models_test.cpp xr/xr_render_models.cpp)
   target_include_directories(render_models_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_include_directories(render_models_test SYSTEM PRIVATE ${TP}/openxr/include)
+  # Spatial anchors, their saved list and the room's shared space over a fake OpenXR runtime.
+  add_executable(anchors_test tests/anchors_test.cpp xr/xr_anchors.cpp)
+  target_include_directories(anchors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(anchors_test SYSTEM PRIVATE ${TP}/openxr/include)
+  # media.camera: the YUV conversion (NEON against the scalar arithmetic), the frame store and the test pattern.
+  add_executable(camera_test tests/camera_test.cpp camera/camera.cpp core/loop.cpp)
+  target_include_directories(camera_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(camera_test Threads::Threads)
   # WP-26: the SQLite store under IndexedDB and the Cache API (no V8), when tools/setup-storage.sh has fetched SQLite.
   if(EXISTS ${TP}/sqlite/sqlite3.c)
     host_sqlite_library()

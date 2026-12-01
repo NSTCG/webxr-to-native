@@ -86,6 +86,7 @@ bool Host::start() {
 bool Host::startXrInstance() {
   if (xrInstance_) return true;
   xr_.setRenderModels(config_.at("xr").bo("renderModels", false));
+  xr_.setSharedSpaces(config_.at("xr").bo("sharedSpaces", false));
   if (!xr_.createInstance(app_)) return false;
   { const Json& x = config_.at("xr"); const Json& p = x.at("perf"); PerfConfig pc;
     std::string lvl = p.s("start", "sustained_high");
@@ -162,6 +163,7 @@ bool Host::startJs() {
   svc_.engine = &engine_; svc_.host = this; svc_.config = &config_;
   svc_.filesDir = app_->activity->internalDataPath ? app_->activity->internalDataPath : "/data/local/tmp";
   svc_.packageName = config_.at("app").s("package", "webxr-host");
+  svc_.appResumed = &resumed_;
   if (phone_) { svc_.formFactor = "phone"; svc_.pageInput = true; svc_.flatScaled = true; touch::configure(config_, assets_, /*touchScreen=*/true); }
   svc_.javaVm = app_->activity->vm; svc_.activity = app_->activity->clazz;
   svc_.xrBegin = [this](const Json& o, Json& out) { return xrBegin(o, out); };
@@ -178,6 +180,9 @@ bool Host::startJs() {
     v8::Local<v8::Object> native = installNativeCore(ctx, svc_);
 #ifdef HOST_HAS_MICROPHONE
     installMedia(ctx, native, svc_);  // host.json media.microphone (WP-25); before installAudio, which binds its tracks
+#endif
+#ifdef HOST_HAS_CAMERA
+    installCamera(ctx, native, svc_);  // host.json media.camera
 #endif
     installWebGL(ctx, native, svc_); installImages(ctx, native, svc_); installAudio(ctx, native, svc_); installXr(ctx, native, svc_); installWorkers(ctx, native, svc_); installPlatform(ctx, native, svc_); installRtc(ctx, native, svc_); installSteam(ctx, native, svc_);
 #ifdef HOST_HAS_VPX
@@ -217,7 +222,11 @@ bool Host::xrBegin(const Json& opts, Json& out) {
   if (config_.at("xr").bo("srgbSwapchain", false)) { d.glFormat = 0x8C43; d.srgbView = true; }
   // Scene data is behind a runtime permission (Horizon OS v60+). The dialog's answer never reaches native code:
   // xrTick re-checks on the next FOCUSED and queries again.
-  if (d.scene && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission)) { scenePermissionAsked_ = true; requestPermission(svc_.javaVm, svc_.activity, kScenePermission); }
+  // Asked through the app's one queue of permission requests: made on its own while the page's getUserMedia is
+  // asking for the camera or the microphone, Android would cancel one of the two.
+  // Not again once it was refused in this run: the request would only stand in the queue ahead of a camera or
+  // microphone prompt for the seconds it takes Android to answer it.
+  if (d.scene && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission) && !sceneAsk_.refusedThisRun()) { scenePermissionAsked_ = true; sceneAsk_.init(&svc_); sceneAsk_.request([](bool) {}); }
   if (!glq::sync("createSwapchain", [&] { return xr_.createSwapchain(d); })) return false;
   xrActive_ = true;
   double rate = opts.n("preferredRate", config_.at("xr").n("preferredRate", 0)); if (rate > 0) xr_.requestRefreshRate((float)rate);
@@ -265,8 +274,18 @@ void Host::onVsync(int64_t frameTimeNanos, void* self) {
   }
   if (h->shown_) h->requestVsync();
 }
-void Host::onResume() { resumed_ = true; }
-void Host::onPause() { resumed_ = false; if (jsUp_) store_.flush(); if (phone_) touch::cancelAll(); }
+void Host::onResume() {
+  resumed_ = true;
+#ifdef HOST_HAS_CAMERA
+  if (jsUp_) cameraResume();
+#endif
+}
+void Host::onPause() {
+  resumed_ = false; if (jsUp_) store_.flush(); if (phone_) touch::cancelAll();
+#ifdef HOST_HAS_CAMERA
+  if (jsUp_) cameraPause();  // Android wants a paused app's cameras closed; its tracks mute until the resume
+#endif
+}
 
 // The phone's touches: a finger on one of the touch controls drives them, every other one is a pointer for the page;
 // positions in CSS pixels. The back key is Escape (games pause on it) and does not close the app. readInput copies
