@@ -7,7 +7,7 @@ import { execSync, execFileSync, spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, statSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve, basename, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { gameArg, ensureWebrtcSources, ensureV8Intl, ensureStorageSources, wantsStorage } from './game.mjs'
+import { gameArg, ensureWebrtcSources, ensureV8Intl, ensureStorageSources, wantsStorage, ensureVideoLibrary } from './game.mjs'
 import { rewriteFile } from './unicode-regex.mjs'
 import { appVersion } from './app-version.mjs'
 import { notices } from './notices.mjs'
@@ -44,8 +44,10 @@ if (cfg.media?.camera === true && phone) console.warn('pack: camera capture (hos
 const sharedSpaces = cfg.xr?.sharedSpaces === true && !phone
 // Intl (WP-24): js.intl links V8 with ICU (third_party/v8-intl) in place of the stock Android V8, which has none.
 const intl = opt('--stage') ? cfg.js?.intl === true : ensureV8Intl(cfg)
-// Video elements: VP9/VP8 through libvpx (host.json video.elements); native decoding and <video> playback.
+// Video elements: VP9/VP8 through libvpx (host.json video.elements); native decoding and <video> playback. The APK
+// links the libvpx tools/setup-video.sh builds with the NDK, on first need.
 const video = cfg.video?.elements === true
+if (video && !opt('--stage')) ensureVideoLibrary(cfg)
 // IndexedDB + Cache API over SQLite (WP-26): only built into a game whose host.json storage asks for either.
 const storage = wantsStorage(cfg)
 if (storage && !opt('--stage')) ensureStorageSources(cfg)
@@ -151,7 +153,7 @@ writeFileSync(join(assets, 'host.json'), JSON.stringify(manifest, null, 2))
 // from the toolkit carries them. --host names the desktop or Apple host a stage is for (the builders pass it).
 const noticeHost = stageOnly ? (opt('--host') ?? 'desktop') : (phone ? 'phone' : 'quest')
 const platformSdk = !stageOnly && !phone && existsSync(join(root, 'third_party/ovr_platform_sdk/Include/OVR_Platform.h'))
-writeFileSync(join(assets, 'THIRD_PARTY_NOTICES.txt'), notices(root, noticeHost, { webrtc, webrtcMedia: microphone, svg, storage, intl, platformSdk }))
+writeFileSync(join(assets, 'THIRD_PARTY_NOTICES.txt'), notices(root, noticeHost, { webrtc, webrtcMedia: microphone, svg, storage, intl, video, platformSdk }))
 let bytes = 0; const walk = d => { for (const e of readdirSync(d, { withFileTypes: true })) e.isDirectory() ? walk(join(d, e.name)) : bytes += statSync(join(d, e.name)).size }; walk(assets)
 console.log(`assets: ${(bytes / 1e6).toFixed(1)} MB`)
 // 2b. OS splash: Quest shows assets/vr_splash.png (with com.oculus.ossplash in the manifest) from launch until

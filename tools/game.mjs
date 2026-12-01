@@ -68,7 +68,13 @@ export function storageSwitch(cfg, build) {
   const was = existsSync(cache) ? (/HOST_STORAGE:BOOL=(\w+)/.exec(readFileSync(cache, 'utf8'))?.[1] ?? 'OFF') : null
   return { define: `-DHOST_STORAGE=${flag}`, stale: was !== null && was !== flag }
 }
-// host.json video.elements: VP9/VP8 decoding through libvpx (HOST_VIDEO).
+// host.json video.elements on Android: libvpx built with the NDK on first need (tools/setup-video.sh). The desktop
+// hosts link the system's libvpx instead (host/video.cmake says how to install it when it is missing).
+export function ensureVideoLibrary(cfg) {
+  if (cfg.video?.elements === true && !existsSync(join(root, 'third_party/libvpx/.stamp-1.17.0')))
+    execFileSync('bash', [join(root, 'tools/setup-video.sh')], { stdio: 'inherit' })
+}
+// host.json video.elements: VP9/VP8 decoding through libvpx (HOST_VIDEO), as webrtcSwitch.
 export function videoSwitch(cfg, build) {
   const flag = cfg.video?.elements === true ? 'ON' : 'OFF', cache = join(build, 'CMakeCache.txt')
   const was = existsSync(cache) ? (/HOST_VIDEO:BOOL=(\w+)/.exec(readFileSync(cache, 'utf8'))?.[1] ?? 'OFF') : null
