@@ -12,7 +12,7 @@ import { toKey, fromKey } from '../src/storage/keys.js'
 function sandbox(files = new Map(), opts = {}) {
   const S = fakeStorage({ files, ...opts })
   const g = Object.create(null)
-  g.__native = fakeNative({ storage: S, loop: fakeLoop(S) }); g.Promise = Promise
+  g.__native = fakeNative({ storage: S, loop: fakeLoop(S), blobHooks: S.blobHooks }); g.Promise = Promise
   installCore(g); installFetch(g); installStorage(g)
   return { g, S, files }
 }

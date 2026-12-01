@@ -1,0 +1,26 @@
+// The page's worker: runs each check the page asks for against workers of its own and answers with the result.
+const once = (w) => new Promise((resolve, reject) => { w.onmessage = (e) => resolve(e.data); w.onerror = (e) => reject(new Error(e.message)) })
+const ask = async (w, msg, transfer = []) => { const p = once(w); w.postMessage(msg, transfer); try { return await p } finally { w.terminate() } }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const ops = {
+  echo: async (s) => ({ value: await ask(new Worker('inner.js'), { op: 'echo', data: s }) }),
+  module: async () => { const w = new Worker('inner-module.js', { type: 'module' }); const v = await once(w); w.terminate(); return { value: v } },
+  blobUrl: async () => { const w = new Worker(URL.createObjectURL(new Blob(['postMessage("from blob " + typeof Worker)'], { type: 'text/javascript' }))); const v = await once(w); w.terminate(); return { value: v } },
+  blobs: async (d) => ({ value: await ask(new Worker('inner.js'), { op: 'blobs', data: d }) }),
+  transfer: async () => { const buf = new ArrayBuffer(16); const v = await ask(new Worker('inner.js'), { op: 'size', data: buf }, [buf]); return { value: v, left: buf.byteLength } },
+  error: async () => { const w = new Worker('inner.js'); const m = new Promise((r) => { w.onerror = (e) => r(e.message) }); w.postMessage({ op: 'throw' }); const v = await m; w.terminate(); return { value: v } },
+  terminate: async () => {
+    const w = new Worker('ticker.js'); let ticks = 0; await new Promise((r) => { w.onmessage = () => { ticks++; r() } })
+    w.terminate(); const at = ticks; await sleep(100); return { ticks: at, value: ticks - at }
+  },
+  port: async () => {
+    const w = new Worker('inner.js'), ch = new MessageChannel(); const p = new Promise((r) => { ch.port2.onmessage = (e) => r(e.data) })
+    w.postMessage({ op: 'port' }, [ch.port2]); const v = await p; w.terminate(); return { value: v }
+  },
+  grandchild: async () => ({ value: await ask(new Worker('inner.js'), { op: 'nest', data: 'hi' }) }),
+}
+onmessage = async (e) => {
+  const { id, op, data } = e.data
+  let r; try { r = await ops[op](data) } catch (err) { r = { error: String(err?.message ?? err) } }
+  postMessage({ id, ...r })
+}

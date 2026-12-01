@@ -1,0 +1,7 @@
+{
+  "app": { "name": "hello-workers", "package": "gg.dmnshd.webxrhost.helloworkers" },
+  "mode": "js",
+  "web": { "origin": "https://app.local" },
+  "xr": { "autoEnter": false },
+  "debug": { "inspector": true, "port": 9239 }
+}

@@ -247,6 +247,8 @@ export function installFetch(g) {
   }
   Object.assign(g, { URL, URLSearchParams, Headers, Request, Response, Blob, File, FormData, ReadableStream, WritableStream, TransformStream, TextEncoder, TextDecoder, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, FileReader })
   g.__hostCreateObjectURL = createObjectURL; g.__hostRevokeObjectURL = revokeObjectURL; g.__hostLookupObjectURL = lookupObjectURL; setObjectURLHooks(createObjectURL, revokeObjectURL)
+  // The native structured clone (structuredClone, worker messages, IndexedDB: host/js/clone.h) carries these as Blobs and Files.
+  g.__native.blobHooks?.(Blob.prototype, File.prototype)
   // WebAssembly.instantiateStreaming / compileStreaming over our Response
   // V8 only exposes the streaming variants when the embedder wires a streaming callback; ours read the whole Response.
   if (g.WebAssembly) {

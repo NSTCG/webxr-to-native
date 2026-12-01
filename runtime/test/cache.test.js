@@ -14,7 +14,7 @@ function sandbox(files = new Map(), opts = {}) {
   const enc = new TextEncoder()
   const assets = { read: (p) => p in ASSETS ? enc.encode(ASSETS[p]).buffer : null, readText: (p) => ASSETS[p] ?? null, exists: (p) => p in ASSETS, mime: (p) => p.endsWith('.json') ? 'application/json' : 'text/plain' }
   const g = Object.create(null)
-  g.__native = fakeNative({ storage: S, loop: fakeLoop(S), assets }); g.Promise = Promise
+  g.__native = fakeNative({ storage: S, loop: fakeLoop(S), assets, blobHooks: S.blobHooks }); g.Promise = Promise
   installCore(g); installFetch(g); installStorage(g)
   return { g, S, files }
 }

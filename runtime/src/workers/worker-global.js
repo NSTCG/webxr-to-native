@@ -10,9 +10,10 @@ import { lookupObjectURL } from '../fetch/index.js'
 import { makeImageData } from '../images/image_data.js'
 import { install as installIntl } from '../intl/index.js'
 import { install as installStorage } from '../storage/index.js'
+import { install as installWorkers } from './index.js'
 const g = globalThis; const n = g.__native
 // A minimal shim of the loop/assets/net/store/log/config/info surface the shared fetch module expects.
-g.__native = { loop: { now: n.now, setTimer: n.setTimer, clearTimer: n.clearTimer, postTask: (cb) => n.setTimer(0, false, cb), onFrame() {}, exit: n.close }, assets: { read: n.assetRead, readText: (p) => { const b = n.assetRead(p); return b == null ? null : new TextDecoder().decode(new Uint8Array(b)) }, exists: (p) => n.assetRead(p) != null, mime: n.assetMime }, net: { fetch: n.fetch }, store: null, storage: n.storage, clone: (v) => v, log: n.log, config: { web: { origin: n.origin, remote: n.remote ?? [] } }, info: { userAgent: n.userAgent }, _raw: n }
+g.__native = { loop: { now: n.now, setTimer: n.setTimer, clearTimer: n.clearTimer, postTask: (cb) => n.setTimer(0, false, cb), onFrame() {}, exit: n.close }, assets: { read: n.assetRead, readText: (p) => { const b = n.assetRead(p); return b == null ? null : new TextDecoder().decode(new Uint8Array(b)) }, exists: (p) => n.assetRead(p) != null, mime: n.assetMime }, net: { fetch: n.fetch }, store: null, storage: n.storage, clone: (v) => v, log: n.log, config: { web: { origin: n.origin, remote: n.remote ?? [] } }, info: { userAgent: n.userAgent }, worker: n.worker, blobHooks: n.blobHooks, _raw: n }
 Object.assign(g, ev)
 g.self = g; g.window = undefined
 g.location = { href: n.url, origin: n.origin, protocol: n.origin.split(':')[0] + ':', host: n.origin.replace(/^https?:\/\//, ''), hostname: n.origin.replace(/^https?:\/\//, '').split(':')[0], pathname: '/', search: '', hash: '', toString: () => n.url }
@@ -39,14 +40,22 @@ const scriptSource = (href) => {
 }
 g.importScripts = (...urls) => { for (const u of urls) { const href = new g.URL(String(u), g.__hostBaseURL).href; const src = scriptSource(href); if (src == null) throw new Error(`importScripts: ${href} not found`); (0, eval)(src) } }
 // Messaging. The host wraps payloads as {__msg,data,ports} or {__port,id,data,ports}.
-const target = new ev.EventTarget(); const ports = new Map(); let portSeq = 1e6
+// Port ids are this worker's own range (the page's count from 1), so a port handed on to a nested worker keeps its id.
+const target = new ev.EventTarget(); const ports = new Map(); let portSeq = ((n.workerId ?? 0) + 1) * 1e6
 class MessagePort extends ev.EventTarget {
   constructor(id) { super(); this._id = id ?? portSeq++; this._queue = []; this._started = false; this._onmessage = null; ports.set(this._id, this); this._peer = null }
   set onmessage(f) { this._onmessage = f; if (f) this.start() } get onmessage() { return this._onmessage }
   start() { this._started = true; const q = this._queue; this._queue = []; for (const e of q) this.dispatchEvent(e) }
   _deliver(data, ps = []) { const e = new ev.MessageEvent('message', { data, ports: ps }); if (!this._started && !this._onmessage) { this._queue.push(e); return } this.dispatchEvent(e) }
-  postMessage(data, transfer) { const bufs = (transfer ?? []).filter(t => t instanceof ArrayBuffer); const ps = (transfer ?? []).filter(t => t instanceof MessagePort).map(p => p._id); if (this._peer) { const peer = this._peer; g.setTimeout(() => peer._deliver(data, []), 0); return } n.postMessage({ __port: this._id, data, ports: ps }, bufs) }
-  close() { ports.delete(this._id) }
+  postMessage(data, transfer) {
+    const list = Array.isArray(transfer) ? transfer : transfer?.transfer ?? []; const bufs = list.filter(t => t instanceof ArrayBuffer), sent = list.filter(t => t instanceof MessagePort)
+    if (this._remote) { const w = this._remote.worker; w._send({ __port: this._remote.id, data, ports: sent.map(p => p._exportTo(w)) }, bufs); return }  // handed to a nested worker
+    if (this._peer) { const peer = this._peer; g.setTimeout(() => peer._deliver(data, []), 0); return }
+    n.postMessage({ __port: this._id, data, ports: sent.map(p => p._id) }, bufs)
+  }
+  close() { this._remote = null; ports.delete(this._id) }
+  // Hand this port to a nested worker (workers/index.js): its messages to this id arrive here, ours go to it.
+  _exportTo(worker) { this._remote = { worker, id: this._id }; worker._ports.set(this._id, this); return this._id }
 }
 class MessageChannel { constructor() { this.port1 = new MessagePort(); this.port2 = new MessagePort(); this.port1._peer = this.port2; this.port2._peer = this.port1 } }
 g.MessagePort = MessagePort; g.MessageChannel = MessageChannel
@@ -62,6 +71,8 @@ function hostMessage(msg) {
 n.onMessage(hostMessage)
 g.onmessage = null; g.onerror = null
 g.WorkerGlobalScope = Object; g.DedicatedWorkerGlobalScope = Object
+// Workers of this worker's own (host/js/worker.cpp runs them beside it; they end when it does): the page's Worker class.
+installWorkers(g, { MessagePort, baseURL: () => g.__hostBaseURL })
 // What a worker flavour bundled on top of this prelude takes over (the service worker scope, runtime/src/serviceworker):
 // the raw natives, the global's event target, this prelude's message handling and its MessagePorts by id.
 export const internals = { native: n, target, hostMessage, portsFor, MessagePort }

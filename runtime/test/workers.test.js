@@ -37,3 +37,37 @@ test('in a worker, web.remote prefixes go to the network and other same-origin U
   assert.deepEqual({ ...await vm.runInContext("fetch('/data.json').then((r) => r.json())", ctx) }, { packed: true })
   assert.deepEqual([...ctx.nets], ['https://app.local/api/score']); assert.deepEqual([...ctx.reads], ['data.json'])
 })
+
+// A worker's own workers: the page's Worker class over the worker's __native.worker, URLs against the worker's script,
+// the worker's MessagePort handed on by id from the worker's own range.
+test('in a worker, new Worker spawns a nested worker through the worker natives', async () => {
+  const { buildSync } = await import('esbuild'); const vm = await import('node:vm')
+  const prelude = buildSync({ entryPoints: [new URL('../src/workers/worker-global.js', import.meta.url).pathname], bundle: true, format: 'iife', write: false, platform: 'neutral', logLevel: 'silent' }).outputFiles[0].text
+  const ctx = vm.createContext({ setTimeout })
+  vm.runInContext(`
+    const bytes = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0)).buffer
+    globalThis.spawned = []; globalThis.posted = []; globalThis.ended = []; globalThis.hooks = []
+    globalThis.__native = {
+      now: () => 0, setTimer: (ms, rep, cb) => { setTimeout(cb, ms); return 1 }, clearTimer() {}, close() {}, log() {}, postMessage() {}, onMessage() {},
+      assetRead: (p) => p === 'assets/inner.js' ? bytes('postMessage(1)') : null, assetMime: () => 'text/javascript', fetch() {},
+      url: 'https://app.local/assets/outer.js', origin: 'https://app.local', userAgent: 'w', workerId: 3,
+      blobHooks: (b, f) => hooks.push([b, f]),
+      worker: { spawn: (src, url, mod) => { spawned.push({ src, url, mod }); return 9 }, post: (id, msg, bufs) => posted.push({ id, msg, bufs }), terminate: (id) => ended.push(id),
+        onMessage: (cb) => { globalThis.childMessage = cb }, onError: (cb) => { globalThis.childError = cb } },
+    }`, ctx)
+  vm.runInContext(prelude, ctx)
+  // the fetch module registered the Blob and File classes for the native clone
+  assert.equal(ctx.hooks.length, 1); assert.equal(vm.runInContext('hooks[0][0] === Blob.prototype && hooks[0][1] === File.prototype', ctx), true)
+  vm.runInContext(`globalThis.w = new Worker('inner.js'); globalThis.got = new Promise(r => w.onmessage = (e) => r(e.data)); globalThis.failed = new Promise(r => w.onerror = (e) => r(e.message))`, ctx)
+  assert.deepEqual({ ...ctx.spawned[0] }, { src: 'postMessage(1)', url: 'https://app.local/assets/inner.js', mod: false })
+  vm.runInContext(`w.postMessage({ n: 2 })`, ctx); assert.equal(ctx.posted[0].id, 9); assert.equal(ctx.posted[0].msg.data.n, 2)
+  ctx.childMessage(9, { __msg: 1, data: 'up', ports: [] }); assert.equal(await ctx.got, 'up')
+  ctx.childError(9, 'boom'); assert.equal(await ctx.failed, 'boom')
+  // a port of this worker's channel handed to the nested worker: its id is in this worker's range, messages for it arrive on it,
+  // and what is posted on it goes to the nested worker
+  vm.runInContext(`globalThis.ch = new MessageChannel(); w.postMessage('port', [ch.port2]); globalThis.onPort = new Promise(r => ch.port2.onmessage = (e) => r(e.data))`, ctx)
+  const pid = ctx.posted[1].msg.ports[0]; assert.ok(pid >= 4e6 && pid < 5e6, `port id ${pid}`)
+  ctx.childMessage(9, { __port: pid, data: 'via port', ports: [] }); assert.equal(await ctx.onPort, 'via port')
+  vm.runInContext(`ch.port2.postMessage('back')`, ctx); assert.equal(JSON.stringify(ctx.posted[2].msg), JSON.stringify({ __port: pid, data: 'back', ports: [] }))
+  vm.runInContext(`w.terminate()`, ctx); assert.deepEqual([...ctx.ended], [9])
+})

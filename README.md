@@ -34,8 +34,9 @@ development and experiments; the Quest is the main target, and the Steam Frame r
 
 ## What the page gets
 
-- **JavaScript**: V8 (Android: V8 14.9 with the JIT), ES modules, dynamic `import()`, `import.meta.url`, Workers,
-  WebAssembly (V8's, or WAMR's interpreter where V8 has none), `structuredClone`, timers, `requestAnimationFrame`.
+- **JavaScript**: V8 (Android: V8 14.9 with the JIT), ES modules, dynamic `import()`, `import.meta.url`, Workers
+  (workers can start their own; Blobs and Files go through `postMessage` and `structuredClone`), WebAssembly (V8's,
+  or WAMR's interpreter where V8 has none), `structuredClone`, timers, `requestAnimationFrame`.
   `Intl` with the device's locale and time zone (on Android opt-in with `js.intl`, which links a V8 with ICU).
 - **WebGL 2** over the device's GLES 3.2:
   - The extensions three.js and Wonderland probe, including `OVR_multiview2` and `WEBGL_multi_draw` (as
