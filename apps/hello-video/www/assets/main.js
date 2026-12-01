@@ -2,7 +2,8 @@
 // platform's hardware decoder where there is one (a Quest) and by libvpx otherwise; the log says which.
 // The clip, assets/bars.webm (host/tests/video_test.cpp says how it is made): five bars, black, white, red, green
 // and blue, under a strip that is 0x20, 0x60, 0xA0 then 0xE0 grey for half a second each; 128x72, 24 fps, 2 s.
-// assets/tone.webm is its first second in VP8 with a 440 Hz tone beside it (Vorbis).
+// assets/tone.webm is its first second in VP8 with a 440 Hz tone beside it (Vorbis); assets/bars-720p.webm is the
+// same picture at 1280x720 and 30 fps, a size a hardware decoder takes (a Quest's refuses 128x72).
 //  1. canPlayType answers for WebM as pages ask it, and not for MP4
 //  2. setting src loads the video: metadata, the first frame, paused
 //  3. the colours are the clip's: black is black and white is white (studio range stretched), the primaries pure
@@ -14,6 +15,7 @@
 //  9. two elements with one src are two playbacks
 // 10. a video with sound (VP8 and Vorbis) plays through unmuted, at the sound's pace
 // 11. a file that is not there: error fires, play() rejects
+// 12. the 720p clip plays, its colours and its frames in place: by the hardware decoder where there is one
 // Then the clip, looping, inside a border that is green when all pass and red otherwise; the log ends with
 // "hello-video: PASS n/n" (or FAIL) and READY. Where the host has an immersive session (a headset, which shows
 // nothing of a page outside one) the page enters it and puts the picture on a panel in front of the wearer, logging
@@ -24,11 +26,11 @@ const check = (name, ok, detail = '') => { results.push(!!ok); log(`${ok ? 'PASS
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const timeout = (p, ms, what) => { let t; return Promise.race([p, new Promise((_, r) => { t = setTimeout(() => r(new Error(what + ' timed out')), ms) })]).finally(() => clearTimeout(t)) }
 const once = (el, type, ms = 5000) => timeout(new Promise((r) => el.addEventListener(type, r, { once: true })), ms, `'${type}'`)
-const SRC = '/assets/bars.webm', TONE = '/assets/tone.webm'
+const SRC = '/assets/bars.webm', TONE = '/assets/tone.webm', BIG = '/assets/bars-720p.webm'
 // Which decoder plays an element, from the host (not a web API): "MediaCodec c2.qti.vp9.decoder", "libvpx VP9".
 const decoderOf = (v) => { const st = globalThis.__native?.video?.stats?.(v.__vstate?.handle); return st ? `${st.decoder}${st.hardware ? ', hardware' : ', software'}` : 'unknown' }
 
-let state = 'running', shown = null  // what the canvas shows: the border's colour, the <video> to draw
+let state = 'running', shown = null, shownRate = 24  // what the canvas shows: the border's colour, the <video> to draw and its frame rate
 const canvas = document.createElement('canvas'); document.body.appendChild(canvas)
 const gl = canvas.getContext('webgl2', { xrCompatible: true })
 
@@ -114,11 +116,13 @@ function grabGl(v) {
 const at = (f, x, y) => { const i = (y * f.w + x) * 4; return [f.data[i], f.data[i + 1], f.data[i + 2], f.data[i + 3]] }
 const nearRgb = (p, c, tol) => c.every((v, k) => Math.abs(p[k] - v) <= tol) && p[3] === 255
 const BARS = [[0, 0, 0], [255, 255, 255], [255, 0, 0], [0, 255, 0], [0, 0, 255]]
-const bars = (f) => BARS.map((_, i) => at(f, 13 + i * 26, 48))
+// (positions on the 128x72 clip; the 720p one is the same picture ten times the size)
+const scale = (f) => f.w / 128
+const bars = (f) => BARS.map((_, i) => at(f, (13 + i * 26) * scale(f), 48 * scale(f)))
 const barsOk = (f, tol = 8) => bars(f).every((p, i) => nearRgb(p, BARS[i], tol))
 // The strip's grey says which half second a frame is from.
-const strip = (f) => at(f, 64, 6)[0]
-const stripIs = (f, grey, tol = 8) => { const p = at(f, 64, 6); return nearRgb(p, [grey, grey, grey], tol) }
+const strip = (f) => at(f, 64 * scale(f), 6 * scale(f))[0]
+const stripIs = (f, grey, tol = 8) => { const p = at(f, 64 * scale(f), 6 * scale(f)); return nearRgb(p, [grey, grey, grey], tol) }
 // Frames a <video> presents in `ms`.
 function countFrames(v, ms) {
   return new Promise((resolve) => {
@@ -209,7 +213,24 @@ async function run() {
   let rejected = ''; try { await bad.play() } catch (e) { rejected = e.name }
   check('a file that is not there', errored && rejected === 'NotSupportedError' && bad.paused && bad.readyState === 0 && bad.error?.code === 4, `play() rejected with ${rejected || 'nothing'}: ${bad.error?.message}`)
 
-  v.loop = true; await v.play()
+  // A size a hardware decoder takes. The checks are the same whichever decoder plays it; the log says which did.
+  const big = document.createElement('video'); big.muted = true; big.playsInline = true
+  try {
+    const b0 = performance.now()
+    big.src = BIG
+    await once(big, 'canplay', 10000)
+    const loadMs = performance.now() - b0, f0 = grab2d(big)
+    big.currentTime = 1.2; await once(big, 'seeked'); const f1 = grab2d(big)
+    big.currentTime = 0; await once(big, 'seeked')
+    await timeout(big.play(), 5000, 'play() of the 720p clip')
+    const [n] = await Promise.all([countFrames(big, 1000), sleep(1000)]), q = big.getVideoPlaybackQuality()
+    check('the 720p clip plays', big.videoWidth === 1280 && big.videoHeight === 720 && barsOk(f0) && stripIs(f0, 0x20) && barsOk(f1) && stripIs(f1, 0xA0) && n >= 24 && n <= 33,
+      `${decoderOf(big)}; loaded in ${loadMs.toFixed(0)} ms, ${n} frames in a second (30 fps), ${q.droppedVideoFrames} passed over, bars ${bars(f0).map((p) => p.slice(0, 3).join(' ')).join(' | ')}, strips ${strip(f0)} and ${strip(f1)}`)
+    // the picture from here on
+    v.pause(); big.loop = true
+    big.requestVideoFrameCallback(function cb() { texFrames++; big.requestVideoFrameCallback(cb) })
+    shown = big; shownRate = 30; texFilled = false
+  } catch (e) { check('the 720p clip plays', false, `${e?.name}: ${e?.message ?? e}; ${big.error?.message ?? ''}`); v.loop = true; await v.play() }
 }
 
 // ---- on a headset: the picture on a panel in an immersive session ---------------------------------------------
@@ -246,7 +267,7 @@ async function immersive(v) {
       const vid = (texFrames - lastTex) * 1000 / (now - last), disp = displayFrames * 1000 / (now - last)
       const q = v.getVideoPlaybackQuality()
       log(`xr: video ${vid.toFixed(1)} fps, display ${disp.toFixed(1)} fps, upload ${(uploadMs / Math.max(1, uploads)).toFixed(2)} ms a frame, ${q.droppedVideoFrames} of ${q.totalVideoFrames} frames passed over, ${decoderOf(v)}`)
-      if (++reports === 2) { log(`${vid > 24 * 0.75 ? 'PASS' : 'FAIL'} frames keep coming in the XR session (${vid.toFixed(1)} fps of 24)`); log('XR READY') }
+      if (++reports === 2) { log(`${vid > shownRate * 0.75 ? 'PASS' : 'FAIL'} frames keep coming in the XR session (${vid.toFixed(1)} fps of ${shownRate})`); log('XR READY') }
       displayFrames = 0; last = now; lastTex = texFrames; uploadMs = 0; uploads = 0
     }
   }
