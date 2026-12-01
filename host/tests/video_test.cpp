@@ -301,8 +301,17 @@ static void testPlayer() {
   CHECK(!bad.open(tone.data(), tone.size(), false, [] {}, &err) && !err.empty() && bad.state() == VideoPlayer::State::Closed, "an audio-only file is refused: %s", err.c_str());
   err.clear(); std::vector<uint8_t> cutv(vp9.begin(), vp9.begin() + 300);
   CHECK(!openAndLoad(bad, cutv, false, &err) && !err.empty(), "a file cut before its first frame is refused: %s", err.c_str());
-  // closed while it loads, and while it plays: the thread is gone with it
-  for (int i = 0; i < 20; i++) { VideoPlayer q; std::string e; q.open(vp9.data(), vp9.size(), false, [] {}, &e); if (i & 1) nap(); }
+  // closed while it loads, and while it plays: close() does not wait, and the callback of a closed player is not called
+  auto late = std::make_shared<std::atomic<int>>(0);
+  const int others = liveDecodeThreads();  // the players above are still open
+  for (int i = 0; i < 20; i++) {
+    VideoPlayer q; std::string e;
+    q.open(vp9.data(), vp9.size(), false, [late] { (*late)++; }, &e);
+    if (i & 1) { until([&] { return q.state() == VideoPlayer::State::Ready; }); q.tick(0, true); q.play(); q.tick(0.3, true); }
+  }
+  const bool gone = until([&] { return liveDecodeThreads() == others; });
+  const int said = late->load(); for (int i = 0; i < 20; i++) nap();
+  CHECK(gone && late->load() == said && said <= 20, "the threads of closed players end (%d left of %d), and say nothing more (%d callbacks)", liveDecodeThreads(), others, late->load());
 }
 
 // A stand-in for a hardware decoder: libvpx behind it, but its pictures come out `lag` packets after they went in,
@@ -407,6 +416,10 @@ int main() {
   testHardware();
 #else
   puts("(built without libvpx: the player's tests skipped)");
+#endif
+#ifdef HOST_HAS_VPX
+  // a closed player's thread ends on its own, a moment later
+  CHECK(until([] { return liveDecodeThreads() == 0; }), "%d decode thread(s) never ended", liveDecodeThreads());
 #endif
   if (failures) { fprintf(stderr, "video_test: %d failure(s)\n", failures); return 1; }
   puts("video_test ok"); return 0;

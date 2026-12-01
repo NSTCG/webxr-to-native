@@ -9,16 +9,11 @@
 //
 // A seek is asynchronous: the thread decodes from the last key frame before the target, and seeking() is true until
 // tick() has taken that frame. So is the start: state() is Loading until the first frame is decoded.
-#include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 #include "audio/webm.h"
 #include "video/decode.h"
@@ -58,17 +53,11 @@ class VideoPlayer {
   Stats stats() const;
 
  private:
-  struct Entry { uint32_t idx; uint32_t lap; uint64_t gen; DecodedFrame frame; };  // an empty frame: no picture came of it
-
-  // ---- set by open(), then read by both threads ----
-  std::vector<uint8_t> bytes_;       // the whole file, owned
-  audio::WebmVideo video_;
-  audio::WebmAudio audio_;
-  bool hasAudio_ = false;
-  std::vector<uint32_t> keys_;       // the packets that are key frames, ascending
-  std::vector<int64_t> ptsUs_;       // a timestamp a packet for the decoder, strictly rising
-  double durationSec_ = 0;
-  std::function<void()> onLoaded_;
+  // What the decode thread works on. It is shared with that thread, which outlives the player by the moment it
+  // takes to finish its frame, stop its decoder and free the file and the frames: close() does not wait for it,
+  // since the caller is the page's thread (waiting cost it a third of a second on a Quest 3).
+  struct Core;
+  std::shared_ptr<Core> core_;
 
   // ---- the caller's thread only ----
   DecodedFrame frameBuf_;            // the current frame
@@ -77,34 +66,12 @@ class VideoPlayer {
   uint32_t lap_ = 0;                 // times around, with loop
   bool paused_ = true, ended_ = false, seeking_ = false, frameChanged_ = false;
 
-  // ---- both threads, under m_ ----
-  mutable std::mutex m_;
-  std::condition_variable cv_;
-  std::deque<Entry> queue_;          // decoded frames not yet due, in order
-  std::vector<DecodedFrame> pool_;   // buffers to decode into
-  State state_ = State::Closed;
-  std::string error_;
-  bool quit_ = false, loop_ = false, seekReq_ = false, workerEos_ = false;
-  uint32_t seekIdx_ = 0;
-  uint32_t workerLap_ = 0;           // the time around the thread is decoding
-  uint64_t gen_ = 0;                 // counts seeks: a frame from before one is dropped
-  Stats stats_;
-  // The clock as the decode thread sees it, to pass over frames that are late already.
-  std::atomic<double> aClock_{0}; std::atomic<uint32_t> aLap_{0}; std::atomic<bool> aPlaying_{false};
-
-  std::thread worker_;
-  std::unique_ptr<VideoDecoder> decoder_;  // the decode thread's
-
-  void run(bool hardware);
-  bool openDecoder(bool hardware, std::string* err);
-  bool fallBack(const std::string& why);
-  double frameTimeSec(size_t idx) const;
-  size_t frameAt(double timeSec) const;
-  size_t keyAtOrBefore(size_t idx) const;
-  size_t indexOfPts(int64_t ptsUs) const;
-  void take(Entry& e);
+  static void run(std::shared_ptr<Core> core, bool hardware);
   void publish();
 };
+
+// Decode threads still running, the ones of closed players among them (the tests wait for none before they end).
+int liveDecodeThreads();
 
 // For the tests: a stand-in for the platform's hardware decoder (null: the platform's own again).
 void setHardwareDecoderFactory(std::function<std::unique_ptr<VideoDecoder>()> make);

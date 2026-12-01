@@ -1,7 +1,13 @@
 #include "video/player.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include "core/log.h"
 
 namespace host {
@@ -27,92 +33,146 @@ bool isKeyFrame(bool vp8, const uint8_t* d, size_t n) {
 }
 
 std::function<std::unique_ptr<VideoDecoder>()> g_hardwareFactory;
+std::atomic<int> g_threads{0};
 
 }  // namespace
 
 void setHardwareDecoderFactory(std::function<std::unique_ptr<VideoDecoder>()> make) { g_hardwareFactory = std::move(make); }
+int liveDecodeThreads() { return g_threads.load(); }
+
+struct VideoPlayer::Core {
+  struct Entry { uint32_t idx; uint32_t lap; uint64_t gen; DecodedFrame frame; };  // an empty frame: no picture came of it
+
+  // ---- set by open(), then only read ----
+  std::vector<uint8_t> bytes;        // the whole file, owned
+  audio::WebmVideo video;
+  audio::WebmAudio audio;
+  bool hasAudio = false;
+  std::vector<uint32_t> keys;        // the packets that are key frames, ascending
+  std::vector<int64_t> ptsUs;        // a timestamp a packet for the decoder, strictly rising
+  double durationSec = 0;
+  std::function<void()> onLoaded;
+
+  // ---- both threads, under m ----
+  std::mutex m;
+  std::condition_variable cv;
+  std::deque<Entry> queue;           // decoded frames not yet due, in order
+  std::vector<DecodedFrame> pool;    // buffers to decode into
+  State state = State::Loading;
+  std::string error;
+  bool quit = false, loop = false, seekReq = false, workerEos = false;
+  uint32_t seekIdx = 0;
+  uint32_t workerLap = 0;            // the time around the thread is decoding
+  uint64_t gen = 0;                  // counts seeks: a frame from before one is dropped
+  Stats stats;
+  // The clock as the decode thread sees it, to pass over frames that are late already.
+  std::atomic<double> aClock{0}; std::atomic<uint32_t> aLap{0}; std::atomic<bool> aPlaying{false};
+
+  std::unique_ptr<VideoDecoder> decoder;  // the decode thread's
+  // A closed player leaves its share of the core here, with its last frame, for the thread to let go of: the
+  // file, the frames and the decoder are then freed on that thread, not the page's (tens of megabytes: on a Quest
+  // freeing them took the page's thread tens of milliseconds).
+  std::shared_ptr<Core> self; DecodedFrame last; bool exited = false;
+
+  double frameTimeSec(size_t idx) const {
+    if (idx < video.timestampsNs.size()) return (double)video.timestampsNs[idx] / 1e9;
+    double frameDur = video.defaultDurationNs > 0 ? video.defaultDurationNs / 1e9 : 1.0 / 25.0;
+    return (double)idx * frameDur;
+  }
+  // The frame shown at a time: the last one whose timestamp is not after it.
+  size_t frameAt(double timeSec) const {
+    size_t target = 0;
+    for (size_t i = 0, n = video.packets.size(); i < n; i++) {
+      if (frameTimeSec(i) <= timeSec) target = i;
+      else break;
+    }
+    return target;
+  }
+  // A frame needs every frame since the key frame before it: where a decode towards `idx` starts.
+  size_t keyAtOrBefore(size_t idx) const {
+    auto k = std::upper_bound(keys.begin(), keys.end(), (uint32_t)idx);
+    return k == keys.begin() ? 0 : *(k - 1);
+  }
+  size_t indexOfPts(int64_t pts) const {
+    auto it = std::lower_bound(ptsUs.begin(), ptsUs.end(), pts);
+    return it == ptsUs.end() ? ptsUs.size() - 1 : (size_t)(it - ptsUs.begin());
+  }
+  bool openDecoder(bool hardware, std::string* err);
+  bool fallBack(const std::string& why);
+};
 
 VideoPlayer::~VideoPlayer() { close(); }
 
 bool VideoPlayer::open(const uint8_t* data, size_t len, bool hardware, std::function<void()> onLoaded, std::string* err) {
   close();
-  bytes_.assign(data, data + len);
+  auto c = std::make_shared<Core>();
+  c->bytes.assign(data, data + len);
+  if (!audio::demuxWebm(c->bytes.data(), c->bytes.size(), &c->audio, &c->video, err)) return false;
+  if (c->video.codec != "V_VP9" && c->video.codec != "V_VP8") { *err = "unsupported video codec: " + c->video.codec; return false; }
+  c->hasAudio = !c->audio.packets.empty();
 
-  audio::WebmAudio audioTmp;
-  audio::WebmVideo videoTmp;
-  if (!audio::demuxWebm(bytes_.data(), bytes_.size(), &audioTmp, &videoTmp, err)) { close(); return false; }
-  if (videoTmp.codec != "V_VP9" && videoTmp.codec != "V_VP8") { *err = "unsupported video codec: " + videoTmp.codec; close(); return false; }
-
-  video_ = std::move(videoTmp);
-  audio_ = std::move(audioTmp);
-  hasAudio_ = !audio_.packets.empty();
-
-  const bool vp8 = video_.codec == "V_VP8";
-  const size_t n = video_.packets.size();
+  const bool vp8 = c->video.codec == "V_VP8";
+  const size_t n = c->video.packets.size();
   for (size_t i = 0; i < n; i++)
-    if (isKeyFrame(vp8, video_.packets[i].data, video_.packets[i].len)) keys_.push_back((uint32_t)i);
+    if (isKeyFrame(vp8, c->video.packets[i].data, c->video.packets[i].len)) c->keys.push_back((uint32_t)i);
   // A decoder is handed timestamps to tell its pictures apart by: the packets', made to rise strictly.
-  ptsUs_.resize(n);
+  c->ptsUs.resize(n);
   for (size_t i = 0; i < n; i++) {
-    const int64_t t = i < video_.timestampsNs.size() ? video_.timestampsNs[i] / 1000 : (int64_t)i * 40000;
-    ptsUs_[i] = i && t <= ptsUs_[i - 1] ? ptsUs_[i - 1] + 1 : t;
+    const int64_t t = i < c->video.timestampsNs.size() ? c->video.timestampsNs[i] / 1000 : (int64_t)i * 40000;
+    c->ptsUs[i] = i && t <= c->ptsUs[i - 1] ? c->ptsUs[i - 1] + 1 : t;
   }
 
   // Compute duration from timestamps or default duration.
-  if (!video_.timestampsNs.empty()) {
-    double lastTs = (double)video_.timestampsNs.back() / 1e9;
-    double frameDur = video_.defaultDurationNs > 0
-      ? video_.defaultDurationNs / 1e9
-      : (video_.timestampsNs.size() > 1
-          ? (double)(video_.timestampsNs.back() - video_.timestampsNs.front()) / ((double)(video_.timestampsNs.size() - 1) * 1e9)
-          : 1.0 / 25.0);
-    durationSec_ = lastTs + frameDur;
+  const auto& ts = c->video.timestampsNs;
+  if (!ts.empty()) {
+    double lastTs = (double)ts.back() / 1e9;
+    double frameDur = c->video.defaultDurationNs > 0
+      ? c->video.defaultDurationNs / 1e9
+      : (ts.size() > 1 ? (double)(ts.back() - ts.front()) / ((double)(ts.size() - 1) * 1e9) : 1.0 / 25.0);
+    c->durationSec = lastTs + frameDur;
   } else {
-    durationSec_ = (double)n / 25.0;
+    c->durationSec = (double)n / 25.0;
   }
 
   // The first frame is the answer to a seek to 0, which the thread finds waiting for it.
-  onLoaded_ = std::move(onLoaded);
-  state_ = State::Loading;
-  seeking_ = true; seekReq_ = true; seekIdx_ = 0; gen_ = 1;
-  paused_ = true; ended_ = false; clockSec_ = 0; lap_ = 0;
+  c->onLoaded = std::move(onLoaded);
+  c->state = State::Loading;
+  c->seekReq = true; c->seekIdx = 0; c->gen = 1;
+  core_ = c;
+  seeking_ = true; paused_ = true; ended_ = false; clockSec_ = 0; lap_ = 0;
   publish();
-  worker_ = std::thread([this, hardware] { run(hardware); });
+  g_threads++;
+  std::thread([c, hardware] { run(c, hardware); g_threads--; }).detach();
   return true;
 }
 
+// The thread is told to stop and left to: it ends once its frame is done and its decoder stopped, and the core
+// goes with it.
 void VideoPlayer::close() {
-  { std::lock_guard<std::mutex> g(m_); quit_ = true; }
-  cv_.notify_all();
-  if (worker_.joinable()) worker_.join();
-  decoder_.reset();
-  bytes_.clear();
-  video_ = {};
-  audio_ = {};
-  hasAudio_ = false;
-  keys_.clear(); ptsUs_.clear();
-  durationSec_ = 0;
-  onLoaded_ = nullptr;
+  if (core_) {
+    {
+      std::lock_guard<std::mutex> g(core_->m);
+      core_->quit = true;
+      if (!core_->exited) { core_->last = std::move(frameBuf_); core_->self = core_; }
+    }
+    core_->cv.notify_all();
+    core_.reset();
+  }
   frameBuf_ = {};
   frameIdx_ = -1;
   clockSec_ = 0; lap_ = 0;
   paused_ = true; ended_ = false; seeking_ = false; frameChanged_ = false;
-  queue_.clear(); pool_.clear();
-  state_ = State::Closed; error_.clear();
-  quit_ = false; loop_ = false; seekReq_ = false; workerEos_ = false; workerLap_ = 0;
-  seekIdx_ = 0; gen_ = 0;
-  stats_ = {};
-  publish();
 }
 
-VideoPlayer::State VideoPlayer::state() const { std::lock_guard<std::mutex> g(m_); return state_; }
-std::string VideoPlayer::error() const { std::lock_guard<std::mutex> g(m_); return error_; }
-VideoPlayer::Stats VideoPlayer::stats() const { std::lock_guard<std::mutex> g(m_); return stats_; }
-VideoPlayer::Info VideoPlayer::info() const { return { video_.width, video_.height, durationSec_, hasAudio_ }; }
+VideoPlayer::State VideoPlayer::state() const { if (!core_) return State::Closed; std::lock_guard<std::mutex> g(core_->m); return core_->state; }
+std::string VideoPlayer::error() const { if (!core_) return {}; std::lock_guard<std::mutex> g(core_->m); return core_->error; }
+VideoPlayer::Stats VideoPlayer::stats() const { if (!core_) return {}; std::lock_guard<std::mutex> g(core_->m); return core_->stats; }
+VideoPlayer::Info VideoPlayer::info() const { if (!core_) return {}; return { core_->video.width, core_->video.height, core_->durationSec, core_->hasAudio }; }
 
 void VideoPlayer::publish() {
-  aClock_.store(clockSec_, std::memory_order_relaxed); aLap_.store(lap_, std::memory_order_relaxed);
-  aPlaying_.store(!paused_ && !seeking_, std::memory_order_relaxed);
+  if (!core_) return;
+  core_->aClock.store(clockSec_, std::memory_order_relaxed); core_->aLap.store(lap_, std::memory_order_relaxed);
+  core_->aPlaying.store(!paused_ && !seeking_, std::memory_order_relaxed);
 }
 
 void VideoPlayer::play() {
@@ -125,50 +185,16 @@ void VideoPlayer::play() {
 void VideoPlayer::pause() { paused_ = true; publish(); }
 
 void VideoPlayer::seek(double timeSec) {
-  if (video_.packets.empty()) return;
+  if (!core_ || core_->video.packets.empty()) return;
   if (!(timeSec >= 0)) timeSec = 0;  // NaN too
-  clockSec_ = std::min(timeSec, durationSec_);
+  clockSec_ = std::min(timeSec, core_->durationSec);
   ended_ = false; lap_ = 0; seeking_ = true;
   {
-    std::lock_guard<std::mutex> g(m_);
-    gen_++; seekReq_ = true; seekIdx_ = (uint32_t)frameAt(clockSec_); workerEos_ = false;
+    std::lock_guard<std::mutex> g(core_->m);
+    core_->gen++; core_->seekReq = true; core_->seekIdx = (uint32_t)core_->frameAt(clockSec_); core_->workerEos = false;
   }
   publish();
-  cv_.notify_all();
-}
-
-double VideoPlayer::frameTimeSec(size_t idx) const {
-  if (idx < video_.timestampsNs.size()) return (double)video_.timestampsNs[idx] / 1e9;
-  double frameDur = video_.defaultDurationNs > 0 ? video_.defaultDurationNs / 1e9 : 1.0 / 25.0;
-  return (double)idx * frameDur;
-}
-
-// The frame shown at a time: the last one whose timestamp is not after it.
-size_t VideoPlayer::frameAt(double timeSec) const {
-  size_t target = 0;
-  for (size_t i = 0, n = video_.packets.size(); i < n; i++) {
-    if (frameTimeSec(i) <= timeSec) target = i;
-    else break;
-  }
-  return target;
-}
-
-// A frame needs every frame since the key frame before it: where a decode towards `idx` starts.
-size_t VideoPlayer::keyAtOrBefore(size_t idx) const {
-  auto k = std::upper_bound(keys_.begin(), keys_.end(), (uint32_t)idx);
-  return k == keys_.begin() ? 0 : *(k - 1);
-}
-
-size_t VideoPlayer::indexOfPts(int64_t ptsUs) const {
-  auto it = std::lower_bound(ptsUs_.begin(), ptsUs_.end(), ptsUs);
-  return it == ptsUs_.end() ? ptsUs_.size() - 1 : (size_t)(it - ptsUs_.begin());
-}
-
-// A queued frame becomes the current one; its buffer and the old one change places.
-void VideoPlayer::take(Entry& e) {
-  if (!e.frame.rgba.empty()) { std::swap(frameBuf_, e.frame); frameChanged_ = true; stats_.shown++; }
-  frameIdx_ = (int32_t)e.idx;
-  if (!e.frame.rgba.empty() && pool_.size() < kAhead + 2) pool_.push_back(std::move(e.frame));
+  core_->cv.notify_all();
 }
 
 VideoPlayer::Frame VideoPlayer::frame() {
@@ -179,43 +205,51 @@ VideoPlayer::Frame VideoPlayer::frame() {
 }
 
 void VideoPlayer::tick(double dtSec, bool loop) {
+  if (!core_) return;
+  Core& c = *core_;
   {
-    std::lock_guard<std::mutex> g(m_);
-    if (state_ != State::Ready) return;
-    loop_ = loop;
-    while (!queue_.empty() && queue_.front().gen != gen_) queue_.pop_front();  // decoded before the last seek
+    std::lock_guard<std::mutex> g(c.m);
+    if (c.state != State::Ready) return;
+    c.loop = loop;
+    // A queued frame becomes the current one; its buffer and the old one change places.
+    const auto take = [&](Core::Entry& e) {
+      if (!e.frame.rgba.empty()) { std::swap(frameBuf_, e.frame); frameChanged_ = true; c.stats.shown++; }
+      frameIdx_ = (int32_t)e.idx;
+      if (!e.frame.rgba.empty() && c.pool.size() < kAhead + 2) c.pool.push_back(std::move(e.frame));
+    };
+    while (!c.queue.empty() && c.queue.front().gen != c.gen) c.queue.pop_front();  // decoded before the last seek
     if (seeking_) {
       // the first frame since the seek is its answer; the clock stands where the seek put it until then
-      if (queue_.empty()) { cv_.notify_all(); return; }
-      take(queue_.front()); queue_.pop_front();
+      if (c.queue.empty()) { c.cv.notify_all(); return; }
+      take(c.queue.front()); c.queue.pop_front();
       seeking_ = false;
     }
     if (!paused_ && !ended_) {
       if (dtSec > 0) clockSec_ += dtSec;
-      if (clockSec_ >= durationSec_) {
-        if (loop && durationSec_ > 0) { clockSec_ = std::fmod(clockSec_, durationSec_); lap_++; }
-        else clockSec_ = durationSec_;
+      if (clockSec_ >= c.durationSec) {
+        if (loop && c.durationSec > 0) { clockSec_ = std::fmod(clockSec_, c.durationSec); lap_++; }
+        else clockSec_ = c.durationSec;
       }
       // every frame that is due, the last of them to stay
-      while (!queue_.empty()) {
-        Entry& e = queue_.front();
-        if (e.lap > lap_ || (e.lap == lap_ && frameTimeSec(e.idx) > clockSec_)) break;
-        take(e); queue_.pop_front();
+      while (!c.queue.empty()) {
+        Core::Entry& e = c.queue.front();
+        if (e.lap > lap_ || (e.lap == lap_ && c.frameTimeSec(e.idx) > clockSec_)) break;
+        take(e); c.queue.pop_front();
       }
       // The end: the clock is there, and nothing more of this time around is to come (the thread has put the
       // stream out, or is on the next lap of a loop that was since switched off).
-      if (!loop && clockSec_ >= durationSec_ && (queue_.empty() ? workerEos_ || workerLap_ > lap_ : queue_.front().lap > lap_)) { ended_ = true; paused_ = true; }
+      if (!loop && clockSec_ >= c.durationSec && (c.queue.empty() ? c.workerEos || c.workerLap > lap_ : c.queue.front().lap > lap_)) { ended_ = true; paused_ = true; }
     }
   }
   publish();
-  cv_.notify_all();  // room in the queue, or a lap to start
+  c.cv.notify_all();  // room in the queue, or a lap to start
 }
 
 // ---- the decode thread ---------------------------------------------------------------------------------------------
 
-bool VideoPlayer::openDecoder(bool hardware, std::string* err) {
-  VideoFormat f; f.codec = video_.codec; f.width = video_.width; f.height = video_.height;
-  for (const auto& p : video_.packets) f.maxPacket = std::max<size_t>(f.maxPacket, p.len);
+bool VideoPlayer::Core::openDecoder(bool hardware, std::string* err) {
+  VideoFormat f; f.codec = video.codec; f.width = video.width; f.height = video.height;
+  for (const auto& p : video.packets) f.maxPacket = std::max<size_t>(f.maxPacket, p.len);
   std::unique_ptr<VideoDecoder> d;
   if (hardware && (d = g_hardwareFactory ? g_hardwareFactory() : createHardwareDecoder())) {
     std::string e;
@@ -227,30 +261,36 @@ bool VideoPlayer::openDecoder(bool hardware, std::string* err) {
     if (!d) { *err = "no video decoder in this build"; return false; }
     if (!d->open(f, err)) return false;
   }
-  decoder_ = std::move(d);
-  std::lock_guard<std::mutex> g(m_);
-  stats_.decoder = decoder_->name(); stats_.hardware = decoder_->hardware();
+  decoder = std::move(d);
+  std::lock_guard<std::mutex> g(m);
+  stats.decoder = decoder->name(); stats.hardware = decoder->hardware();
   return true;
 }
 
 // The hardware decoder failed: libvpx takes over. False when there is none to take over, or this already is it.
-bool VideoPlayer::fallBack(const std::string& why) {
-  if (!decoder_ || !decoder_->hardware()) return false;
-  HOST_LOGW("video: %s failed (%s): going on with libvpx", decoder_->name(), why.c_str());
-  decoder_.reset();
+bool VideoPlayer::Core::fallBack(const std::string& why) {
+  if (!decoder || !decoder->hardware()) return false;
+  HOST_LOGW("video: %s failed (%s): going on with libvpx", decoder->name(), why.c_str());
+  decoder.reset();
   std::string e;
   return openDecoder(false, &e);
 }
 
-void VideoPlayer::run(bool hardware) {
-  const size_t n = video_.packets.size();
+void VideoPlayer::run(std::shared_ptr<Core> core, bool hardware) {
+  Core& c = *core;
+  const size_t n = c.video.packets.size();
+  // The player hears of its start once, unless it was closed meanwhile.
+  const auto loaded = [&] {
+    { std::lock_guard<std::mutex> g(c.m); if (c.quit) return; }
+    if (c.onLoaded) c.onLoaded();
+  };
   const auto fail = [&](const std::string& e) {
-    { std::lock_guard<std::mutex> g(m_); if (state_ == State::Loading) { state_ = State::Failed; error_ = e; } }
+    { std::lock_guard<std::mutex> g(c.m); if (c.state == State::Loading) { c.state = State::Failed; c.error = e; } }
     HOST_LOGW("video: %s", e.c_str());
-    if (onLoaded_) onLoaded_();
+    loaded();
   };
   std::string err;
-  if (!openDecoder(hardware, &err)) { fail(err); return; }
+  if (!c.openDecoder(hardware, &err)) { fail(err); std::shared_ptr<Core> self; std::lock_guard<std::mutex> g(c.m); c.exited = true; self = std::move(c.self); return; }
 
   // A run of decoding starts at a key frame (`feed`) and wants pictures from `wantFrom` on: the seek's target, or
   // the first frame of a lap.
@@ -258,52 +298,52 @@ void VideoPlayer::run(bool hardware) {
   bool active = false, eosSent = false, done = false, answered = false, loggedError = false;
   DecodedFrame spare;
   const auto start = [&](size_t target, uint32_t atLap) {
-    feed = keyAtOrBefore(target); wantFrom = target; lastOut = (int64_t)feed - 1; lap = atLap; workerLap_ = atLap;  // under m_
+    feed = c.keyAtOrBefore(target); wantFrom = target; lastOut = (int64_t)feed - 1; lap = atLap; c.workerLap = atLap;  // under m
     eosSent = false; done = false; answered = false; active = true;
   };
   // Is this picture wanted as RGBA? Not on the way to the target; not when the frame after it is due already.
   const auto want = [&](int64_t pts) {
-    const size_t idx = indexOfPts(pts);
+    const size_t idx = c.indexOfPts(pts);
     if (idx < wantFrom) return false;
-    if (idx == wantFrom || !aPlaying_.load(std::memory_order_relaxed) || idx + 1 >= n) return true;
-    const uint32_t cl = aLap_.load(std::memory_order_relaxed);
-    return !(lap < cl || (lap == cl && frameTimeSec(idx + 1) <= aClock_.load(std::memory_order_relaxed)));
+    if (idx == wantFrom || !c.aPlaying.load(std::memory_order_relaxed) || idx + 1 >= n) return true;
+    const uint32_t cl = c.aLap.load(std::memory_order_relaxed);
+    return !(lap < cl || (lap == cl && c.frameTimeSec(idx + 1) <= c.aClock.load(std::memory_order_relaxed)));
   };
 
-  std::unique_lock<std::mutex> lk(m_);
+  std::unique_lock<std::mutex> lk(c.m);
   for (;;) {
-    if (quit_) break;
-    if (seekReq_) {
-      seekReq_ = false; gen = gen_; const size_t target = std::min<size_t>(seekIdx_, n - 1);
-      queue_.clear(); workerEos_ = false;
-      lk.unlock(); decoder_->flush(); lk.lock();
+    if (c.quit) break;
+    if (c.seekReq) {
+      c.seekReq = false; gen = c.gen; const size_t target = std::min<size_t>(c.seekIdx, n - 1);
+      c.queue.clear(); c.workerEos = false;
+      lk.unlock(); c.decoder->flush(); lk.lock();
       start(target, 0);
       continue;
     }
-    if (!active) { cv_.wait(lk); continue; }
+    if (!active) { c.cv.wait(lk); continue; }
     if (done) {
       // the stream is out: around again with loop, else until a seek
-      if (!loop_) { cv_.wait(lk); continue; }
+      if (!c.loop) { c.cv.wait(lk); continue; }
       const uint32_t next = lap + 1;
-      workerEos_ = false;
-      lk.unlock(); decoder_->flush(); lk.lock();
+      c.workerEos = false;
+      lk.unlock(); c.decoder->flush(); lk.lock();
       start(0, next);
       continue;
     }
-    if (queue_.size() >= kAhead) { cv_.wait(lk); continue; }
-    if (spare.rgba.empty() && !pool_.empty()) { spare = std::move(pool_.back()); pool_.pop_back(); }
+    if (c.queue.size() >= kAhead) { c.cv.wait(lk); continue; }
+    if (spare.rgba.empty() && !c.pool.empty()) { spare = std::move(c.pool.back()); c.pool.pop_back(); }
     lk.unlock();
 
     std::string e; bool progressed = false, broken = false;
     if (!eosSent) {
       VideoDecoder::Push r = VideoDecoder::Push::Busy;
-      if (feed >= n) { r = decoder_->pushEnd(&e); if (r == VideoDecoder::Push::Ok) { eosSent = true; progressed = true; } }
+      if (feed >= n) { r = c.decoder->pushEnd(&e); if (r == VideoDecoder::Push::Ok) { eosSent = true; progressed = true; } }
       else if ((int64_t)feed - lastOut <= kInFlight) {
-        r = decoder_->push(video_.packets[feed].data, video_.packets[feed].len, ptsUs_[feed], &e);
+        r = c.decoder->push(c.video.packets[feed].data, c.video.packets[feed].len, c.ptsUs[feed], &e);
         if (r == VideoDecoder::Push::Ok) { feed++; progressed = true; }
       }
       if (r == VideoDecoder::Push::Error) {
-        if (decoder_->hardware()) broken = true;
+        if (c.decoder->hardware()) broken = true;
         else {
           // a packet libvpx will not decode: the stream goes on with the next
           if (!loggedError) { loggedError = true; HOST_LOGW("video: frame %zu: %s", feed, e.c_str()); }
@@ -315,7 +355,7 @@ void VideoPlayer::run(bool hardware) {
     int64_t pts = 0; bool has = false; VideoDecoder::Pull r = VideoDecoder::Pull::None;
     if (!broken) {
       std::string pe;
-      r = decoder_->pull(&pts, want, &spare, &has, progressed ? 0 : 4, &pe);
+      r = c.decoder->pull(&pts, want, &spare, &has, progressed ? 0 : 4, &pe);
       if (r == VideoDecoder::Pull::Error) { broken = true; e = pe; }
       else if (r == VideoDecoder::Pull::Frame && !has && !pe.empty() && !loggedError) { loggedError = true; HOST_LOGW("video: %s", pe.c_str()); }
       if (r == VideoDecoder::Pull::Frame && !has && !pe.empty()) e = pe;
@@ -323,15 +363,15 @@ void VideoPlayer::run(bool hardware) {
     if (broken) {
       // the hardware decoder is gone: libvpx from the frame after the last one that came out
       const size_t resume = std::max<size_t>(wantFrom, (size_t)(lastOut + 1));
-      const bool ok = fallBack(e);
+      const bool ok = c.fallBack(e);
       lk.lock();
       if (!ok) {
         // no decoder left: the player stops where it is
-        const bool loading = state_ == State::Loading;
-        state_ = State::Failed; error_ = e; workerEos_ = true;
+        const bool loading = c.state == State::Loading;
+        c.state = State::Failed; c.error = e; c.workerEos = true;
         lk.unlock();
         HOST_LOGW("video: %s", e.c_str());
-        if (loading && onLoaded_) onLoaded_();
+        if (loading) loaded();
         lk.lock();
         break;
       }
@@ -340,35 +380,43 @@ void VideoPlayer::run(bool hardware) {
     }
 
     lk.lock();
-    bool loaded = false; std::string failure;
+    bool ready = false; std::string failure;
     if (r == VideoDecoder::Pull::Frame) {
-      const size_t idx = indexOfPts(pts);
-      lastOut = (int64_t)idx; stats_.decoded++;
-      if (idx >= wantFrom && gen == gen_ && !seekReq_) {
+      const size_t idx = c.indexOfPts(pts);
+      lastOut = (int64_t)idx; c.stats.decoded++;
+      if (idx >= wantFrom && gen == c.gen && !c.seekReq) {
         if (has || !answered) {
           // The run's first picture is its answer (a seek waits for it), with a picture or without.
-          if (state_ == State::Loading) { if (has) { state_ = State::Ready; loaded = true; } else failure = e.empty() ? "the first video frame did not decode" : e; }
-          if (failure.empty()) { queue_.push_back(Entry{(uint32_t)idx, lap, gen, has ? std::move(spare) : DecodedFrame{}}); if (has) spare = {}; }
+          if (c.state == State::Loading) { if (has) { c.state = State::Ready; ready = true; } else failure = e.empty() ? "the first video frame did not decode" : e; }
+          if (failure.empty()) { c.queue.push_back(Core::Entry{(uint32_t)idx, lap, gen, has ? std::move(spare) : DecodedFrame{}}); if (has) spare = {}; }
           answered = true;
-        } else stats_.dropped++;
+        } else c.stats.dropped++;
       }
     } else if (r == VideoDecoder::Pull::End) {
-      if (state_ == State::Loading) failure = e.empty() ? "the video has no frame that decodes" : e;
+      if (c.state == State::Loading) failure = e.empty() ? "the video has no frame that decodes" : e;
       else {
         // A run that put nothing out (its target was past the last picture) still answers its seek.
-        if (!answered && gen == gen_ && !seekReq_) { queue_.push_back(Entry{(uint32_t)wantFrom, lap, gen, DecodedFrame{}}); answered = true; }
-        done = true; workerEos_ = !loop_;
+        if (!answered && gen == c.gen && !c.seekReq) { c.queue.push_back(Core::Entry{(uint32_t)wantFrom, lap, gen, DecodedFrame{}}); answered = true; }
+        done = true; c.workerEos = !c.loop;
       }
     }
-    if (loaded || !failure.empty()) {
+    if (ready || !failure.empty()) {
       lk.unlock();
-      if (!failure.empty()) fail(failure); else if (onLoaded_) onLoaded_();
+      if (!failure.empty()) fail(failure); else loaded();
       lk.lock();
       if (!failure.empty()) break;
     }
   }
   lk.unlock();
-  decoder_.reset();  // here, not on the caller's thread: stopping a hardware decoder takes a while
+  // The decoder is stopped here, on this thread: a player's close() has returned long since.
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string name = c.decoder ? c.decoder->name() : "";
+  c.decoder.reset();
+  const long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  if (ms >= 50) HOST_LOGI("video: %s took %ld ms to stop", name.c_str(), ms);
+  // The closed player's share of the core: let go of here, so that this thread frees it all.
+  std::shared_ptr<Core> self;
+  { std::lock_guard<std::mutex> g(c.m); c.exited = true; self = std::move(c.self); }
 }
 
 }  // namespace video
