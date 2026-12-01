@@ -198,7 +198,7 @@ void wFetch(const v8::FunctionCallbackInfo<v8::Value>& a) {
     auto store = v8::ArrayBuffer::NewBackingStore(iso, rr->body.size()); memcpy(store->Data(), rr->body.data(), rr->body.size());
     v8::Local<v8::Array> hdrs = v8::Array::New(iso, (int)rr->headers.size()); for (size_t i = 0; i < rr->headers.size(); ++i) { auto p = v8::Array::New(iso, 2); p->Set(c, 0, bind::str(iso, rr->headers[i].first)).Check(); p->Set(c, 1, bind::str(iso, rr->headers[i].second)).Check(); hdrs->Set(c, (uint32_t)i, p).Check(); }
     v8::Local<v8::Value> argv[5] = {v8::Number::New(iso, rr->status), bind::str(iso, rr->statusText), hdrs, v8::ArrayBuffer::New(iso, std::move(store)), rr->error.empty() ? v8::Local<v8::Value>(v8::Null(iso)) : v8::Local<v8::Value>(bind::str(iso, rr->error))};
-    (void)fn->Get(iso)->Call(c, c->Global(), 5, argv); if (tc.HasCaught()) errorUp(wc->w, Engine::toStdString(iso, tc.Exception())); iso->PerformMicrotaskCheckpoint(); }); });
+    (void)fn->Get(iso)->Call(c, c->Global(), 5, argv); if (tc.HasCaught() && !tc.HasTerminated()) errorUp(wc->w, Engine::toStdString(iso, tc.Exception())); iso->PerformMicrotaskCheckpoint(); }); });
 }
 
 // __native.worker inside a worker: the page's five natives, for this worker's own children.
@@ -270,10 +270,11 @@ void Worker::run() {
       if (workerLoadModule(iso, ctx, url, &source).ToLocal(&m) && m->InstantiateModule(ctx, workerResolve).FromMaybe(false) && m->Evaluate(ctx).ToLocal(&done) && done->IsPromise()) {
         // A module's evaluation error rejects the promise Evaluate returns instead of throwing: report it as a classic script's.
         iso->PerformMicrotaskCheckpoint(); auto p = done.As<v8::Promise>();
-        if (p->State() == v8::Promise::kRejected) errorUp(this, Engine::toStdString(iso, p->Result()));
+        if (p->State() == v8::Promise::kRejected && !stop) errorUp(this, Engine::toStdString(iso, p->Result()));
       }
     } else runClassic(source, url);
-    if (tc.HasCaught()) errorUp(this, Engine::toStdString(iso, tc.Exception()));
+    // terminate() while the script runs ends it with V8's termination exception: not an error the page sees.
+    if (tc.HasCaught() && !tc.HasTerminated()) errorUp(this, Engine::toStdString(iso, tc.Exception()));
     iso->PerformMicrotaskCheckpoint();
     while (!stop) {
       std::vector<Msg> in; { std::lock_guard<std::mutex> g(mu); in.swap(inbox); }
