@@ -363,6 +363,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `app.orientation` | `landscape` | phones: `landscape`, `portrait` or `any` |
 | `app.metaAppId` | | the Meta Platform SDK app id (`navigator.horizon`) |
 | `web.dist` | | the built web app |
+| `web.entry` | from `index.html` | the module the page starts from, for an `index.html` that loads it from a classic `<script src>` (the host does not run those) |
 | `web.origin` | `https://app.local` | the page's `location.origin`; relative URLs resolve against it |
 | `web.query` | | appended to `location.search` |
 | `web.remote` | `[]` | same-origin path prefixes (`"/api/"`) fetched from `web.origin` over the network instead of the packed files |

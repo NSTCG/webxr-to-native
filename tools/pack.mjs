@@ -103,8 +103,11 @@ if (webDist) {
   const excluded = (rel, isDir) => exclude.some(({ re, dir, anyDepth }) => (!dir || isDir) && (re.test(rel) || (anyDepth && re.test(rel.slice(rel.lastIndexOf('/') + 1)))))
   cpSync(dist, join(assets, 'www'), { recursive: true, filter: (src) => { const rel = src.slice(dist.length + 1).split(sep).join('/'); return rel === '' || !excluded(rel, statSync(src).isDirectory()) } })
   const html = readFileSync(join(dist, 'index.html'), 'utf8')
-  const entry = html.match(/<script[^>]+type="module"[^>]+src="([^"]+)"/)?.[1] ?? html.match(/__bootLoad\(["']([^"']+)["']\)/)?.[1]
-  if (!entry) { console.error('index.html has no module entry'); process.exit(2) }
+  // web.entry names the module for a page whose index.html starts it from a classic <script src> (one that adds the
+  // module's script element): the host does not run index.html's own <script src> elements.
+  const entry = cfg.web.entry ?? html.match(/<script[^>]+type="module"[^>]+src="([^"]+)"/)?.[1] ?? html.match(/__bootLoad\(["']([^"']+)["']\)/)?.[1]
+  if (!entry) { console.error('index.html has no module entry (host.json web.entry names one)'); process.exit(2) }
+  if (cfg.web.entry && !existsSync(join(dist, entry.replace(/^\.?\//, '')))) { console.error(`web.entry: ${entry} not found in ${dist}`); process.exit(2) }
   const elements = pageElements(html)
   // web.inlineScripts: true runs index.html's classic inline scripts before the entry (runtime/src/boot.js); the
   // manifest carries their text. Off, a page's inline startup code is skipped, as it always was.
@@ -164,7 +167,11 @@ if (app.splash) {
   const splash = resolve(cfgDir, app.splash)
   if (!existsSync(splash)) { console.error(`app.splash not found: ${splash}`); process.exit(2) }
   try { execFileSync('magick', [splash, '-colorspace', 'sRGB', '-resize', '2048x2048>', '-strip', `PNG32:${join(assets, 'vr_splash.png')}`]) }
-  catch (e) { if (!stageOnly || !/\.png$/i.test(splash)) throw e; cpSync(splash, join(assets, 'vr_splash.png')) }  // no ImageMagick (a Windows stage): the PNG as it is
+  catch (e) {  // no ImageMagick (Windows): a PNG that already fits goes in as it is (IHDR: width at byte 16, height at 20)
+    const head = /\.png$/i.test(splash) ? readFileSync(splash).subarray(0, 24) : null
+    if (!head || head.length < 24 || head.readUInt32BE(16) > 2048 || head.readUInt32BE(20) > 2048) throw e
+    cpSync(splash, join(assets, 'vr_splash.png'))
+  }
   osSplash = true
   console.log(`os splash: ${splash}`)
 }
