@@ -18,6 +18,10 @@ def hostMicrophone = project.hasProperty('host.microphone') && project.property(
 // The room's shared space (host.json xr.sharedSpaces): the permissions behind sharing an anchor and finding nearby
 // headsets (src/sharedspaces/AndroidManifest.xml), only for a game that asks. Not on the phone.
 def hostSharedSpaces = !hostPhone && project.hasProperty('host.sharedSpaces') && project.property('host.sharedSpaces') == 'true'
+// The Meta Platform SDK loader (third_party/ovr_platform_android, tools/setup.sh) for a game with app.metaAppId: navigator.horizon.
+def hostMetaPlatform = !hostPhone && project.hasProperty('host.metaPlatform') && project.property('host.metaPlatform') == 'true'
+// Android Auto Backup of the app's files (localStorage, IndexedDB, saves), which Meta Cloud Backup syncs: app.cloudBackup.
+def hostCloudBackup = !hostPhone && project.hasProperty('host.cloudBackup') && project.property('host.cloudBackup') == 'true'
 // Camera capture (host.json media.camera): the native capture (CMake HOST_CAMERA) and the headset camera permission
 // (src/camera/AndroidManifest.xml), both only for a game that asks.
 def hostCamera = project.hasProperty('host.camera') && project.property('host.camera') == 'true'
@@ -38,7 +42,7 @@ android {
         targetSdk 34
         versionCode project.property('host.versionCode').toInteger()
         versionName project.property('host.versionName')
-        manifestPlaceholders = [appName: hostAppName, osSplash: hostOsSplash, orientation: hostOrientation]
+        manifestPlaceholders = [appName: hostAppName, osSplash: hostOsSplash, orientation: hostOrientation, allowBackup: hostCloudBackup ? 'true' : 'false']
         ndk { abiFilters 'arm64-v8a' }
         externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared', '-DANDROID_PLATFORM=android-29', "-DHOST_PHONE=${hostPhone ? 'ON' : 'OFF'}", "-DHOST_WEBRTC=${hostWebrtc ? 'ON' : 'OFF'}", "-DHOST_CANVAS_TEXT=${hostCanvasText ? 'ON' : 'OFF'}", "-DHOST_SVG=${hostSvg ? 'ON' : 'OFF'}", "-DHOST_MICROPHONE=${hostMicrophone ? 'ON' : 'OFF'}", "-DHOST_CAMERA=${hostCamera ? 'ON' : 'OFF'}", "-DHOST_V8_INTL=${hostIntl ? 'ON' : 'OFF'}", "-DHOST_STORAGE=${hostStorage ? 'ON' : 'OFF'}", "-DHOST_VIDEO=${hostVideo ? 'ON' : 'OFF'}"; cppFlags '' } }
 
@@ -50,7 +54,7 @@ android {
     }
     packagingOptions { jniLibs { useLegacyPackaging false; pickFirsts += ['**/libc++_shared.so'] } }
     androidResources { noCompress 'glb', 'ktx2', 'ogg', 'opus', 'webm', 'mp3', 'wasm', 'bin', 'js', 'json', 'png', 'ttf', 'txt' }
-    sourceSets { main { jniLibs.srcDirs += ['../../third_party/v8/lib', '../../third_party/openxr/lib', 'build/host-jni']; if (!hostPhone && file('../../third_party/ovr_platform_sdk/Android/libs').exists()) jniLibs.srcDirs += ['../../third_party/ovr_platform_sdk/Android/libs']; if (hostPhone) { manifest.srcFile 'src/phone/AndroidManifest.xml'; res.srcDirs += ['src/phone/res'] } } }
+    sourceSets { main { jniLibs.srcDirs += ['../../third_party/v8/lib', '../../third_party/openxr/lib', 'build/host-jni']; if (hostMetaPlatform) jniLibs.srcDirs += ['../../third_party/ovr_platform_android/lib']; if (hostPhone) { manifest.srcFile 'src/phone/AndroidManifest.xml'; res.srcDirs += ['src/phone/res'] } } }
 }
 androidComponents { onVariants(selector().all()) { variant ->
     if (hostMicrophone) variant.sources.manifests.addStaticManifestFile(file('src/microphone/AndroidManifest.xml').absolutePath)

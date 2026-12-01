@@ -47,6 +47,7 @@ the matching texts from `licenses/` in a `LICENSES/` folder.
 | [Opus](https://opus-codec.org) (decoder) | 1.5.2 | BSD-3-Clause | `tools/setup.sh` | all |
 | [libwebp](https://chromium.googlesource.com/webm/libwebp) (decoder) | 1.5.0 | BSD-3-Clause, with a patent grant | `tools/setup.sh` | all |
 | [Khronos OpenXR loader](https://github.com/KhronosGroup/OpenXR-SDK) | 1.1.49 | Apache-2.0 | Maven Central AAR | Quest |
+| Meta Platform SDK loader (`libovrplatformloader.so`, from `com.meta.horizon.platform.ovr:android-platform-sdk`) | 77.0.1 | [Meta Platform Technologies SDK License Agreement](https://developer.oculus.com/licenses/oculussdk/) (not open source) | Maven Central AAR, `tools/setup.sh` | Quest games with `app.metaAppId` |
 | [Oboe](https://github.com/google/oboe) | 1.9.3 | Apache-2.0 | `tools/setup.sh` | Android |
 | Android NDK `native_app_glue` | NDK r27 | Apache-2.0 | the NDK | Android |
 | LLVM libc++ (`libc++_shared.so`) | NDK r27 | Apache-2.0 WITH LLVM-exception | the NDK | Android |
@@ -65,10 +66,10 @@ the matching texts from `licenses/` in a `LICENSES/` folder.
 The Linux host also loads the distribution's GLFW, libcurl, PulseAudio, EGL/GLES and X11 libraries, and macOS's
 host loads the system libcurl. Those belong to the system and are not copied into the app.
 
-The **Meta Platform SDK** (leaderboards, achievements, entitlement) is optional and not downloaded by any script.
-If you put it in `third_party/ovr_platform_sdk/` yourself, the Quest build links its loader. That loader is
-under the [Oculus SDK License Agreement](https://developer.oculus.com/licenses/oculussdk/), and the notices file
-says so.
+The **Meta Platform SDK** loader is not open source: Meta's licence (kept beside it as
+`third_party/ovr_platform_android/LICENSE`) governs its use, and a game that sets `app.metaAppId` accepts it. The
+host calls the SDK's C API through its own declarations (`host/platform/ovr_api.h`) and opens the loader at run time;
+the notices file of such an app says so.
 
 ## Inside this repository
 

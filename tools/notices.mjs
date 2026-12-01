@@ -41,7 +41,7 @@ export const NOTICE_HOSTS = Object.keys(HOSTS)
 // The notices text for `host` (quest | phone | mac | win | linux | ios | vision | desktop); `webrtc` adds the WebRTC stack
 // (host.json network.webrtc), `svg` nanosvg (web.svg), `storage` SQLite (storage.*), `intl` ICU on Android (js.intl),
 // `video` libvpx (video.elements);
-// `platformSdk` notes the Meta Platform SDK loader when the game bundles it.
+// `platformSdk` notes the Meta Platform SDK loader, in an APK whose game sets app.metaAppId.
 // `webrtcMedia` (network.webrtc with media.microphone: audio tracks) adds libsrtp.
 export function notices(root, host, { webrtc = false, webrtcMedia = false, svg = false, storage = false, intl = false, video = false, platformSdk = false } = {}) {
   const ids = HOSTS[host]
@@ -54,7 +54,7 @@ export function notices(root, host, { webrtc = false, webrtcMedia = false, svg =
     'contains the third-party software listed below, each under its own licence. The full texts follow.\n\n'
   for (const id of list) out += '  - ' + readFileSync(join(root, 'licenses', id + '.txt'), 'utf8').split('\n')[0] + '\n'
   if (EXTRA[host]) out += '\n' + EXTRA[host] + '\n'
-  if (platformSdk) out += '\nThe Meta Platform SDK loader (libovrplatformloader.so) is used under the Oculus SDK License Agreement:\nhttps://developer.oculus.com/licenses/oculussdk/\n'
+  if (platformSdk) out += '\nThe Meta Platform SDK loader (libovrplatformloader.so) is used under the Meta Platform Technologies SDK\nLicense Agreement: https://developer.oculus.com/licenses/oculussdk/\n'
   for (const id of list) out += '\n' + rule + '\n' + readFileSync(join(root, 'licenses', id + '.txt'), 'utf8').replace(/\s+$/, '') + '\n'
   return out
 }

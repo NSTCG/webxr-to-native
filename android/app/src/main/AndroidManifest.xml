@@ -21,7 +21,7 @@
         <intent><action android:name="org.khronos.openxr.OpenXRRuntimeService"/></intent>
         <intent><action android:name="org.khronos.openxr.OpenXRApiLayerService"/></intent>
     </queries>
-    <application android:label="${appName}" android:icon="@mipmap/ic_launcher" android:hasCode="false" android:allowBackup="false" android:extractNativeLibs="true">
+    <application android:label="${appName}" android:icon="@mipmap/ic_launcher" android:hasCode="false" android:allowBackup="${allowBackup}" android:extractNativeLibs="true">
         <meta-data android:name="com.oculus.supportedDevices" android:value="quest2|questpro|quest3|quest3s"/>
         <meta-data android:name="com.oculus.vr.focusaware" android:value="true"/>
         <meta-data android:name="com.oculus.handtracking.version" android:value="V2.0"/>
