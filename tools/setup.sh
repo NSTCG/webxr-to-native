@@ -104,13 +104,14 @@ ok "openxr $(grep -m1 'XR_CURRENT_API_VERSION XR_MAKE_VERSION' "$TP/openxr/inclu
 #     License Agreement, kept beside it (LICENSE).
 OVRP_VER="77.0.1"; OVRP_SHA="3d64b23d4cdfcc88a38758a7b403c5784eacc208b5ab6296e814e77dfa3fc9d3"
 if [ ! -f "$TP/ovr_platform_android/.stamp-$OVRP_VER" ]; then
-  dl "https://repo1.maven.org/maven2/com/meta/horizon/platform/ovr/android-platform-sdk/$OVRP_VER/android-platform-sdk-$OVRP_VER.aar" "$TP/ovr_platform_android.aar"
-  sha256_ok "$OVRP_SHA" "$TP/ovr_platform_android.aar" || fail "Meta Platform SDK AAR checksum mismatch"
+  OVRP_AAR="$TP/android-platform-sdk-$OVRP_VER.aar"  # versioned: a bump never meets the old download
+  dl "https://repo1.maven.org/maven2/com/meta/horizon/platform/ovr/android-platform-sdk/$OVRP_VER/android-platform-sdk-$OVRP_VER.aar" "$OVRP_AAR"
+  sha256_ok "$OVRP_SHA" "$OVRP_AAR" || { rm -f "$OVRP_AAR"; fail "Meta Platform SDK AAR checksum mismatch (removed; run again to fetch it anew)"; }
   rm -rf "$TP/ovr_platform_android.tmp" "$TP/ovr_platform_android"; mkdir -p "$TP/ovr_platform_android.tmp" "$TP/ovr_platform_android/lib/arm64-v8a"
-  unzip -q "$TP/ovr_platform_android.aar" -d "$TP/ovr_platform_android.tmp"
+  unzip -q "$OVRP_AAR" -d "$TP/ovr_platform_android.tmp"
   cp "$TP/ovr_platform_android.tmp/jni/arm64-v8a/libovrplatformloader.so" "$TP/ovr_platform_android/lib/arm64-v8a/"
   cp "$TP/ovr_platform_android.tmp/LICENSE" "$TP/ovr_platform_android/LICENSE"
-  rm -rf "$TP/ovr_platform_android.tmp"; touch "$TP/ovr_platform_android/.stamp-$OVRP_VER"
+  rm -rf "$TP/ovr_platform_android.tmp" "$OVRP_AAR" "$TP/ovr_platform_android.aar"; touch "$TP/ovr_platform_android/.stamp-$OVRP_VER"
 fi
 ok "meta platform sdk loader $OVRP_VER"
 

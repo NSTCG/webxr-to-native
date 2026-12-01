@@ -175,9 +175,12 @@ if (app.splash) {
   const splash = resolve(cfgDir, app.splash)
   if (!existsSync(splash)) { console.error(`app.splash not found: ${splash}`); process.exit(2) }
   try { execFileSync('magick', [splash, '-colorspace', 'sRGB', '-resize', '2048x2048>', '-strip', `PNG32:${join(assets, 'vr_splash.png')}`]) }
-  catch (e) {  // no ImageMagick (Windows): a PNG that already fits goes in as it is (IHDR: width at byte 16, height at 20)
-    const head = /\.png$/i.test(splash) ? readFileSync(splash).subarray(0, 24) : null
-    if (!head || head.length < 24 || head.readUInt32BE(16) > 2048 || head.readUInt32BE(20) > 2048) throw e
+  catch (e) {  // no ImageMagick (Windows): a PNG that already fits goes in as it is. Any other magick failure stands.
+    if (e.code !== 'ENOENT') throw e
+    const head = readFileSync(splash).subarray(0, 24)  // signature, then IHDR: width at byte 16, height at 20
+    const png = head.length === 24 && head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) && head.toString('latin1', 12, 16) === 'IHDR'
+    if (!png || head.readUInt32BE(16) > 2048 || head.readUInt32BE(20) > 2048) { console.error(`app.splash: ImageMagick (magick) is not installed, and ${splash} is not a PNG of at most 2048x2048 px to use as it is`); process.exit(2) }
+    console.warn(`app.splash: no ImageMagick; ${splash} goes in unconverted (colour space and metadata as they are)`)
     cpSync(splash, join(assets, 'vr_splash.png'))
   }
   osSplash = true
