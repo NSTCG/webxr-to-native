@@ -477,6 +477,46 @@ test('sound: decoded at the first unmuted play, started where the clock is, and 
   assert.equal(v.__vstate.buffer, null)
 })
 
+test('sound: an audio clock that stands still does not hold the picture; when it moves again the sound starts over', async () => {
+  const audio = fakeAudio()
+  const { video, fakeVideo, runRafs, drain } = setup({ audio })
+  fakeVideo.hasAudio = true
+  const v = video()
+  v.src = 'no-device.webm'
+  await v.play(); await drain()
+  assert.deepEqual(audio.started, [0])
+  // the context says it runs, but its time does not move (an output device that is not there yet): the picture
+  // does not wait for it
+  await runRafs(1)
+  await new Promise(r => setTimeout(r, 80))
+  await runRafs(1)
+  await new Promise(r => setTimeout(r, 80))
+  await runRafs(1)
+  assert.ok(v.currentTime > 0.1, `it goes on by the wall clock, at ${v.currentTime}`)
+  assert.equal(audio.started.length, 1)
+  // the device starts: the sound again, from where the picture is, and the picture follows it from there
+  const at = v.currentTime
+  audio.time = 0.05
+  await runRafs(1)
+  assert.equal(audio.started.length, 2)
+  assert.ok(audio.started[1] >= at && Math.abs(audio.started[1] - v.currentTime) < 1e-9, `the sound restarts at ${audio.started[1]}`)
+  audio.time = 0.06
+  await runRafs(1)
+  assert.equal(audio.started.length, 2, 'a clock that moves with the picture close by starts nothing over')
+  audio.time = 0.56
+  await runRafs(1)
+  assert.ok(Math.abs(v.currentTime - (audio.started[1] + 0.51)) < 1e-9, `and the sound leads again: ${v.currentTime}`)
+  // it stops moving in the middle (the device went away): after a quarter of a second the wall clock again
+  const stuck = v.currentTime
+  await runRafs(1)
+  assert.ok(Math.abs(v.currentTime - stuck) < 1e-9)
+  await new Promise(r => setTimeout(r, 300))
+  await runRafs(1)
+  await new Promise(r => setTimeout(r, 40))
+  await runRafs(1)
+  assert.ok(v.currentTime > stuck + 0.02, `the picture goes on: ${v.currentTime}`)
+})
+
 test('sound: a muted video decodes none until it is unmuted; a loop starts the sound over; a track that does not decode plays silent', async () => {
   const audio = fakeAudio()
   const { video, fakeVideo, runRafs, drain, player } = setup({ audio })

@@ -109,11 +109,24 @@ export function install(g) {
       try { gain.connect(s.route) } finally { s.route.numberOfInputs = 0 }
     } else gain.connect(c.destination)
     node.start(0, t)
-    s.sound = { node, gain, level: l, ctx: c, ctxStart: c.currentTime, mediaStart: t }
+    s.sound = { node, gain, level: l, ctx: c, ctxStart: c.currentTime, mediaStart: t, seen: c.currentTime, seenAt: now() / 1000, stalled: true }
   }
-  // Where the sound is, when it is what the picture follows; null when the wall clock is (no sound, or an audio
-  // context that is not running).
-  const audioClock = (s) => (s.sound && s.sound.ctx.state === 'running' ? s.sound.mediaStart + (s.sound.ctx.currentTime - s.sound.ctxStart) : null)
+  // Where the sound is, when it is what the picture follows; null when the wall clock is: no sound, an audio
+  // context that is not running, or one whose clock stands still (`stalled`). A sound starts that way, until its
+  // context's time is seen to move: an output device can take its time to start, or not be there, and the picture
+  // does not wait for it. A clock that stops for a quarter of a second is stalled again. `t` is now and `picture`
+  // the player's time, in seconds. `moved`.again is set when a stalled clock moves and the picture has gone on
+  // without it by more than a frame or two: the sound is then started over, from where the picture is.
+  function audioClock(s, t, picture, moved) {
+    const a = s.sound
+    if (!a || a.ctx.state !== 'running') return null
+    const ct = a.ctx.currentTime
+    if (ct !== a.seen) {
+      a.seen = ct; a.seenAt = t
+      if (a.stalled) { a.stalled = false; if (picture - (a.mediaStart + (ct - a.ctxStart)) > 0.05) moved.again = true }
+    } else if (!a.stalled && t - a.seenAt > 0.25) a.stalled = true
+    return a.stalled ? null : a.mediaStart + (ct - a.ctxStart)
+  }
   // volume and muted are plain properties: followed while the element plays. Unmuting a video whose sound was
   // never decoded starts it.
   function audioLevel(el) {
@@ -247,11 +260,12 @@ export function install(g) {
     if (!s.handle) { s.playing = false; return }
     const playing = s.playing && !el.paused, t = now() / 1000
     let dt = 0
+    const moved = { again: false }
     if (playing && !V.seeking(s.handle)) {
       // the sound's clock while there is sound, else the time since the last frame (a stall longer than 100 ms is
       // not caught up on)
-      const a = audioClock(s)
-      dt = a !== null ? Math.max(0, a - V.currentTime(s.handle)) : s.lastTime !== null ? Math.min(t - s.lastTime, 0.1) : 0
+      const a = audioClock(s, t, V.currentTime(s.handle), moved)
+      dt = a !== null && !moved.again ? Math.max(0, a - V.currentTime(s.handle)) : s.lastTime !== null ? Math.min(t - s.lastTime, 0.1) : 0
     }
     s.lastTime = playing ? t : null
     const before = V.currentTime(s.handle)
@@ -263,7 +277,8 @@ export function install(g) {
       if (s.playing && !el.paused) audioStart(el)
     }
     if (s.handle && s.playing && !el.paused) {
-      if (el.loop && dt > 0 && before + dt >= el.duration && !V.ended(s.handle)) audioStart(el)  // a loop went around: the sound with it
+      // a loop went around, or the sound's clock is moving again after standing still: the sound from where the picture is
+      if ((el.loop && dt > 0 && before + dt >= el.duration && !V.ended(s.handle)) || moved.again) audioStart(el)
       audioLevel(el)
       if (t - s.lastUpdate >= 0.25) { s.lastUpdate = t; fire(el, 'timeupdate') }
       if (s.handle && V.ended(s.handle)) {
