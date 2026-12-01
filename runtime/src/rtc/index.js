@@ -10,6 +10,8 @@ export function install(g) {
   const { EventTarget, Event, MessageEvent, DOMException } = g
   const HANDLERS = Symbol.for('webxr-host.handlers')  // dom-lite/events.js: on<event> handlers, called from here
   const objects = new Map()  // native id -> WebSocket | RTCPeerConnection | RTCDataChannel
+  // A socket's URL for the log: origin and path, never the query or fragment (a session token often rides in ?token=).
+  const logURL = (u) => { try { const p = new g.URL(u); return p.origin + p.pathname } catch { return '(unparsable URL)' } }
   const fire = (t, type, init) => { const e = init instanceof Event ? init : Object.assign(new Event(type), init); t.dispatchEvent(e) }
   const err = (name, msg) => new DOMException(msg, name)
   const toData = (data, binaryType) => typeof data === 'string' || binaryType === 'arraybuffer' ? data : new g.Blob([data])
@@ -40,11 +42,11 @@ export function install(g) {
     _event(kind, a) {
       if (kind === 'ws-open') { this.readyState = 1; fire(this, 'open') }
       else if (kind === 'ws-message') fire(this, 'message', new MessageEvent('message', { data: toData(a, this.binaryType), origin: new g.URL(this.url).origin }))
-      else if (kind === 'ws-error') { fire(this, 'error'); g.__native.log(2, `WebSocket ${this.url}: ${a}`) }
+      else if (kind === 'ws-error') { fire(this, 'error'); g.__native.log(2, `WebSocket ${logURL(this.url)}: ${a}`) }
       else if (kind === 'ws-close') {
         const wasOpen = this.readyState !== 0, c = this._closing ?? { code: wasOpen ? 1005 : 1006, reason: '' }
         this.readyState = 3; objects.delete(this._id)
-        g.__native.log(c.code === 1000 ? 1 : 2, `WebSocket closed ${this.url} (${c.code})`)  // a server's kick shows in the log
+        g.__native.log(c.code === 1000 ? 1 : 2, `WebSocket closed ${logURL(this.url)} (${c.code})`)  // a server's kick shows in the log
         fire(this, 'close', Object.assign(new Event('close'), { code: c.code, reason: c.reason, wasClean: !!this._closing }))
       }
     }
