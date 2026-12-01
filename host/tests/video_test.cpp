@@ -21,12 +21,14 @@
 #include "audio/webm.h"
 #include "video/player.h"
 #include "video/yuv.h"
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <deque>
 #include <string>
 #include <thread>
