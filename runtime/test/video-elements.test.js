@@ -6,39 +6,47 @@ import { fakeNative } from './fake-native.js'
 import { install as installCore } from '../src/dom-lite/index.js'
 import { install as installVideo } from '../src/video/index.js'
 
-// A fake __native.video (host/video/video_bind.cpp): one player a handle, each with its own clock; frame() hands a
-// frame over once per change (open, seek and every tick that advances make one), else null.
+// A fake __native.video (host/video/video_bind.cpp): one player a handle, each with its own clock. open() answers
+// through its callback, later; a seek moves the clock at once and is done at the next tick, which is also when its
+// frame is there; frame() hands a frame over once per change, else null.
 function fakeVideoNative() {
   const players = new Map(), closed = []
   let nextHandle = 1
   const N = {
-    failOpen: false, opens: 0, closed,
-    open(arrayBuffer) {
+    failOpen: '', hasAudio: false, opens: 0, closed,
+    open(arrayBuffer, cb) {
       N.opens++
-      if (N.failOpen) return 0
+      if (N.failOpen === 'demux') return 0
       const h = nextHandle++
-      players.set(h, { playing: false, time: 0, ended: false, seeks: [], width: 320, height: 240, duration: 5.0, hasAudio: true, frameN: 0, changed: true, rgba: null })
+      players.set(h, { playing: false, time: 0, ended: false, seeking: false, seeks: [], width: 320, height: 240, duration: 5.0, hasAudio: N.hasAudio, frameN: 0, changed: true, rgba: null, loops: [] })
+      const fail = N.failOpen
+      setImmediate(() => { if (players.has(h)) cb(!fail, fail ? 'no decoder made a frame of it' : 'fake decoder') })
       return h
     },
     info(h) {
       const p = players.get(h)
       return p ? { width: p.width, height: p.height, duration: p.duration, hasAudio: p.hasAudio } : null
     },
-    play(h) { const p = players.get(h); if (!p) return; if (p.ended) { p.time = 0; p.ended = false; p.changed = true } p.playing = true },
+    stats(h) { const p = players.get(h); return p ? { decoder: 'fake decoder', hardware: false, decoded: p.frameN, shown: p.frameN, dropped: 2 } : undefined },
+    play(h) { const p = players.get(h); if (!p) return; if (p.ended) { p.time = 0; p.ended = false; p.seeking = true } p.playing = true },
     pause(h) { const p = players.get(h); if (p) p.playing = false },
     seek(h, t) {
       const p = players.get(h)
-      if (p) { p.time = Math.min(t, p.duration); p.ended = false; p.changed = true; p.seeks.push(t) }
+      if (p) { p.time = Math.min(t, p.duration); p.ended = false; p.seeking = true; p.seeks.push(t) }
     },
+    seeking(h) { const p = players.get(h); return p ? p.seeking : false },
     ended(h) { const p = players.get(h); return p ? p.ended : false },
     paused(h) { const p = players.get(h); return p ? !p.playing : true },
     currentTime(h) { const p = players.get(h); return p ? p.time : 0 },
-    tick(h, dt) {
+    tick(h, dt, loop) {
       const p = players.get(h)
-      if (!p || !p.playing) return
+      if (!p) return
+      p.loops.push(loop)
+      if (p.seeking) { p.seeking = false; p.changed = true; return }
+      if (!p.playing) return
       p.time += dt
       p.changed = true
-      if (p.time >= p.duration) { p.ended = true; p.playing = false; p.time = p.duration }
+      if (p.time >= p.duration) { if (loop) p.time %= p.duration; else { p.ended = true; p.playing = false; p.time = p.duration } }
     },
     frame(h) {
       const p = players.get(h)
@@ -56,9 +64,25 @@ function fakeVideoNative() {
   return N
 }
 
+// A fake AudioContext: the time is the test's to move, and every buffer source says where it was started from.
+function fakeAudio() {
+  const A = { time: 0, state: 'running', started: [], stopped: 0, decoded: 0, failDecode: false, gains: [] }
+  A.Context = class {
+    constructor() { this.destination = {} }
+    get currentTime() { return A.time }
+    get state() { return A.state }
+    resume() { A.state = 'running' }
+    decodeAudioData(bytes) { A.decoded++; return A.failDecode ? Promise.reject(new Error('unknown codec')) : Promise.resolve({ duration: 4.0, bytes }) }
+    createBufferSource() { return { buffer: null, connect() {}, disconnect() {}, start(when, offset) { A.started.push(offset) }, stop() { A.stopped++ } } }
+    createGain() { const n = { gain: { value: 1 }, connect() {}, disconnect() {} }; A.gains.push(n); return n }
+  }
+  return A
+}
+
+const fakeVideoFrames = (v) => v.__vstate.frames
 const EVENTS = ['play', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough', 'playing', 'pause', 'seeking', 'seeked', 'ended', 'emptied', 'error']
 
-function setup({ audioCodecs } = {}) {
+function setup({ audioCodecs, audio } = {}) {
   const fakeVideo = fakeVideoNative()
   const fetched = []
 
@@ -75,6 +99,7 @@ function setup({ audioCodecs } = {}) {
   }
 
   installCore(g)
+  if (audio) g.AudioContext = audio.Context
   installVideo(g)
 
   const video = () => {
@@ -130,12 +155,16 @@ test('a missing file, and a file that does not decode: error fires and play() re
   assert.equal(v.paused, true)
   assert.equal(v.error.code, 4)
 
-  fakeVideo.failOpen = true
-  const w = video()
-  w.src = 'broken.webm'
-  await assert.rejects(w.play(), (e) => e.name === 'NotSupportedError')
-  assert.ok(w._events.includes('error'))
-  assert.equal(w.readyState, 0)
+  // bytes that are not a WebM video are refused at once; a video no decoder makes a frame of, by the callback
+  for (const how of ['demux', 'decode']) {
+    fakeVideo.failOpen = how
+    const w = video()
+    w.src = `broken-${how}.webm`
+    await assert.rejects(w.play(), (e) => e.name === 'NotSupportedError')
+    assert.ok(w._events.includes('error'))
+    assert.equal(w.readyState, 0)
+    assert.equal(fakeVideo._players.size, 0, 'no player is left behind')
+  }
 })
 
 test('setting src loads the video without playing it: metadata, the first frame, paused', async () => {
@@ -201,10 +230,14 @@ test('at the end: pause then ended, ended is true, and play() starts over', asyn
   await runRafs(2)
   assert.equal(player().frameN, frames, 'the loop stopped')
 
+  v._events.length = 0
   await v.play()
   assert.equal(v.ended, false)
   assert.equal(v.currentTime, 0)
   assert.equal(player().playing, true)
+  assert.equal(v.seeking, true, 'back at the start: a seek, whose frame follows')
+  await runRafs(1)
+  assert.deepEqual(v._events, ['play', 'seeking', 'playing', 'seeked'])
 })
 
 test('loop: the video goes around instead of ending', async () => {
@@ -213,10 +246,12 @@ test('loop: the video goes around instead of ending', async () => {
   v.loop = true
   v.src = 'loop.webm'
   await v.play()
-  player().time = 4.99
-  // dt is real time here: push it over the end by hand
-  player().time = 5.1
+  // dt is real time here: put the clock just before the end by hand, and let the frames run it over
+  player().time = 4.9999
   await runRafs(1)
+  await new Promise(r => setTimeout(r, 5))
+  await runRafs(1)
+  assert.equal(player().loops.at(-1), true, 'the player is told to loop')
   assert.equal(v.paused, false)
   assert.ok(!v._events.includes('ended'))
   assert.ok(!v._events.includes('pause'))
@@ -264,10 +299,11 @@ test('two elements with the same src are two playbacks: own clock, own pause, ow
   assert.equal(fakeVideo._players.size, 2)
   a.currentTime = 3
   assert.equal(a.currentTime, 3)
-  assert.equal(b.currentTime, 0)
+  assert.ok(b.currentTime < 1)
   a.pause()
   assert.equal(b.paused, false)
   assert.equal(player(2).playing, true)
+  await runRafs(1)  // a's seek is done
   const fa = player(1).frameN
   await runRafs(2)
   assert.equal(player(1).frameN, fa)
@@ -278,8 +314,8 @@ test('two elements with the same src are two playbacks: own clock, own pause, ow
   assert.equal(b.readyState, 4)
 })
 
-test('seeking while paused shows the frame at the new time and fires seeking then seeked', async () => {
-  const { video, settle, player } = setup()
+test('a seek while paused: the clock moves at once, the frame follows, seeking then seeked', async () => {
+  const { video, settle, player, runRafs } = setup()
   const v = video()
   v.src = 'test.webm'
   await settle()
@@ -292,12 +328,27 @@ test('seeking while paused shows the frame at the new time and fires seeking the
   assert.equal(v.seeking, true)
   assert.deepEqual(player().seeks, [2.5])
   assert.equal(v.currentTime, 2.5)
-  assert.notEqual(v.__frameSource().__rgba[0], before, 'the frame changed without a tick')
-  assert.equal(called.mediaTime, 2.5)
-  const seeked = new Promise(r => v.addEventListener('seeked', r, { once: true }))
-  await seeked
+  assert.deepEqual(v._events, ['seeking'])
+  assert.equal(v.__frameSource().__rgba[0], before, 'the old frame until the new one is decoded')
+  await runRafs(1)
   assert.deepEqual(v._events, ['seeking', 'seeked'])
   assert.equal(v.seeking, false)
+  assert.notEqual(v.__frameSource().__rgba[0], before, 'the frame changed, though nothing plays')
+  assert.equal(called.mediaTime, 2.5)
+  // seeks in a row are one seek: the last time, one seeked
+  v._events.length = 0
+  v.currentTime = 1; v.currentTime = 4
+  await runRafs(2)
+  assert.equal(v.currentTime, 4)
+  assert.deepEqual(v._events, ['seeking', 'seeking', 'seeked'])
+  const frames = player().frameN
+  await runRafs(2)
+  assert.equal(player().frameN, frames, 'and the clock stops again once the seek is done')
+  // pause() during a seek still lets it finish
+  await v.play(); v.currentTime = 2; v.pause()
+  await runRafs(1)
+  assert.equal(v.seeking, false)
+  assert.equal(v._events.at(-1), 'seeked')
 })
 
 test('a time set before the video is loaded is where it starts', async () => {
@@ -309,6 +360,7 @@ test('a time set before the video is loaded is where it starts', async () => {
   await v.play()
   assert.deepEqual(player().seeks, [3])
   assert.equal(v.currentTime, 3)
+  assert.equal(v.seeking, true)
 })
 
 test('another src closes the first player and loads the new file', async () => {
@@ -329,6 +381,17 @@ test('another src closes the first player and loads the new file', async () => {
   await settle()
   assert.deepEqual(fakeVideo.closed, [1, 2])
   assert.equal(v.readyState, 0)
+
+  // the page's way of letting go of a video: removeAttribute('src'), then load()
+  v.setAttribute('src', 'three.webm')
+  await settle()
+  assert.equal(v.src, 'three.webm')
+  assert.equal(v.readyState, 4)
+  v.removeAttribute('src'); v.load()
+  await settle()
+  assert.deepEqual(fakeVideo.closed, [1, 2, 3])
+  assert.equal(v.src, '')
+  assert.equal(fetched.length, 3)
 })
 
 test('play() is interrupted by pause() while the file loads', async () => {
@@ -360,6 +423,95 @@ test('requestVideoFrameCallback runs once for the next new frame; a cancelled on
   assert.equal(meta.height, 240)
   assert.ok(meta.presentedFrames >= 1)
   assert.throws(() => v.requestVideoFrameCallback(null), TypeError)
+  const q = v.getVideoPlaybackQuality()
+  assert.equal(q.droppedVideoFrames, 2)
+  assert.equal(q.totalVideoFrames, fakeVideoFrames(v) + 2)
+})
+
+test('sound: decoded at the first unmuted play, started where the clock is, and the picture follows its clock', async () => {
+  const audio = fakeAudio()
+  const { video, fakeVideo, runRafs, drain, player } = setup({ audio })
+  fakeVideo.hasAudio = true
+  const v = video()
+  v.src = 'talk.webm'
+  await v.play(); await drain()
+  assert.equal(audio.decoded, 1)
+  assert.deepEqual(audio.started, [0])
+  // the audio context's time is the clock now: 1.5 s of sound is 1.5 s of picture, whatever the frames took
+  audio.time = 1.5
+  await runRafs(1)
+  assert.ok(Math.abs(v.currentTime - 1.5) < 1e-9, `the picture is at ${v.currentTime}`)
+  audio.time = 1.6
+  await runRafs(1)
+  assert.ok(Math.abs(v.currentTime - 1.6) < 1e-9)
+  // volume and muted are followed while it plays
+  v.volume = 0.25; await runRafs(1); assert.equal(audio.gains.at(-1).gain.value, 0.25)
+  v.muted = true; await runRafs(1); assert.equal(audio.gains.at(-1).gain.value, 0)
+  v.muted = false; await runRafs(1); assert.equal(audio.gains.at(-1).gain.value, 0.25)
+  // pause stops the sound; play starts it again from the picture's time, without decoding twice
+  v.pause()
+  assert.equal(audio.stopped, 1)
+  audio.time = 9
+  await v.play(); await drain()
+  assert.equal(audio.started.length, 2)
+  assert.ok(Math.abs(audio.started[1] - 1.6) < 1e-9)
+  assert.equal(audio.decoded, 1)
+  // a seek: silence until its frame is there, then the sound from the new time
+  v.currentTime = 3
+  assert.equal(audio.stopped, 2)
+  await runRafs(1)
+  assert.deepEqual(audio.started.slice(2), [3])
+  audio.time = 9.5
+  await runRafs(1)
+  assert.ok(Math.abs(v.currentTime - 3.5) < 1e-9, `after the seek the picture is at ${v.currentTime}`)
+  // the end stops it
+  player().time = 5.1; audio.time = 20
+  await runRafs(2)
+  assert.equal(v.ended, true)
+  assert.equal(audio.stopped, 3)
+  // unloading lets go of it all
+  v.load()
+  assert.equal(v.__vstate.buffer, null)
+})
+
+test('sound: a muted video decodes none until it is unmuted; a loop starts the sound over; a track that does not decode plays silent', async () => {
+  const audio = fakeAudio()
+  const { video, fakeVideo, runRafs, drain, player } = setup({ audio })
+  fakeVideo.hasAudio = true
+  const v = video()
+  v.muted = true; v.loop = true
+  v.src = 'ambient.webm'
+  await v.play(); await drain(); await runRafs(2)
+  assert.equal(audio.decoded, 0)
+  assert.equal(audio.started.length, 0)
+  v.muted = false
+  await runRafs(1); await drain(); await runRafs(1)
+  assert.equal(audio.decoded, 1)
+  assert.equal(audio.started.length, 1)
+  // around: the sound's clock runs past the end, the picture starts over, and the sound with it
+  audio.time += 5.5 - v.currentTime
+  await runRafs(1)
+  assert.ok(v.currentTime < 1, `around, at ${v.currentTime}`)
+  assert.equal(audio.started.length, 2)
+  assert.ok(Math.abs(audio.started[1] - v.currentTime) < 1e-9)
+  assert.equal(v.paused, false)
+
+  // an audio track that does not decode: the picture plays on, on the wall clock
+  audio.failDecode = true
+  const w = video()
+  w.src = 'odd.webm'
+  await w.play(); await drain(); await runRafs(2)
+  assert.equal(audio.decoded, 2)
+  assert.equal(w.paused, false)
+  assert.equal(w.__vstate.hasAudio, false)
+  assert.equal(w.error, null)
+
+  // a video without an audio track asks for nothing
+  fakeVideo.hasAudio = false
+  const x = video()
+  x.src = 'silent.webm'
+  await x.play(); await drain(); await runRafs(2)
+  assert.equal(audio.decoded, 2)
 })
 
 test('an element playing a stream is left to the stream\'s implementation', async () => {
