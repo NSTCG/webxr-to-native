@@ -127,7 +127,9 @@ What it does not do:
   AV1, no 10-bit video, no `<source>` children, no streaming (Media Source Extensions). The file is held in memory
   whole, and so is its sound once decoded (at the first unmuted play; a minute of stereo is about 23 MB). Each
   frame reaches the page as RGBA, converted and uploaded on the CPU whichever decoder made it: fine for clips and
-  video textures, not the way to show a 4K film. Not in the Windows, iOS and visionOS hosts.
+  video textures, not the way to show a 4K film. On a Quest 3 the hardware decoder is VP9's alone (VP8 has none
+  there and plays through libvpx), and it refuses very small pictures (128x72), which libvpx plays instead. Not in
+  the Windows, iOS and visionOS hosts.
 - No WebGPU.
 - No WebXR `camera-access` (Quest Browser has none either), and no camera pose or lens data: a page gets the
   cameras' pictures, not where they were taken from. No camera on the phone build or on a Quest 2 or Pro.
