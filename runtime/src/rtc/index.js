@@ -44,6 +44,7 @@ export function install(g) {
       else if (kind === 'ws-close') {
         const wasOpen = this.readyState !== 0, c = this._closing ?? { code: wasOpen ? 1005 : 1006, reason: '' }
         this.readyState = 3; objects.delete(this._id)
+        g.__native.log(c.code === 1000 ? 1 : 2, `WebSocket closed ${this.url} (${c.code})`)  // a server's kick shows in the log
         fire(this, 'close', Object.assign(new Event('close'), { code: c.code, reason: c.reason, wasClean: !!this._closing }))
       }
     }

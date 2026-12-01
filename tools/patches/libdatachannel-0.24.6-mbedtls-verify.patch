@@ -1,6 +1,6 @@
 diff -ru a/src/impl/tlstransport.cpp b/src/impl/tlstransport.cpp
---- a/src/impl/tlstransport.cpp	2026-11-03 21:55:58
-+++ b/src/impl/tlstransport.cpp	2026-11-03 21:55:58
+--- a/src/impl/tlstransport.cpp	2026-09-27 05:16:06
++++ b/src/impl/tlstransport.cpp	2026-12-01 19:48:02
 @@ -15,6 +15,7 @@
  
  #include <algorithm>
@@ -17,9 +17,14 @@ diff -ru a/src/impl/tlstransport.cpp b/src/impl/tlstransport.cpp
  	mbedtls_ctr_drbg_set_prediction_resistance(&mDrbg, MBEDTLS_CTR_DRBG_PR_ON);
  
  	try {
-@@ -340,6 +342,21 @@
+@@ -338,8 +340,25 @@
+ 		    &mConf, mIsClient ? MBEDTLS_SSL_IS_CLIENT : MBEDTLS_SSL_IS_SERVER,
+ 		    MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT));
  
- 		mbedtls_ssl_conf_max_version(&mConf, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3); // TLS 1.2
+-		mbedtls_ssl_conf_max_version(&mConf, MBEDTLS_SSL_MAJOR_VERSION_3, MBEDTLS_SSL_MINOR_VERSION_3); // TLS 1.2
++		// webxr-host: TLS 1.2 and 1.3 (upstream stops at 1.2, and a server that speaks only 1.3 ends the handshake).
++		mbedtls_ssl_conf_min_tls_version(&mConf, MBEDTLS_SSL_VERSION_TLS1_2);
++		mbedtls_ssl_conf_max_tls_version(&mConf, MBEDTLS_SSL_VERSION_TLS1_3);
  		mbedtls_ssl_conf_authmode(&mConf, MBEDTLS_SSL_VERIFY_NONE);
 +		// webxr-host: a client that knows the server's name verifies its certificate against the CAs RTC_CA_PATH names
 +		// (a PEM file, or a directory of them: Android's cacerts); without one it stays unverified, as upstream.
@@ -39,7 +44,23 @@ diff -ru a/src/impl/tlstransport.cpp b/src/impl/tlstransport.cpp
  		mbedtls_ssl_conf_rng(&mConf, mbedtls_ctr_drbg_random, &mDrbg);
  
  		if (certificate) {
-@@ -360,6 +377,7 @@
+@@ -347,12 +366,12 @@
+ 			mbedtls::check(mbedtls_ssl_conf_own_cert(&mConf, crt.get(), pk.get()));
+ 		}
+ 
++		mbedtls::check(mbedtls_ssl_setup(&mSsl, &mConf));
++		// webxr-host: the server's name after setup, as Mbed TLS documents it (SNI and the certificate's name check).
+ 		if (mIsClient && mHost) {
+ 			PLOG_VERBOSE << "Server Name Indication: " << *mHost;
+-			mbedtls_ssl_set_hostname(&mSsl, mHost->c_str());
++			mbedtls::check(mbedtls_ssl_set_hostname(&mSsl, mHost->c_str()), "Failed to set the TLS server name");
+ 		}
+-
+-		mbedtls::check(mbedtls_ssl_setup(&mSsl, &mConf));
+ 		mbedtls_ssl_set_bio(&mSsl, static_cast<void *>(this), WriteCallback, ReadCallback, NULL);
+ 
+ 	} catch (...) {
+@@ -360,6 +379,7 @@
  		mbedtls_ctr_drbg_free(&mDrbg);
  		mbedtls_ssl_free(&mSsl);
  		mbedtls_ssl_config_free(&mConf);
@@ -47,7 +68,7 @@ diff -ru a/src/impl/tlstransport.cpp b/src/impl/tlstransport.cpp
  		throw;
  	}
  }
-@@ -372,6 +390,7 @@
+@@ -372,6 +392,7 @@
  	mbedtls_ctr_drbg_free(&mDrbg);
  	mbedtls_ssl_free(&mSsl);
  	mbedtls_ssl_config_free(&mConf);
@@ -56,8 +77,8 @@ diff -ru a/src/impl/tlstransport.cpp b/src/impl/tlstransport.cpp
  
  void TlsTransport::start() {
 diff -ru a/src/impl/tlstransport.hpp b/src/impl/tlstransport.hpp
---- a/src/impl/tlstransport.hpp	2026-11-03 21:55:58
-+++ b/src/impl/tlstransport.hpp	2026-11-03 21:55:58
+--- a/src/impl/tlstransport.hpp	2026-09-27 05:16:06
++++ b/src/impl/tlstransport.hpp	2026-12-01 19:47:44
 @@ -71,6 +71,7 @@
  	mbedtls_ctr_drbg_context mDrbg;
  	mbedtls_ssl_config mConf;
