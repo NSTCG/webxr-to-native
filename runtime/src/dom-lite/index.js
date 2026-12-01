@@ -236,17 +236,24 @@ export class HTMLLinkElement extends HTMLElement {
 // Opus (libopus), MP3 (dr_mp3). Answered as a browser answers: 'maybe' for a container that holds several codecs
 // named alone, 'probably' when every codec the type names is decoded (or the container has only one, as MP3's),
 // '' otherwise. No playback unless host.json audio.elements (webaudio/media-elements.js): Audio.play() rejects.
+// video/webm (VP9, VP8) only with host.json video.elements (video/index.js); a video's audio track is not played.
 const MEDIA_CODECS = {
   'audio/wav': ['1'], 'audio/wave': ['1'], 'audio/x-wav': ['1'],
   'audio/ogg': ['vorbis', 'opus'], 'application/ogg': ['vorbis', 'opus'], 'audio/webm': ['vorbis', 'opus'],
   'audio/mpeg': ['mp3'], 'audio/mp3': ['mp3'],
   'audio/mp4': ['aac'], 'audio/aac': ['aac'], 'audio/x-m4a': ['aac'], 'audio/m4a': ['aac'],
-  'video/webm': ['vp9', 'vp8'],
+  'video/webm': ['vp9', 'vp8', 'vorbis', 'opus'],  // a video may name its audio track's codec too
 }
 const IMPLIED = new Set(['audio/mpeg', 'audio/mp3', 'audio/aac', 'audio/x-m4a', 'audio/m4a'])  // one codec only: 'probably' with no codecs parameter
+// A codecs parameter's entry as the tables name it: the RFC 6381 forms a page probes with ('mp4a.40.2',
+// 'vp09.00.10.08', 'vp8.0') are the codec whatever their profile and level.
+const codecName = (c) => c.startsWith('mp4a.') ? 'aac' : /^vp0?9(\.|$)/.test(c) ? 'vp9' : /^vp0?8(\.|$)/.test(c) ? 'vp8' : c
 function canPlayType(type) {
   const m = /^\s*([^\s;]+)\s*(?:;(.*))?$/.exec(String(type)); if (!m) return ''
   const mime = m[1].toLowerCase()
+  // A video container only with the video decoders built in (host.json video.elements): its audio codecs alone
+  // do not make it playable.
+  if (mime.startsWith('video/') && !W.__native?.video) return ''
   const audioBuilt = String(W.__native?.audio?.codecs ?? 'wav vorbis').split(' ')
   const videoBuilt = W.__native?.video ? ['vp9', 'vp8'] : []
   const built = [...audioBuilt, ...videoBuilt]
@@ -254,10 +261,10 @@ function canPlayType(type) {
   if (!codecs.length) return ''
   const p = /(?:^|;)\s*codecs\s*=\s*(?:"([^"]*)"|([^;]*))/i.exec(m[2] ?? '')
   if (!p) return IMPLIED.has(mime) ? 'probably' : 'maybe'
-  const want = (p[1] ?? p[2]).split(',').map(c => c.trim().toLowerCase()).filter(Boolean).map(c => c.startsWith('mp4a.') ? 'aac' : c)
+  const want = (p[1] ?? p[2]).split(',').map(c => c.trim().toLowerCase()).filter(Boolean).map(codecName)
   return want.length && want.every(c => codecs.includes(c)) ? 'probably' : ''
 }
-export class HTMLMediaElement extends HTMLElement { constructor(t) { super(t); this.src = ''; this.currentTime = 0; this.duration = NaN; this.paused = true; this.muted = false; this.volume = 1; this.loop = false; this.autoplay = false; this.playsInline = true; this.crossOrigin = null; this.readyState = 0; this.networkState = 0; this.videoWidth = 0; this.videoHeight = 0; this.preload = 'auto' } canPlayType(t) { return canPlayType(t) } play() { const e = new DOMException('media not supported in webxr-host', 'NotSupportedError'); return Promise.reject(e) } pause() {} load() {} addTextTrack() { return null } }
+export class HTMLMediaElement extends HTMLElement { constructor(t) { super(t); this.src = ''; this.currentTime = 0; this.duration = NaN; this.paused = true; this.muted = false; this.volume = 1; this.loop = false; this.autoplay = false; this.playsInline = true; this.crossOrigin = null; this.readyState = 0; this.networkState = 0; this.videoWidth = 0; this.videoHeight = 0; this.preload = 'auto'; this.ended = false; this.seeking = false; this.error = null } canPlayType(t) { return canPlayType(t) } play() { const e = new DOMException('media not supported in webxr-host', 'NotSupportedError'); return Promise.reject(e) } pause() {} load() {} addTextTrack() { return null } }
 // readyState's values, on the class and on every element (video.readyState >= video.HAVE_CURRENT_DATA).
 for (const [k, v] of Object.entries({ HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 })) {
   Object.defineProperty(HTMLMediaElement, k, { value: v, enumerable: true }); Object.defineProperty(HTMLMediaElement.prototype, k, { value: v, enumerable: true })
