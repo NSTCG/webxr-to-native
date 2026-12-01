@@ -1,6 +1,6 @@
 #include "video/decode.h"
-#include <algorithm>
 #include <cstring>
+#include "video/yuv.h"
 
 #ifdef HOST_HAS_VPX
 #include <vpx/vpx_decoder.h>
@@ -29,29 +29,8 @@ bool VideoDecoder::open(const std::string& codec, uint32_t width, uint32_t heigh
     *err = std::string("vpx_codec_dec_init: ") + vpx_codec_err_to_string(res);
     delete ctx; return false;
   }
-  ctx_ = ctx; width_ = width; height_ = height;
+  ctx_ = ctx; width_ = width; height_ = height; vp8_ = codec == "V_VP8";
   return true;
-}
-
-static void yuv420ToRgba(const uint8_t* yPlane, int yStride,
-                         const uint8_t* uPlane, int uStride,
-                         const uint8_t* vPlane, int vStride,
-                         uint32_t w, uint32_t h, uint8_t* rgba) {
-  for (uint32_t y = 0; y < h; y++) {
-    for (uint32_t x = 0; x < w; x++) {
-      int Y = yPlane[y * yStride + x];
-      int U = uPlane[(y / 2) * uStride + (x / 2)] - 128;
-      int V = vPlane[(y / 2) * vStride + (x / 2)] - 128;
-      int R = Y + ((351 * V) >> 8);
-      int G = Y - ((179 * V + 86 * U) >> 8);
-      int B = Y + ((443 * U) >> 8);
-      uint8_t* p = rgba + (y * w + x) * 4;
-      p[0] = (uint8_t)std::clamp(R, 0, 255);
-      p[1] = (uint8_t)std::clamp(G, 0, 255);
-      p[2] = (uint8_t)std::clamp(B, 0, 255);
-      p[3] = 255;
-    }
-  }
 }
 
 bool VideoDecoder::decode(const uint8_t* data, size_t len, DecodedFrame* out, std::string* err) {
@@ -60,21 +39,42 @@ bool VideoDecoder::decode(const uint8_t* data, size_t len, DecodedFrame* out, st
 
   vpx_codec_err_t res = vpx_codec_decode(ctx, data, (unsigned int)len, nullptr, 0);
   if (res != VPX_CODEC_OK) {
-    *err = std::string("vpx_codec_decode: ") + vpx_codec_err_to_string(res);
+    const char* detail = vpx_codec_error_detail(ctx);
+    *err = std::string("vpx_codec_decode: ") + vpx_codec_err_to_string(res) + (detail ? std::string(" (") + detail + ")" : "");
     return false;
   }
 
+  // The frames must be taken either way; the last one is the one shown.
   vpx_codec_iter_t iter = nullptr;
-  vpx_image_t* img = vpx_codec_get_frame(ctx, &iter);
-  if (!img) { *err = "no frame decoded"; return false; }
+  vpx_image_t* img = nullptr;
+  while (vpx_image_t* f = vpx_codec_get_frame(ctx, &iter)) img = f;
+  if (!img || !out) return true;
 
-  uint32_t w = img->d_w, h = img->d_h;
+  // Planar Y'CbCr, 8 bits or more, any chroma subsampling libvpx decodes to. Not RGB carried in the planes
+  // (VPX_CS_SRGB) and not an alpha plane.
+  if (!(img->fmt & VPX_IMG_FMT_PLANAR) || (img->fmt & VPX_IMG_FMT_HAS_ALPHA) || img->cs == VPX_CS_SRGB ||
+      img->x_chroma_shift > 1 || img->y_chroma_shift > 1 || img->bit_depth < 8 || img->bit_depth > 16) {
+    *err = "unsupported video pixel format (libvpx format " + std::to_string((int)img->fmt) + ", " + std::to_string(img->bit_depth) + " bits)";
+    return false;
+  }
+  const bool high = (img->fmt & VPX_IMG_FMT_HIGHBITDEPTH) != 0;
+  if (!high && img->bit_depth != 8) { *err = "unsupported video pixel format (" + std::to_string(img->bit_depth) + " bits in 8-bit planes)"; return false; }
+
+  // The matrix the stream names. VP8 is always BT.601; a VP9 stream that names none is taken as a browser takes
+  // it, BT.709 from HD sizes up and BT.601 below.
+  const uint32_t w = img->d_w, h = img->d_h;
+  bool bt709;
+  if (vp8_ || img->cs == VPX_CS_BT_601 || img->cs == VPX_CS_SMPTE_170 || img->cs == VPX_CS_SMPTE_240) bt709 = false;
+  else if (img->cs == VPX_CS_BT_709) bt709 = true;
+  else bt709 = w >= 1280 || h >= 720;
+  const YuvCoeffs c = yuvCoeffs(bt709, img->range == VPX_CR_FULL_RANGE);
+
   out->width = w; out->height = h;
-  out->rgba.resize(w * h * 4);
-  yuv420ToRgba(img->planes[0], img->stride[0],
-               img->planes[1], img->stride[1],
-               img->planes[2], img->stride[2],
-               w, h, out->rgba.data());
+  out->rgba.resize((size_t)w * h * 4);
+  const uint8_t* y = img->planes[VPX_PLANE_Y]; const uint8_t* u = img->planes[VPX_PLANE_U]; const uint8_t* v = img->planes[VPX_PLANE_V];
+  const int ys = img->stride[VPX_PLANE_Y], us = img->stride[VPX_PLANE_U], vs = img->stride[VPX_PLANE_V];
+  if (high) yuvToRgba<uint16_t>(y, ys, u, us, v, vs, (int)w, (int)h, (int)img->x_chroma_shift, (int)img->y_chroma_shift, (int)img->bit_depth - 8, c, out->rgba.data());
+  else yuvToRgba<uint8_t>(y, ys, u, us, v, vs, (int)w, (int)h, (int)img->x_chroma_shift, (int)img->y_chroma_shift, 0, c, out->rgba.data());
   return true;
 }
 

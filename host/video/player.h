@@ -1,6 +1,7 @@
 #pragma once
-// A video player: demux, decode-on-demand, frame pacing with a small ahead-buffer.
-// Owns the bytes and the decoded frames; the caller gets a pointer to the current RGBA frame.
+// A video player: the file demuxed once, then its frames decoded as a clock the caller advances reaches them. No
+// thread of its own: tick() and seek() decode on the caller's. Owns the bytes and the current frame; the caller
+// gets a pointer to that frame's RGBA. One player is one playback: its clock and pause state are not shared.
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -22,10 +23,13 @@ class VideoPlayer {
   bool open(const uint8_t* data, size_t len, std::string* err);
   void play();
   void pause();
+  // Moves the clock and decodes the frame shown at that time, paused or not, from the last key frame before it.
   void seek(double timeSec);
   void close();
   Info info() const;
+  // The current frame; `changed` is true once for each new one.
   Frame frame();
+  // Advances the clock while playing and decodes up to the frame it reaches; at the end it pauses, ended() true.
   void tick(double dtSec);
   bool ended() const { return ended_; }
   bool paused() const { return paused_; }
@@ -49,8 +53,12 @@ class VideoPlayer {
   bool ready_ = false;
   bool frameChanged_ = false;
 
+  std::vector<uint32_t> keys_;       // the packets that are key frames, ascending
+  bool decodeFailed_ = false;        // a decode error was logged (once a playback, not once a frame)
+
   double frameTimeSec(size_t idx) const;
-  void decodeFrame(size_t idx);
+  size_t frameAt(double timeSec) const;
+  bool decodeFrame(size_t idx, std::string* err = nullptr);
 };
 
 }  // namespace video
