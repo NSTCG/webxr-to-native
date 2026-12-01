@@ -1,28 +1,45 @@
-// The platform's hardware video decoder on Android (a Quest's Snapdragon decodes VP9 and VP8), through the NDK's
-// MediaCodec. The decoder renders into an image reader's surface, and each picture is read back as YUV_420_888,
-// the layout the camera's images come in (camera/camera_ndk.cpp), and converted to RGBA with the same kind of
-// NEON loop (video/yuv.h): no guessing at a vendor's buffer format. The pixels still cross the CPU once, since
-// what the page does with a frame is upload it; the decode itself, the costly part, is the chip's.
+// The platform's hardware video decoder on Android (a Quest's Snapdragon decodes VP9), through the NDK's MediaCodec.
+// Its pictures are taken as byte buffers of Y'CbCr and converted to RGBA with NEON (video/yuv.h): the pixels still
+// cross the CPU once, since what the page does with a frame is upload it; the decode itself, the costly part, is
+// the chip's.
+//
+// Where a picture's planes are in its buffer is the decoder's choice, so it is read from what the codec says of
+// each buffer: its "image-data" (a MediaImage2: an offset, a pixel step and a row step for each plane), and where
+// a codec gives none, the colour format with its stride and slice height. (Rendering into an image reader instead
+// was tried first: a Quest 3's decoder hands that only a luma plane.)
 //
 // Used only when the platform's decoder for the codec is a hardware one: Android's own software decoders are libvpx
 // behind a process boundary, and the libvpx built in (video/decode.cpp) does that with less in the way. The player
-// falls back to it as well when this decoder fails, at open or later (a codec the system took back while the app
-// was in the background).
+// falls back to it as well when this decoder fails, at open (a Quest's VP9 decoder refuses a picture of 128x72) or
+// later (a codec the system took back while the app was in the background, a layout not handled here).
 #include "video/decode.h"
-#include <media/NdkImage.h>
-#include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
-#include <chrono>
-#include <condition_variable>
+#include <cstdio>
 #include <cstring>
-#include <mutex>
 #include "core/log.h"
 #include "video/yuv.h"
 
 namespace host {
 namespace video {
 namespace {
+
+// MediaCodecInfo.CodecCapabilities' colour formats.
+constexpr int32_t kPlanar = 19, kSemiPlanar = 21, kPackedPlanar = 20, kPackedSemiPlanar = 39, kFlexible = 0x7F420888,
+                  kQcomSemiPlanar = 0x7FA30C00, kQcomSemiPlanar32m = 0x7FA30C04;
+
+// Where the planes of a picture are in its buffer.
+struct Layout {
+  int w = 0, h = 0;                          // the picture
+  size_t yOff = 0, uOff = 0, vOff = 0;       // each plane's first sample
+  int yRow = 0, uRow = 0, vRow = 0, uvStep = 0;  // row steps, and the chroma planes' pixel step
+};
+
+// Android's MediaImage2 (media/hardware/VideoAPI.h), as the "image-data" of a buffer's format carries it.
+struct MediaImage2 {
+  uint32_t type, numPlanes, width, height, bitDepth, bitDepthAllocated;
+  struct Plane { uint32_t offset; int32_t colInc, rowInc; uint32_t horizSubsampling, vertSubsampling; } plane[4];
+};
 
 class MediaCodecDecoder : public VideoDecoder {
  public:
@@ -44,26 +61,19 @@ class MediaCodecDecoder : public VideoDecoder {
     if (name_.find(" c2.android.") != std::string::npos || name_.find(" OMX.google.") != std::string::npos) {
       *err = "the platform's decoder is a software one (" + name_ + ")"; close(); return false;
     }
-    media_status_t ms = AImageReader_new((int32_t)f.width, (int32_t)f.height, AIMAGE_FORMAT_YUV_420_888, 3, &reader_);
-    if (ms != AMEDIA_OK || !reader_) { reader_ = nullptr; *err = "no image reader (" + std::to_string((int)ms) + ")"; close(); return false; }
-    listener_.context = this; listener_.onImageAvailable = onImage;
-    AImageReader_setImageListener(reader_, &listener_);
-    ANativeWindow* window = nullptr;  // the reader's own: not released here
-    ms = AImageReader_getWindow(reader_, &window);
-    if (ms != AMEDIA_OK || !window) { *err = "the image reader has no window (" + std::to_string((int)ms) + ")"; close(); return false; }
-
     AMediaFormat* fmt = AMediaFormat_new();
     AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, (int32_t)f.width);
     AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, (int32_t)f.height);
     if (f.maxPacket) AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, (int32_t)f.maxPacket);
+    AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, kFlexible);  // 8-bit 4:2:0, the layout the codec's own
     AMediaFormat_setInt32(fmt, "priority", 0);  // realtime
-    ms = AMediaCodec_configure(codec_, fmt, window, nullptr, 0);
+    media_status_t ms = AMediaCodec_configure(codec_, fmt, nullptr, nullptr, 0);
     AMediaFormat_delete(fmt);
     if (ms != AMEDIA_OK) { *err = name_ + " would not configure for " + std::to_string(f.width) + "x" + std::to_string(f.height) + " (" + std::to_string((int)ms) + ")"; close(); return false; }
     ms = AMediaCodec_start(codec_);
     if (ms != AMEDIA_OK) { *err = name_ + " would not start (" + std::to_string((int)ms) + ")"; close(); return false; }
-    started_ = true; vp8_ = f.codec == "V_VP8"; width_ = f.width; height_ = f.height;
+    started_ = true; vp8_ = f.codec == "V_VP8"; width_ = (int)f.width; height_ = (int)f.height;
     return true;
   }
 
@@ -102,113 +112,127 @@ class MediaCodecDecoder : public VideoDecoder {
     if (eos && info.size == 0) { AMediaCodec_releaseOutputBuffer(codec_, (size_t)i, false); ended_ = true; return Pull::End; }
     if (eos) ended_ = true;  // a last picture that carries the flag itself: End is the next answer
     *ptsUs = info.presentationTimeUs;
-    if (!want(info.presentationTimeUs)) { AMediaCodec_releaseOutputBuffer(codec_, (size_t)i, false); return Pull::Frame; }
-
-    // Rendered into the reader, then read from it: one picture at a time, so the image that arrives is this one.
-    drain();
-    const media_status_t ms = AMediaCodec_releaseOutputBuffer(codec_, (size_t)i, true);
-    if (ms != AMEDIA_OK) { *err = name_ + ": the picture was not rendered (" + std::to_string((int)ms) + ")"; return Pull::Error; }
-    {
-      std::unique_lock<std::mutex> lk(mu_);
-      if (!cv_.wait_for(lk, std::chrono::milliseconds(500), [&] { return available_ > 0; })) { *err = name_ + ": no image arrived from the decoder"; return Pull::Error; }
-      available_--;
+    bool ok = true;
+    if (want(info.presentationTimeUs)) {
+      size_t cap = 0; const uint8_t* buf = AMediaCodec_getOutputBuffer(codec_, (size_t)i, &cap);
+      Layout l;
+      ok = buf && info.offset >= 0 && info.size > 0 && (size_t)info.offset + (size_t)info.size <= cap && layoutOf((size_t)i, (size_t)info.size, &l, err);
+      if (!buf && err->empty()) *err = name_ + ": a picture without a buffer";
+      else if (!ok && err->empty()) *err = name_ + ": a picture of " + std::to_string(info.size) + " bytes at " + std::to_string(info.offset) + " in a buffer of " + std::to_string(cap);
+      if (ok) { convert(buf + info.offset, l, out); *has = true; }
     }
-    AImage* img = nullptr;
-    if (AImageReader_acquireNextImage(reader_, &img) != AMEDIA_OK || !img) { *err = name_ + ": the decoder's image could not be read"; return Pull::Error; }
-    const bool ok = convert(img, out, err);
-    AImage_delete(img);
-    if (!ok) return Pull::Error;
-    *has = true;
-    return Pull::Frame;
+    AMediaCodec_releaseOutputBuffer(codec_, (size_t)i, false);
+    return ok ? Pull::Frame : Pull::Error;
   }
 
   void flush() override {
     if (!started_) return;
     AMediaCodec_flush(codec_);
     ended_ = false;
-    drain();
   }
 
  private:
-  static void onImage(void* ctx, AImageReader*) {
-    auto* d = (MediaCodecDecoder*)ctx;
-    { std::lock_guard<std::mutex> g(d->mu_); d->available_++; }
-    d->cv_.notify_all();
-  }
-  // Images still in the reader (a picture rendered before a flush) are let go of.
-  void drain() {
-    AImage* img = nullptr;
-    while (reader_ && AImageReader_acquireNextImage(reader_, &img) == AMEDIA_OK && img) { AImage_delete(img); img = nullptr; }
-    std::lock_guard<std::mutex> g(mu_); available_ = 0;
-  }
-  // What the decoder says of its pictures: the range and the matrix, where the stream names them.
+  // What the decoder says of its pictures: the layout's defaults, the range and the matrix where the stream names them.
   void readFormat() {
     AMediaFormat* f = AMediaCodec_getOutputFormat(codec_);
     if (!f) return;
     int32_t v = 0;
     if (AMediaFormat_getInt32(f, "color-range", &v)) range_ = v;        // 1 full, 2 limited
     if (AMediaFormat_getInt32(f, "color-standard", &v)) standard_ = v;  // 1 BT.709, 2 and 4 BT.601, 6 BT.2020
-    int32_t w = 0, h = 0, fmt = 0;
-    AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_WIDTH, &w); AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_HEIGHT, &h); AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_COLOR_FORMAT, &fmt);
-    HOST_LOGI("video: %s output %dx%d, colour format 0x%x, range %d, standard %d", name_.c_str(), w, h, fmt, range_, standard_);
+    readGeometry(f);
+    HOST_LOGI("video: %s output %dx%d (stride %d, slice height %d, crop %d,%d %dx%d), colour format 0x%x, range %d, standard %d", name_.c_str(), fmtW_, fmtH_, stride_, sliceHeight_,
+              cropLeft_, cropTop_, cropW_, cropH_, colorFormat_, range_, standard_);
     AMediaFormat_delete(f);
   }
+  void readGeometry(AMediaFormat* f) {
+    int32_t v = 0, l = 0, t = 0, r = 0, b = 0;
+    if (AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_WIDTH, &v)) fmtW_ = v;
+    if (AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_HEIGHT, &v)) fmtH_ = v;
+    if (AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_COLOR_FORMAT, &v)) colorFormat_ = v;
+    stride_ = AMediaFormat_getInt32(f, AMEDIAFORMAT_KEY_STRIDE, &v) && v > 0 ? v : fmtW_;
+    sliceHeight_ = AMediaFormat_getInt32(f, "slice-height", &v) && v > 0 ? v : fmtH_;
+    // the crop's right and bottom are the last column and row, not one past them
+    if (AMediaFormat_getInt32(f, "crop-left", &l) && AMediaFormat_getInt32(f, "crop-top", &t) && AMediaFormat_getInt32(f, "crop-right", &r) && AMediaFormat_getInt32(f, "crop-bottom", &b) && r >= l && b >= t) {
+      cropLeft_ = l; cropTop_ = t; cropW_ = r - l + 1; cropH_ = b - t + 1;
+    } else { cropLeft_ = 0; cropTop_ = 0; cropW_ = fmtW_; cropH_ = fmtH_; }
+  }
 
-  bool convert(AImage* img, DecodedFrame* out, std::string* err) {
-    int32_t w = 0, h = 0, yStride = 0, uStride = 0, vStride = 0, uvStep = 0, vStep = 0; int yLen = 0, uLen = 0, vLen = 0;
-    uint8_t *y = nullptr, *u = nullptr, *v = nullptr;
-    if (AImage_getWidth(img, &w) != AMEDIA_OK || AImage_getHeight(img, &h) != AMEDIA_OK || w <= 0 || h <= 0) { *err = name_ + ": an image without a size"; return false; }
-    if (AImage_getPlaneData(img, 0, &y, &yLen) != AMEDIA_OK || AImage_getPlaneData(img, 1, &u, &uLen) != AMEDIA_OK || AImage_getPlaneData(img, 2, &v, &vLen) != AMEDIA_OK) { *err = name_ + ": an image without planes"; return false; }
-    AImage_getPlaneRowStride(img, 0, &yStride); AImage_getPlaneRowStride(img, 1, &uStride); AImage_getPlaneRowStride(img, 2, &vStride);
-    AImage_getPlanePixelStride(img, 1, &uvStep); AImage_getPlanePixelStride(img, 2, &vStep);
-    // The picture inside the buffer: a decoder's buffer is its coded size (1920x1088 for 1080 rows). The corner is
-    // taken at an even pixel, where a chroma sample starts.
-    AImageCropRect crop{};
-    int left = 0, top = 0, cw = w, ch = h;
-    if (AImage_getCropRect(img, &crop) == AMEDIA_OK && crop.right > crop.left && crop.bottom > crop.top && crop.left >= 0 && crop.top >= 0 && crop.right <= w && crop.bottom <= h) {
-      left = crop.left & ~1; top = crop.top & ~1; cw = crop.right - left; ch = crop.bottom - top;
+  // The layout of output buffer `index`, checked against its `size`: every sample the conversion reads is inside.
+  bool layoutOf(size_t index, size_t size, Layout* l, std::string* err) {
+    bool described = false;
+    if (AMediaFormat* bf = AMediaCodec_getBufferFormat(codec_, index)) {
+      void* data = nullptr; size_t n = 0;
+      if (AMediaFormat_getBuffer(bf, "image-data", &data, &n) && data && n >= sizeof(MediaImage2)) {
+        MediaImage2 m; memcpy(&m, data, sizeof m);
+        const auto &Y = m.plane[0], &U = m.plane[1], &V = m.plane[2];
+        // 8-bit Y'CbCr 4:2:0, the chroma planes laid out alike
+        if (m.type == 1 && m.numPlanes == 3 && m.bitDepth == 8 && m.bitDepthAllocated == 8 && Y.colInc == 1 && U.horizSubsampling == 2 && U.vertSubsampling == 2 &&
+            V.horizSubsampling == 2 && V.vertSubsampling == 2 && U.colInc == V.colInc && (U.colInc == 1 || U.colInc == 2) && Y.rowInc > 0 && U.rowInc > 0 && V.rowInc > 0) {
+          l->w = (int)m.width; l->h = (int)m.height; l->yOff = Y.offset; l->uOff = U.offset; l->vOff = V.offset;
+          l->yRow = Y.rowInc; l->uRow = U.rowInc; l->vRow = V.rowInc; l->uvStep = U.colInc;
+          described = true;
+        } else if (first_) {
+          HOST_LOGW("video: %s image-data not handled: type %u, %u planes, %ux%u, %u/%u bits, Y +%u %d/%d, U +%u %d/%d (%ux%u), V +%u %d/%d", name_.c_str(), m.type, m.numPlanes, m.width, m.height, m.bitDepth,
+                    m.bitDepthAllocated, Y.offset, Y.colInc, Y.rowInc, U.offset, U.colInc, U.rowInc, U.horizSubsampling, U.vertSubsampling, V.offset, V.colInc, V.rowInc);
+        }
+      }
+      if (!described) readGeometry(bf);  // a buffer's own format is the newest word on the stride
+      AMediaFormat_delete(bf);
     }
-    // The planes must hold what the conversion reads: the last row's last sample.
-    const int ccw = (cw + 1) / 2, cch = (ch + 1) / 2;
-    const int64_t yNeed = (int64_t)yStride * (top + ch - 1) + left + cw;
-    const int64_t uNeed = (int64_t)uStride * (top / 2 + cch - 1) + (int64_t)(left / 2 + ccw - 1) * uvStep + 1, vNeed = (int64_t)vStride * (top / 2 + cch - 1) + (int64_t)(left / 2 + ccw - 1) * uvStep + 1;
-    if (!y || !u || !v || uvStep < 1 || vStep != uvStep || yLen < yNeed || uLen < uNeed || vLen < vNeed) {
-      *err = name_ + ": an image the conversion cannot read (" + std::to_string(w) + "x" + std::to_string(h) + ", strides " + std::to_string(yStride) + "/" + std::to_string(uStride) +
-             ", chroma step " + std::to_string(uvStep) + ", planes " + std::to_string(yLen) + "/" + std::to_string(uLen) + "/" + std::to_string(vLen) + " bytes)";
-      return false;
+    if (!described) {
+      // No description: the colour format's layout, with the stride and slice height.
+      const int S = stride_ > 0 ? stride_ : width_, H = sliceHeight_ > 0 ? sliceHeight_ : height_;
+      const int left = cropLeft_ & ~1, top = cropTop_ & ~1;
+      l->w = cropW_ > 0 ? cropW_ : width_; l->h = cropH_ > 0 ? cropH_ : height_;
+      l->yRow = S; l->yOff = (size_t)top * S + left;
+      if (colorFormat_ == kSemiPlanar || colorFormat_ == kPackedSemiPlanar || colorFormat_ == kQcomSemiPlanar || colorFormat_ == kQcomSemiPlanar32m) {
+        l->uvStep = 2; l->uRow = l->vRow = S; l->uOff = (size_t)S * H + (size_t)(top / 2) * S + left; l->vOff = l->uOff + 1;
+      } else if (colorFormat_ == kPlanar || colorFormat_ == kPackedPlanar) {
+        const int cs = (S + 1) / 2, chh = (H + 1) / 2;
+        l->uvStep = 1; l->uRow = l->vRow = cs; l->uOff = (size_t)S * H + (size_t)(top / 2) * cs + left / 2; l->vOff = l->uOff + (size_t)cs * chh;
+      } else {
+        *err = name_ + ": a colour format not handled (0x" + hex(colorFormat_) + ") and no image-data";
+        return false;
+      }
     }
-    if (first_) {
-      first_ = false; int64_t ts = 0; AImage_getTimestamp(img, &ts);
-      HOST_LOGI("video: %s first image %dx%d (picture %dx%d at %d,%d), row strides %d/%d, chroma step %d, timestamp %lld ns", name_.c_str(), w, h, cw, ch, left, top, yStride, uStride, uvStep, (long long)ts);
+    const int cw = (l->w + 1) / 2, ch = (l->h + 1) / 2;
+    const bool fits = l->w > 0 && l->h > 0 && l->yOff + (size_t)l->yRow * (l->h - 1) + l->w <= size &&
+                      l->uOff + (size_t)l->uRow * (ch - 1) + (size_t)(cw - 1) * l->uvStep + 1 <= size && l->vOff + (size_t)l->vRow * (ch - 1) + (size_t)(cw - 1) * l->uvStep + 1 <= size;
+    if (first_ || !fits) {
+      HOST_LOGI("video: %s picture %dx%d in %zu bytes%s: Y +%zu row %d, U +%zu row %d, V +%zu row %d, chroma step %d%s", name_.c_str(), l->w, l->h, size, described ? " (image-data)" : " (by colour format)",
+                l->yOff, l->yRow, l->uOff, l->uRow, l->vOff, l->vRow, l->uvStep, fits ? "" : ": does not fit");
+      first_ = false;
     }
+    if (!fits) { *err = name_ + ": a picture whose planes do not fit its buffer"; return false; }
+    return true;
+  }
+  static std::string hex(int32_t v) { char b[16]; snprintf(b, sizeof b, "%x", (unsigned)v); return b; }
+
+  void convert(const uint8_t* buf, const Layout& l, DecodedFrame* out) const {
     // Studio range unless the decoder says full. VP8 is BT.601; VP9 as the decoder names it, else by size as a
     // browser takes an unnamed stream.
     bool bt709;
     if (vp8_ || standard_ == 2 || standard_ == 4) bt709 = false;
     else if (standard_ == 1) bt709 = true;
-    else bt709 = cw >= 1280 || ch >= 720;
+    else bt709 = l.w >= 1280 || l.h >= 720;
     const YuvCoeffs c = yuvCoeffs(bt709, range_ == 1);
-    out->width = (uint32_t)cw; out->height = (uint32_t)ch;
-    out->rgba.resize((size_t)cw * ch * 4);
-    yuv8ToRgba(c, y + (ptrdiff_t)top * yStride + left, yStride, u + (ptrdiff_t)(top / 2) * uStride + (ptrdiff_t)(left / 2) * uvStep, uStride,
-               v + (ptrdiff_t)(top / 2) * vStride + (ptrdiff_t)(left / 2) * uvStep, vStride, uvStep, cw, ch, 1, out->rgba.data());
-    return true;
+    out->width = (uint32_t)l.w; out->height = (uint32_t)l.h;
+    out->rgba.resize((size_t)l.w * l.h * 4);
+    yuv8ToRgba(c, buf + l.yOff, l.yRow, buf + l.uOff, l.uRow, buf + l.vOff, l.vRow, l.uvStep, l.w, l.h, 1, out->rgba.data());
   }
 
   void close() {
-    if (reader_) AImageReader_setImageListener(reader_, nullptr);
     if (codec_) { if (started_) AMediaCodec_stop(codec_); AMediaCodec_delete(codec_); codec_ = nullptr; }
-    if (reader_) { AImageReader_delete(reader_); reader_ = nullptr; }
     started_ = false; ended_ = false; first_ = true; range_ = 0; standard_ = 0;
-    std::lock_guard<std::mutex> g(mu_); available_ = 0;
+    fmtW_ = fmtH_ = stride_ = sliceHeight_ = cropLeft_ = cropTop_ = cropW_ = cropH_ = 0; colorFormat_ = 0;
   }
 
-  AMediaCodec* codec_ = nullptr; AImageReader* reader_ = nullptr; AImageReader_ImageListener listener_{};
+  AMediaCodec* codec_ = nullptr;
   std::string name_ = "MediaCodec";
   bool started_ = false, ended_ = false, vp8_ = false, first_ = true;
-  uint32_t width_ = 0, height_ = 0;
+  int width_ = 0, height_ = 0;        // the track's
   int32_t range_ = 0, standard_ = 0;  // MediaFormat's color-range and color-standard; 0: not named
-  std::mutex mu_; std::condition_variable cv_; int available_ = 0;  // images waiting in the reader
+  int fmtW_ = 0, fmtH_ = 0, stride_ = 0, sliceHeight_ = 0, cropLeft_ = 0, cropTop_ = 0, cropW_ = 0, cropH_ = 0; int32_t colorFormat_ = 0;
 };
 
 }  // namespace
