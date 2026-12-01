@@ -70,6 +70,13 @@ if(EXISTS ${TP}/opus/CMakeLists.txt)
     set(OPUS_PRESUME_NEON ON CACHE BOOL "" FORCE)
   endif()
   add_subdirectory(${TP}/opus opus EXCLUDE_FROM_ALL)
+  # clang-cl (the Windows host cross-compiled on a Mac, tools/win-cross.cmake) refuses an intrinsic the file is not
+  # compiled for, and opus's CMake, which takes clang-cl for MSVC (where every intrinsic is always there), gives its
+  # SSE4.1 files no flag. They are only called where the CPU has SSE4.1 (opus checks at run time).
+  if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    file(GLOB_RECURSE _opus_sse41 ${TP}/opus/*sse4_1*.c)
+    set_source_files_properties(${_opus_sse41} TARGET_DIRECTORY opus PROPERTIES COMPILE_OPTIONS "-msse4.1")
+  endif()
   add_library(host_opus INTERFACE)
   target_link_libraries(host_opus INTERFACE opus)
   target_compile_definitions(host_opus INTERFACE HOST_HAS_OPUS)

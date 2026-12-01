@@ -15,6 +15,16 @@ inline v8::Isolate* isolateOf(v8::Local<v8::Context> ctx) {
 #endif
 }
 
+// String::WriteV2 came after V8 13.0 (the Windows host's V8, and the npm v8-ios 11.0, have Write alone); Write is
+// deprecated in the newer ones. `n` UTF-16 units from the start, no terminator.
+inline void writeUtf16(v8::Isolate* iso, v8::Local<v8::String> s, uint16_t* out, uint32_t n) {
+#if V8_MAJOR_VERSION >= 14
+  s->WriteV2(iso, 0, n, out);
+#else
+  s->Write(iso, out, 0, (int)n, v8::String::NO_NULL_TERMINATION);
+#endif
+}
+
 // v8::External carries a type tag from V8 14 (one tag for everything the host hands JS).
 inline v8::Local<v8::External> newExternal(v8::Isolate* iso, void* p) {
 #if V8_MAJOR_VERSION >= 14

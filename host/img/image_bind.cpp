@@ -180,7 +180,7 @@ bool textArg(const v8::FunctionCallbackInfo<v8::Value>& a, int i) {
   v8::Local<v8::String> s = a[i].As<v8::String>();
   const uint32_t n = (uint32_t)s->Length();
   g_text.resize(n);
-  if (n) s->WriteV2(a.GetIsolate(), 0, n, g_text.data());
+  if (n) writeUtf16(a.GetIsolate(), s, g_text.data(), n);
   return true;
 }
 
