@@ -84,6 +84,22 @@ void syncRemove(uint32_t h) {
 
 }  // namespace wgl
 
+static GLint g_tfDraw = -1;  // the draw framebuffer set aside while a discarded transform feedback runs; -1 none
+void wglBeginTransformFeedback(GLenum mode) {
+  if (g_tfDraw < 0 && glIsEnabled(GL_RASTERIZER_DISCARD)) {
+    GLint fb = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+    if (fb != 0) { g_tfDraw = fb; glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0); }
+  }
+  glBeginTransformFeedback(mode);
+}
+void wglEndTransformFeedback() {
+  glEndTransformFeedback();
+  if (g_tfDraw < 0) return;
+  GLint fb = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+  if (fb == 0) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)g_tfDraw);  // the page rebound meanwhile: its choice stands
+  g_tfDraw = -1;
+}
+
 namespace {
 using wgl::Args; using wgl::View;
 

@@ -329,4 +329,10 @@ uint32_t execQueued(const uint32_t* cmd);
 int generatedFastCount();  // entry points with a V8 fast-API C function
 
 }  // namespace wgl
+// Transform feedback with RASTERIZER_DISCARD recorded against the default framebuffer instead of the bound one, the
+// bound one restored after: on Adreno a render pass holding transform feedback runs unbinned, and a page that skins
+// with the XR framebuffer bound (Wonderland) put its whole scene in that pass, so fixed foveation never applied.
+// The table names these (no "::": its glCall column reads a colon as a row kind).
+void wglBeginTransformFeedback(GLenum mode);
+void wglEndTransformFeedback();
 }  // namespace host

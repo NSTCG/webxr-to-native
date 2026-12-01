@@ -491,8 +491,8 @@ FUNCS = [
     ('deleteTransformFeedback', 'del:glDeleteTransformFeedbacks', 'o:tf', 'v'),
     ('isTransformFeedback', 'glIsTransformFeedback', 'o:tf', 'b'),
     ('bindTransformFeedback', 'glBindTransformFeedback', 'e o:tf', 'v'),
-    ('beginTransformFeedback', 'glBeginTransformFeedback', 'e', 'v'),
-    ('endTransformFeedback', 'glEndTransformFeedback', '', 'v'),
+    ('beginTransformFeedback', 'wglBeginTransformFeedback', 'e', 'v'),  # webgl_bind.cpp: keeps a discarded pass off the page's framebuffer
+    ('endTransformFeedback', 'wglEndTransformFeedback', '', 'v'),
     ('pauseTransformFeedback', 'glPauseTransformFeedback', '', 'v'),
     ('resumeTransformFeedback', 'glResumeTransformFeedback', '', 'v'),
     ('bindBufferBase', 'glBindBufferBase', 'e u o:buffer', 'v'),

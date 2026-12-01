@@ -2360,24 +2360,24 @@ static const v8::CFunction cf_bindTransformFeedback = v8::CFunction::Make(ff_bin
 static void f_beginTransformFeedback(const Args& a) {
   GLenum p0; if (!wgl::argU32(a, 0, p0)) return;
   if (glq::active() && !glq::onGLThread()) { glq::put(196u, (uint32_t)p0); return; }
-  glBeginTransformFeedback(p0);
+  wglBeginTransformFeedback(p0);
 }
 #if HOST_FAST_API
 static void ff_beginTransformFeedback(v8::Local<v8::Object>, uint32_t p0) {
   if (glq::active() && !glq::onGLThread()) { glq::put(196u, (uint32_t)p0); return; }
-  glBeginTransformFeedback(p0);
+  wglBeginTransformFeedback(p0);
 }
 static const v8::CFunction cf_beginTransformFeedback = v8::CFunction::Make(ff_beginTransformFeedback);
 #endif
 
 static void f_endTransformFeedback(const Args& a) {
   if (glq::active() && !glq::onGLThread()) { glq::put(197u); return; }
-  glEndTransformFeedback();
+  wglEndTransformFeedback();
 }
 #if HOST_FAST_API
 static void ff_endTransformFeedback(v8::Local<v8::Object>) {
   if (glq::active() && !glq::onGLThread()) { glq::put(197u); return; }
-  glEndTransformFeedback();
+  wglEndTransformFeedback();
 }
 static const v8::CFunction cf_endTransformFeedback = v8::CFunction::Make(ff_endTransformFeedback);
 #endif
@@ -3018,8 +3018,8 @@ uint32_t execQueued(const uint32_t* c) {
     case 193: glSamplerParameterf(c[1], c[2], f[3]); return 4;  // samplerParameterf
     case 194: { GLuint name = c[1]; glDeleteTransformFeedbacks(1, &name); return 2; }  // deleteTransformFeedback
     case 195: glBindTransformFeedback(c[1], c[2]); return 3;  // bindTransformFeedback
-    case 196: glBeginTransformFeedback(c[1]); return 2;  // beginTransformFeedback
-    case 197: glEndTransformFeedback(); return 1;  // endTransformFeedback
+    case 196: wglBeginTransformFeedback(c[1]); return 2;  // beginTransformFeedback
+    case 197: wglEndTransformFeedback(); return 1;  // endTransformFeedback
     case 198: glPauseTransformFeedback(); return 1;  // pauseTransformFeedback
     case 199: glResumeTransformFeedback(); return 1;  // resumeTransformFeedback
     case 200: glBindBufferBase(c[1], c[2], c[3]); return 4;  // bindBufferBase
