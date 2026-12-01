@@ -1,6 +1,7 @@
 // Structured clone with Blob and File host objects (js/clone.h).
 #include "js/clone.h"
 #include "js/bind.h"
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -20,6 +21,15 @@ void nBlobHooks(const v8::FunctionCallbackInfo<v8::Value>& a) {
   v8::Isolate* iso = a.GetIsolate();
   if (!a[0]->IsObject() || !a[1]->IsObject()) return bind::throwType(iso, "blobHooks(Blob.prototype, File.prototype)");
   setBlobHooks(iso, iso->GetCurrentContext(), a[0].As<v8::Object>(), a[1].As<v8::Object>());
+}
+void nClone(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  SerializerDelegate d(iso, ctx); v8::ValueSerializer ser(iso, &d); d.ser = &ser; ser.WriteHeader();
+  bool ok = false; if (!ser.WriteValue(ctx, a[0]).To(&ok) || !ok) return;
+  std::pair<uint8_t*, size_t> buf = ser.Release();
+  DeserializerDelegate dd(iso, ctx); v8::ValueDeserializer de(iso, buf.first, buf.second, &dd); dd.des = &de; bool hdr = false;
+  if (de.ReadHeader(ctx).To(&hdr) && hdr) { v8::Local<v8::Value> out; if (de.ReadValue(ctx).ToLocal(&out)) a.GetReturnValue().Set(out); }
+  free(buf.first);
 }
 }  // namespace
 
@@ -78,6 +88,6 @@ v8::MaybeLocal<v8::Object> DeserializerDelegate::ReadHostObject(v8::Isolate*) {
   return v8::Object::New(iso, tag == kFileTag ? h.file : h.blob, names, values, tag == kFileTag ? 5 : 2);
 }
 
-void installBlobHooks(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native) { bind::fn(ctx, native, "blobHooks", nBlobHooks); }
+void install(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native) { bind::fn(ctx, native, "clone", nClone); bind::fn(ctx, native, "blobHooks", nBlobHooks); }
 
 }  // namespace host::clone

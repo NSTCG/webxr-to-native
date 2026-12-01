@@ -81,16 +81,6 @@ void storeClear(const v8::FunctionCallbackInfo<v8::Value>&) { g_svc->store->clea
 void storeLength(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set((uint32_t)g_svc->store->size()); }
 void storeKey(const v8::FunctionCallbackInfo<v8::Value>& a) { uint32_t i = bind::u32(a, 0); if (i >= g_svc->store->size()) { a.GetReturnValue().SetNull(); return; } a.GetReturnValue().Set(bind::str(a.GetIsolate(), g_svc->store->key(i))); }
 
-// ---- clone: structuredClone, Blobs and Files included (js/clone.h) ----
-void nativeClone(const v8::FunctionCallbackInfo<v8::Value>& a) {
-  v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
-  clone::SerializerDelegate d(iso, ctx); v8::ValueSerializer ser(iso, &d); d.ser = &ser; ser.WriteHeader();
-  bool ok = false; if (!ser.WriteValue(ctx, a[0]).To(&ok) || !ok) return;
-  std::pair<uint8_t*, size_t> buf = ser.Release();
-  clone::DeserializerDelegate dd(iso, ctx); v8::ValueDeserializer de(iso, buf.first, buf.second, &dd); dd.des = &de; bool hdr = false;
-  if (de.ReadHeader(ctx).To(&hdr) && hdr) { v8::Local<v8::Value> out; if (de.ReadValue(ctx).ToLocal(&out)) a.GetReturnValue().Set(out); }
-  free(buf.first);
-}
 void nativeLog(const v8::FunctionCallbackInfo<v8::Value>& a) {
   int level = bind::i32(a, 0); std::string s = bind::string(a, 1);
   JS_LOG(level >= 3 ? ANDROID_LOG_ERROR : level == 2 ? ANDROID_LOG_WARN : level == 1 ? ANDROID_LOG_INFO : ANDROID_LOG_DEBUG, "%s", s.c_str());
@@ -118,7 +108,7 @@ v8::Local<v8::Object> installNativeCore(v8::Local<v8::Context> ctx, HostServices
   v8::Local<v8::Object> net = bind::obj(ctx, n, "net"); bind::fn(ctx, net, "fetch", netFetch);
   v8::Local<v8::Object> store = bind::obj(ctx, n, "store");
   bind::fn(ctx, store, "get", storeGet); bind::fn(ctx, store, "set", storeSet); bind::fn(ctx, store, "remove", storeRemove); bind::fn(ctx, store, "clear", storeClear); bind::fn(ctx, store, "length", storeLength); bind::fn(ctx, store, "key", storeKey);
-  bind::fn(ctx, n, "clone", nativeClone); bind::fn(ctx, n, "log", nativeLog); clone::installBlobHooks(ctx, n);
+  bind::fn(ctx, n, "log", nativeLog); clone::install(ctx, n);
   bind::set(ctx, n, "config", jsonToV8(iso, ctx, *svc.config));
   v8::Local<v8::Object> info = bind::obj(ctx, n, "info");
   bind::setStr(ctx, info, "version", "0.1.0"); bind::setStr(ctx, info, "systemName", svc.systemName); bind::setStr(ctx, info, "package", svc.packageName); bind::setStr(ctx, info, "filesDir", svc.filesDir);

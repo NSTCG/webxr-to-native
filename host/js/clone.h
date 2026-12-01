@@ -1,5 +1,5 @@
 // Structured clone as a browser does it: V8's ValueSerializer, with the runtime's Blob and File as host objects.
-// Used by __native.clone (structuredClone), worker and MessagePort messages (js/worker.cpp) and IndexedDB values
+// Used by __native.clone (structuredClone in the page and in workers), worker and MessagePort messages (js/worker.cpp) and IndexedDB values
 // (storage/storage_bind.cpp), so a Blob a page posts to a worker, or stores, arrives as a Blob.
 //
 // A Blob is the runtime's (runtime/src/fetch/index.js): its bytes in _buf (a Uint8Array) and type; a File adds name,
@@ -35,7 +35,8 @@ struct DeserializerDelegate : v8::ValueDeserializer::Delegate {
   v8::MaybeLocal<v8::Object> ReadHostObject(v8::Isolate*) override;
 };
 
-// __native.blobHooks(Blob.prototype, File.prototype): installed on the page's and every worker's __native.
-void installBlobHooks(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native);
+// __native.clone(value) (structuredClone) and __native.blobHooks(Blob.prototype, File.prototype): installed on the
+// page's and every worker's __native.
+void install(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native);
 
 }  // namespace host::clone

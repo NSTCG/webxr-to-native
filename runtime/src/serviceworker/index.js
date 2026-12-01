@@ -211,11 +211,8 @@ export function install(g, { workers } = {}) {
   const illegal = (t) => { if (t !== INTERNAL) throw new TypeError('Illegal constructor') }
   const transferOf = (opts) => { const list = Array.isArray(opts) ? opts : opts?.transfer ?? []; return { buffers: list.filter((t) => t instanceof ArrayBuffer), ports: list.filter((t) => t instanceof g.MessagePort) } }
   // A transferred port of a channel made in this page: its entangled peer, which stays here, talks to the service
-  // worker from now on (workbox-window's messageSW keeps port1 and transfers port2).
-  const exportPort = (p, thread) => {
-    const peer = p._peer; if (!peer) return p._exportTo(thread)
-    p._peer = null; peer._peer = null; peer._remote = { worker: thread, id: p._id }; thread._ports.set(p._id, peer); return p._id
-  }
+  // worker from now on (workbox-window's messageSW keeps port1 and transfers port2; workers/ports.js).
+  const exportPort = (p, thread) => workers.transferPort(p, thread)
   class ServiceWorker extends EventTarget {
     constructor(t, v) { illegal(t); super(); this[V] = v; this._state = v.state; this.onstatechange = null; this.onerror = null }
     get scriptURL() { return this[V].scriptURL }
@@ -256,7 +253,7 @@ export function install(g, { workers } = {}) {
       illegal(t); super(); this.oncontrollerchange = null; this.onmessageerror = null; this._onmessage = null
       let enabled = false; const queue = []
       const dispatch = (m, v) => {
-        const ports = (m.ports ?? []).map((id) => { let p = v.thread?._ports.get(id); if (!p && v.thread) { p = new g.MessagePort(id); p._remote = { worker: v.thread, id }; v.thread._ports.set(id, p) } return p }).filter(Boolean)
+        const ports = v.thread ? (m.ports ?? []).map((id) => workers.portFrom(v.thread, id)) : []
         this.dispatchEvent(new MessageEvent('message', { data: m.data, origin, source: swObj(v), ports }))
       }
       this[INTERNAL] = {

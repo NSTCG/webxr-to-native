@@ -237,7 +237,7 @@ void Worker::run() {
     v8::Local<v8::Object> nested = bind::obj(ctx, n, "worker");
     bind::fn(ctx, nested, "spawn", wSpawn, ext); bind::fn(ctx, nested, "post", wPost, ext); bind::fn(ctx, nested, "terminate", wTerminate, ext);
     bind::fn(ctx, nested, "onMessage", wChildMessage, ext); bind::fn(ctx, nested, "onError", wChildError, ext);
-    bind::setNum(ctx, n, "workerId", id); clone::installBlobHooks(ctx, n);
+    bind::setNum(ctx, n, "workerId", id); clone::install(ctx, n);
     bind::setStr(ctx, n, "url", url); bind::setStr(ctx, n, "origin", g_svc->config->at("web").s("origin", "https://app.local")); bind::setStr(ctx, n, "userAgent", "webxr-host worker");
     {  // web.remote: the same-origin prefixes fetched from the network, as in the page (fetch/index.js)
       const Json& remote = g_svc->config->at("web").at("remote");
@@ -265,16 +265,17 @@ void Worker::run() {
       if (t_mods) for (auto& e : t_mods->mods) if (e.second.Get(i) == m) { found = e.first; break; }
       bind::setStr(ctx, meta, "url", found); bind::set(ctx, meta, "env", v8::Object::New(i));
     });
-    if (isModule) {
+    // terminate() during the prelude ends it with V8's termination exception; the script then never starts.
+    if (!stop && isModule) {
       v8::Local<v8::Module> m; v8::Local<v8::Value> done;
       if (workerLoadModule(iso, ctx, url, &source).ToLocal(&m) && m->InstantiateModule(ctx, workerResolve).FromMaybe(false) && m->Evaluate(ctx).ToLocal(&done) && done->IsPromise()) {
         // A module's evaluation error rejects the promise Evaluate returns instead of throwing: report it as a classic script's.
         iso->PerformMicrotaskCheckpoint(); auto p = done.As<v8::Promise>();
         if (p->State() == v8::Promise::kRejected && !stop) errorUp(this, Engine::toStdString(iso, p->Result()));
       }
-    } else runClassic(source, url);
-    // terminate() while the script runs ends it with V8's termination exception: not an error the page sees.
-    if (tc.HasCaught() && !tc.HasTerminated()) errorUp(this, Engine::toStdString(iso, tc.Exception()));
+    } else if (!stop) runClassic(source, url);
+    // terminate() while the script runs ends it the same way: not an error the page sees.
+    if (tc.HasCaught() && !tc.HasTerminated() && !stop) errorUp(this, Engine::toStdString(iso, tc.Exception()));
     iso->PerformMicrotaskCheckpoint();
     while (!stop) {
       std::vector<Msg> in; { std::lock_guard<std::mutex> g(mu); in.swap(inbox); }

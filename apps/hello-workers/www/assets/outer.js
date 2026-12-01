@@ -13,14 +13,21 @@ const ops = {
     const w = new Worker('ticker.js'); let ticks = 0; await new Promise((r) => { w.onmessage = () => { ticks++; r() } })
     w.terminate(); const at = ticks; await sleep(100); return { ticks: at, value: ticks - at }
   },
-  port: async () => {
-    const w = new Worker('inner.js'), ch = new MessageChannel(); const p = new Promise((r) => { ch.port2.onmessage = (e) => r(e.data) })
+  port: async () => {  // keep port1, hand port2 to the nested worker
+    const w = new Worker('inner.js'), ch = new MessageChannel(); const p = new Promise((r) => { ch.port1.onmessage = (e) => r(e.data) })
     w.postMessage({ op: 'port' }, [ch.port2]); const v = await p; w.terminate(); return { value: v }
+  },
+  relay: async (d, ports) => {  // the page's port, handed on to a nested worker: this worker relays between the two
+    const w = new Worker('inner.js'); w.postMessage({ op: 'port' }, [ports[0]]); await sleep(200); w.terminate(); return { value: 'handed on' }
+  },
+  clone: async () => {  // structuredClone in a worker is the host's: Maps, Dates, typed arrays and Blobs come back as themselves
+    const c = structuredClone({ m: new Map([['k', 1]]), d: new Date(5), u: new Uint8Array([7]), b: new Blob(['blob'], { type: 'text/x-b' }) })
+    return { value: { map: c.m instanceof Map && c.m.get('k') === 1, date: c.d instanceof Date && +c.d === 5, bytes: c.u instanceof Uint8Array && c.u[0] === 7, blob: c.b instanceof Blob && c.b.type === 'text/x-b' && (await c.b.text()) === 'blob' } }
   },
   grandchild: async () => ({ value: await ask(new Worker('inner.js'), { op: 'nest', data: 'hi' }) }),
 }
 onmessage = async (e) => {
   const { id, op, data } = e.data
-  let r; try { r = await ops[op](data) } catch (err) { r = { error: String(err?.message ?? err) } }
+  let r; try { r = await ops[op](data, e.ports) } catch (err) { r = { error: String(err?.message ?? err) } }
   postMessage({ id, ...r })
 }

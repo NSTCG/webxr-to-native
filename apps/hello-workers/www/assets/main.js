@@ -8,6 +8,7 @@ const pending = new Map(); let seq = 0
 outer.onmessage = (e) => { const { id, ...r } = e.data; pending.get(id)?.(r); pending.delete(id) }
 outer.onerror = (e) => console.error('outer worker: ' + e.message)
 const ask = (op, data, transfer = []) => new Promise((resolve) => { const id = ++seq; pending.set(id, resolve); outer.postMessage({ id, op, data }, transfer) })
+const within = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(() => r('timed out'), ms))])
 const show = (r) => JSON.stringify(r, (k, v) => v instanceof Blob ? `[${v.constructor.name} ${v.size}]` : v)
 
 let r = await ask('echo', 'hi')
@@ -29,9 +30,16 @@ check('an error in a nested worker reaches its parent', /nested boom/.test(r.val
 r = await ask('terminate')
 check('terminate stops a nested worker', r.ticks > 0 && r.value === 0, show(r))
 r = await ask('port')
-check('a MessagePort handed to a nested worker', r.value === 'via port', show(r))
+check('a MessagePort handed to a nested worker talks to the port its worker kept', r.value === 'via port', show(r))
+const ch = new MessageChannel(); const relayed = within(new Promise((res) => { ch.port1.onmessage = (e) => res(e.data) }), 2000)
+r = await ask('relay', null, [ch.port2]); const got = await relayed
+check("the page's MessagePort, handed on to a nested worker, reaches it", got === 'via port', show({ ...r, got }))
+r = await ask('clone'); const cv = r.value ?? {}
+check('structuredClone in a worker keeps Maps, Dates, typed arrays and Blobs', cv.map && cv.date && cv.bytes && cv.blob, show(r))
 r = await ask('grandchild')
 check('a worker three deep', r.value === 'hi!!', show(r))
+// Feature probes: terminated while the worker prelude still runs. The host logs nothing for them (no "worker N:" error).
+for (let i = 0; i < 5; i++) new Worker(URL.createObjectURL(new Blob([''], { type: 'text/javascript' }))).terminate()
 const passed = results.filter(Boolean).length
 console.log(`${passed}/${results.length} worker checks`)
 console.log('READY')

@@ -3,7 +3,7 @@
 // (install, activate with waitUntil; fetch with respondWith; message) and turns the page's answers into
 // self.registration, self.serviceWorker, self.clients and skipWaiting. io: the worker prelude's internals
 // (workers/worker-global.js): native (its __native, with init.serviceWorker from the spawn), target, hostMessage,
-// portsFor. Requests the service worker makes itself go to the assets or the network, never back to it.
+// portsFor, transferPort. Requests the service worker makes itself go to the assets or the network, never back to it.
 export function installScope(g, io) {
   const n = io.native, init = n.init?.serviceWorker
   if (!init) return
@@ -11,9 +11,8 @@ export function installScope(g, io) {
   const target = io.target
   target._window = g  // dom-lite's dispatch: listeners run with this = self, and self.on<type> handlers are called
   const post = (msg, buffers) => n.postMessage(msg, buffers ?? [])
-  // A transferred port of a channel made here: its peer, which stays, is what the page's port talks to from now on.
-  const portId = (p) => { const peer = p._peer; if (!peer) return p._id; p._peer = null; peer._peer = null; return peer._id }
-  const transferOf = (opts) => { const list = Array.isArray(opts) ? opts : opts?.transfer ?? []; return { buffers: list.filter((t) => t instanceof ArrayBuffer), ports: list.filter((t) => t instanceof g.MessagePort).map(portId) } }
+  // A transferred port goes to the page through the prelude (workers/ports.js): the peer of one made here talks to the page.
+  const transferOf = (opts) => { const list = Array.isArray(opts) ? opts : opts?.transfer ?? []; return { buffers: list.filter((t) => t instanceof ArrayBuffer), ports: list.filter((t) => t instanceof g.MessagePort).map(io.transferPort) } }
   const illegal = (t) => { if (t !== INTERNAL) throw new TypeError('Illegal constructor') }
 
   // ---------------------------------------------------------------------------------------------- events

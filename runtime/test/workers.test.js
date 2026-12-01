@@ -10,9 +10,13 @@ test('Worker wraps __native.worker and routes messages/ports', async () => {
   const w = new g.Worker('/w.js'); assert.equal(spawned[0].url, 'https://app.local/w.js'); assert.match(spawned[0].src, /onmessage/)
   const buf = new ArrayBuffer(8); w.postMessage({ a: 1 }, [buf]); assert.equal(posted[0].id, 7); assert.deepEqual(posted[0].msg.data, { a: 1 }); assert.equal(posted[0].bufs[0], buf)
   const got = new Promise(r => w.onmessage = (e) => r(e.data)); hostCb(7, { __msg: 1, data: 42, ports: [] }); assert.equal(await got, 42)
-  // a port transferred to the worker: messages for its id arrive on the port
+  // port2 transferred to the worker, port1 kept: the worker's messages on port2 arrive on port1, and port1 posts to it
   const ch = new g.MessageChannel(); w.postMessage('p', [ch.port2]); const pid = posted[1].msg.ports[0]; assert.ok(pid)
-  const onPort = new Promise(r => ch.port2.onmessage = (e) => r(e.data)); hostCb(7, { __port: pid, data: 'via port', ports: [] }); assert.equal(await onPort, 'via port')
+  const onPort = new Promise(r => ch.port1.onmessage = (e) => r(e.data)); hostCb(7, { __port: pid, data: 'via port', ports: [] }); assert.equal(await onPort, 'via port')
+  ch.port1.postMessage('to worker'); assert.equal(JSON.stringify(posted[2].msg), JSON.stringify({ __port: pid, data: 'to worker', ports: [] }))
+  // a message port1 posted just before port2 was transferred follows port2 to the worker
+  const ch2 = new g.MessageChannel(); ch2.port1.postMessage('early'); w.postMessage('p2', [ch2.port2]); const pid2 = posted[3].msg.ports[0]
+  await new Promise(r => setTimeout(r, 5)); assert.equal(JSON.stringify(posted[4].msg), JSON.stringify({ __port: pid2, data: 'early', ports: [] }))
   // blob worker source
   const b = new g.Blob(['postMessage(1)'], { type: 'text/javascript' }); new g.Worker(g.URL.createObjectURL(b)); assert.equal(spawned[1].src, 'postMessage(1)')
 })
@@ -46,9 +50,9 @@ test('in a worker, new Worker spawns a nested worker through the worker natives'
   const ctx = vm.createContext({ setTimeout })
   vm.runInContext(`
     const bytes = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0)).buffer
-    globalThis.spawned = []; globalThis.posted = []; globalThis.ended = []; globalThis.hooks = []
+    globalThis.spawned = []; globalThis.posted = []; globalThis.ended = []; globalThis.hooks = []; globalThis.up = []
     globalThis.__native = {
-      now: () => 0, setTimer: (ms, rep, cb) => { setTimeout(cb, ms); return 1 }, clearTimer() {}, close() {}, log() {}, postMessage() {}, onMessage() {},
+      now: () => 0, setTimer: (ms, rep, cb) => { setTimeout(cb, ms); return 1 }, clearTimer() {}, close() {}, log() {}, postMessage: (m) => up.push(m), onMessage: (cb) => { globalThis.fromParent = cb },
       assetRead: (p) => p === 'assets/inner.js' ? bytes('postMessage(1)') : null, assetMime: () => 'text/javascript', fetch() {},
       url: 'https://app.local/assets/outer.js', origin: 'https://app.local', userAgent: 'w', workerId: 3,
       blobHooks: (b, f) => hooks.push([b, f]),
@@ -63,11 +67,22 @@ test('in a worker, new Worker spawns a nested worker through the worker natives'
   vm.runInContext(`w.postMessage({ n: 2 })`, ctx); assert.equal(ctx.posted[0].id, 9); assert.equal(ctx.posted[0].msg.data.n, 2)
   ctx.childMessage(9, { __msg: 1, data: 'up', ports: [] }); assert.equal(await ctx.got, 'up')
   ctx.childError(9, 'boom'); assert.equal(await ctx.failed, 'boom')
-  // a port of this worker's channel handed to the nested worker: its id is in this worker's range, messages for it arrive on it,
-  // and what is posted on it goes to the nested worker
-  vm.runInContext(`globalThis.ch = new MessageChannel(); w.postMessage('port', [ch.port2]); globalThis.onPort = new Promise(r => ch.port2.onmessage = (e) => r(e.data))`, ctx)
+  const last = (list) => JSON.stringify(list[list.length - 1].msg ?? list[list.length - 1])
+  // port2 of this worker's channel handed to the nested worker, port1 kept: the id is in this worker's range, the nested
+  // worker's messages on it arrive on port1, and what port1 posts goes to the nested worker
+  vm.runInContext(`globalThis.ch = new MessageChannel(); w.postMessage('port', [ch.port2]); globalThis.onPort = new Promise(r => ch.port1.onmessage = (e) => r(e.data))`, ctx)
   const pid = ctx.posted[1].msg.ports[0]; assert.ok(pid >= 4e6 && pid < 5e6, `port id ${pid}`)
   ctx.childMessage(9, { __port: pid, data: 'via port', ports: [] }); assert.equal(await ctx.onPort, 'via port')
-  vm.runInContext(`ch.port2.postMessage('back')`, ctx); assert.equal(JSON.stringify(ctx.posted[2].msg), JSON.stringify({ __port: pid, data: 'back', ports: [] }))
+  vm.runInContext(`ch.port1.postMessage('back')`, ctx); assert.equal(last(ctx.posted), JSON.stringify({ __port: pid, data: 'back', ports: [] }))
+  // a port from the page handed on to the nested worker: this worker relays between the two, both ways
+  vm.runInContext(`onmessage = (e) => w.postMessage('fwd', [e.ports[0]])`, ctx); ctx.fromParent({ __msg: 1, data: 'take', ports: [17] })
+  const fwd = ctx.posted[ctx.posted.length - 1].msg.ports[0]; assert.ok(fwd >= 4e6 && fwd < 5e6, `relay id ${fwd}`)
+  ctx.childMessage(9, { __port: fwd, data: 'to page', ports: [] }); assert.equal(last(ctx.up), JSON.stringify({ __port: 17, data: 'to page', ports: [] }))
+  ctx.fromParent({ __port: 17, data: 'to nested', ports: [] }); assert.equal(last(ctx.posted), JSON.stringify({ __port: fwd, data: 'to nested', ports: [] }))
+  // and a nested worker's port handed up to the page
+  vm.runInContext(`w.onmessage = (e) => postMessage('up', [e.ports[0]])`, ctx); ctx.childMessage(9, { __msg: 1, data: 'mine', ports: [9000001] })
+  const upId = ctx.up[ctx.up.length - 1].ports[0]; assert.ok(upId >= 4e6 && upId < 5e6, `relay id ${upId}`)
+  ctx.fromParent({ __port: upId, data: 'down', ports: [] }); assert.equal(last(ctx.posted), JSON.stringify({ __port: 9000001, data: 'down', ports: [] }))
+  ctx.childMessage(9, { __port: 9000001, data: 'up again', ports: [] }); assert.equal(last(ctx.up), JSON.stringify({ __port: upId, data: 'up again', ports: [] }))
   vm.runInContext(`w.terminate()`, ctx); assert.deepEqual([...ctx.ended], [9])
 })
