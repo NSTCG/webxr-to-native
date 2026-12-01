@@ -1,0 +1,21 @@
+{
+  "app": {
+    "name": "hello-video",
+    "package": "gg.dmnshd.webxrhost.hellovideo"
+  },
+  "mode": "js",
+  "web": {
+    "origin": "https://app.local",
+    "query": ""
+  },
+  "video": {
+    "elements": true
+  },
+  "xr": {
+    "autoEnter": false
+  },
+  "debug": {
+    "inspector": true,
+    "port": 9238
+  }
+}

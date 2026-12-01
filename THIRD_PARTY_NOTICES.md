@@ -42,6 +42,7 @@ the matching texts from `licenses/` in a `LICENSES/` folder.
 | [stb](https://github.com/nothings/stb) (image, image_write, vorbis, truetype) | commit `f0569113` | MIT OR Unlicense | `tools/setup.sh` | all |
 | [nanosvg](https://github.com/memononen/nanosvg) | commit `239e102e` | Zlib | `tools/setup.sh` | games with `web.svg` |
 | [SQLite](https://sqlite.org) | 3.54.1 | blessing (public domain) | `tools/setup-storage.sh`, on first need | games with `storage.indexedDB` or `storage.cache` |
+| [libvpx](https://chromium.googlesource.com/webm/libvpx) (VP8 and VP9 decoders) | Android 1.17.0; macOS/Linux the system's (Homebrew, the distribution) | BSD-3-Clause, with a patent grant | Android: `tools/setup-video.sh`, on first need; macOS/Linux: pkg-config | games with `video.elements` |
 | [dr_mp3](https://github.com/mackron/dr_libs) | 0.7.4 | Unlicense OR MIT-0 | `tools/setup.sh` | all |
 | [Opus](https://opus-codec.org) (decoder) | 1.5.2 | BSD-3-Clause | `tools/setup.sh` | all |
 | [libwebp](https://chromium.googlesource.com/webm/libwebp) (decoder) | 1.5.0 | BSD-3-Clause, with a patent grant | `tools/setup.sh` | all |

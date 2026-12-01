@@ -37,6 +37,15 @@ constexpr v8::GCType kGCTypeMinor = v8::kGCTypeMinorMarkSweep;
 #else
 constexpr v8::GCType kGCTypeMinor = v8::kGCTypeMinorMarkCompact;
 #endif
+// FunctionCallbackInfo::Data() -> DataV2() (returns Local<Data>) in V8 15.
+template <typename T>
+inline v8::Local<v8::Value> callbackData(const v8::FunctionCallbackInfo<T>& a) {
+#if V8_MAJOR_VERSION >= 15
+  return a.DataV2().template As<v8::Value>();
+#else
+  return a.Data();
+#endif
+}
 }  // namespace host
 
 // ScriptOrigin's leading Isolate* went away in V8 12 (10.0 has both forms; the isolate-less one is deprecated).

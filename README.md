@@ -76,6 +76,15 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   `srcObject` plays it (`videoWidth`, the load events, `requestVideoFrameCallback`), and its frames go into
   `texImage2D`, `drawImage` and `createImageBitmap`, in and out of an XR session. See
   [The headset's cameras](#the-headsets-cameras).
+- **Video** (opt-in, `video.elements`): a `<video>` plays a WebM file with VP9 or VP8, fetched whole and decoded
+  as it plays, on a thread of its own: by the headset's hardware decoder (MediaCodec) on Quest and Android phones,
+  by libvpx on macOS and Linux and wherever the hardware decoder is missing or fails. Its frames go into
+  `texImage2D`, `drawImage` and `createImageBitmap`, in and out of an XR session, so a Three.js `VideoTexture`
+  works as it is: `play`, `pause`, `loop`, `currentTime` (`seeking` until the frame is there, paused too), `ended`,
+  the load and seek events, `requestVideoFrameCallback`, `getVideoPlaybackQuality`, `canPlayType`. The file's audio
+  track (Vorbis, Opus) plays through the Web Audio graph at the element's `volume`, and the picture follows its
+  clock. `audioContext.createMediaElementSource(video)` takes that sound into the page's own graph instead, for a
+  `PannerNode` where the video is shown (Three.js's `PositionalAudio.setMediaElementSource`). See the limits below.
 - **Network and storage**:
   - `fetch` and `XMLHttpRequest` read from the bundled assets, and from an allow-list of HTTPS origins.
   - `localStorage` and `Blob` URLs.
@@ -114,8 +123,14 @@ What it does not do:
 - The page's HTML and CSS are never laid out or drawn: there is no layout engine. Menus have to be in the 3D
   scene. Where a page's HTML UI would make a choice (a "VR" button, a privacy prompt), a short boot script can
   make it: `web.inject` below.
-- No `<video>` playback of a file (`<audio>` with `audio.elements`; a `<video>` plays a camera with
-  `media.camera`), no WebGPU.
+- A `<video>` plays a file only with `video.elements`, and then WebM with 8-bit VP9 or VP8 only: no MP4 / H.264 /
+  AV1, no 10-bit video, no `<source>` children, no streaming (Media Source Extensions). The file is held in memory
+  whole, and so is its sound once decoded (at the first unmuted play; a minute of stereo is about 23 MB). Each
+  frame reaches the page as RGBA, converted and uploaded on the CPU whichever decoder made it: fine for clips and
+  video textures, not the way to show a 4K film. On a Quest 3 the hardware decoder is VP9's alone (VP8 has none
+  there and plays through libvpx), and it refuses very small pictures (128x72), which libvpx plays instead. Not in
+  the Windows, iOS and visionOS hosts.
+- No WebGPU.
 - No WebXR `camera-access` (Quest Browser has none either), and no camera pose or lens data: a page gets the
   cameras' pictures, not where they were taken from. No camera on the phone build or on a Quest 2 or Pro.
 - Purchases are the Horizon Store's add-ons (durables and consumables): no subscriptions, as in Quest Browser, and
@@ -385,6 +400,8 @@ leaves one off carries none of its native code or permissions, and its page does
 | `gl.withholdExtensions` | `[]` | WebGL extension names to hide from the page |
 | `gc.*` | | when V8 collects garbage: `enabled`, `semiSpaceMB` (16), `minorAfterSubmit` (0.25), `idle`, `idleMarginMs`, `flags` |
 | `audio.elements` | `false` | `<audio>` / `new Audio()` play through the Web Audio graph (fetched and decoded whole) |
+| `video.elements` | `false` | `<video>` plays WebM files with VP9 or VP8 (libvpx is built for Android on first need by `tools/setup-video.sh`; macOS and Linux link the system's: `brew install libvpx pkg-config`, `libvpx-dev`) |
+| `video.hardware` | `true` | Android: decode with the platform's hardware decoder (MediaCodec) where it has one for the codec; `false`: libvpx always |
 | `audio.maxNodes` | `512` | the audio graph's node limit |
 | `android.formFactor` | `quest` | `phone` builds a phone APK: no OpenXR, a phone manifest, touch input |
 | `android.frameRate` | `60` | phones: the page's frame rate on a 90/120 Hz display |
@@ -483,12 +500,13 @@ ANGLE slice, plus 10 to 17 GB of checkouts. Each archive carries the licences of
 npm run test:runtime                                   # the JS runtime against fake natives (node --test)
 cmake -S host -B build-tests -G Ninja -DHOST_TESTS=ON && ninja -C build-tests
 # no Ninja on PATH? the SDK's: -DCMAKE_MAKE_PROGRAM="$(ls tools/sdk/android/cmake/*/bin/ninja)"
-for t in json_test loop_test audio_test image_test gl_queue_test render_models_test anchors_test camera_test storage_test; do build-tests/$t; done
+for t in json_test loop_test audio_test image_test gl_queue_test render_models_test anchors_test camera_test storage_test video_test; do build-tests/$t; done
 node tools/test.mjs                                    # on a headset: every app in apps/ against its expected.png
 ```
 
 The native unit tests need the sources `tools/setup-linux.sh --sources` (or `tools/setup.sh`) fetches;
-`storage_test` is built once `tools/setup-storage.sh` has fetched SQLite.
+`storage_test` is built once `tools/setup-storage.sh` has fetched SQLite. `video_test` decodes its clips only where
+pkg-config finds a libvpx; without one it tests the demuxer and the colour conversion alone.
 `apps/bench` holds IWSDK stress scenes that run unchanged in Quest Browser and on the host, for comparing frame
 costs (`tools/bench.mjs`).
 
@@ -501,8 +519,8 @@ host/        the native host (C++20, CMake): app/ core/ gl/ js/ xr/ audio/ img/ 
              ios/ vision/, wamr/ the WebAssembly interpreter build, tests/ native unit tests
 runtime/     the browser surface in JavaScript (runtime/src) and its tests (runtime/test)
 android/     the Gradle shell that packs the native library, the runtime and the game into an APK
-apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-anchors,
-             hello-persistent-anchors, hello-shared, hello-storage, hello-sw,
+apps/        test apps (hello-xr, hello-js, hello-rtc, hello-voice, hello-intl, hello-mic, hello-camera, hello-video,
+             hello-anchors, hello-persistent-anchors, hello-shared, hello-storage, hello-sw,
              gl-bench) and the IWSDK benchmark scenes
 tools/       setup scripts, the builders (pack, mac, win, linux, ios), device, bridge, profile, test, bench
 licenses/    the licence texts of the third-party software the apps contain

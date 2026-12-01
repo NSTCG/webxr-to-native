@@ -74,9 +74,11 @@ void xrScenePoses(const v8::FunctionCallbackInfo<v8::Value>& a) {
   a.GetReturnValue().Set(g_scenePoses.Get(iso));
 }
 // The entity list: [{ slot, id, kind: 1 plane | 2 mesh, label, changed, polygon?: Float32Array (x, z pairs), vertices?: Float32Array, indices?: Uint32Array }]
-template <class T, class Arr> v8::Local<v8::Value> typedCopy(v8::Isolate* iso, const std::vector<T>& v, Arr (*make)(v8::Local<v8::ArrayBuffer>, size_t, size_t)) {
+// Arr::New is called by name, not through a function pointer: its buffer parameter is Local<ArrayBuffer> up to V8 15.6
+// and Local<ArrayBufferBase> from 15.9, and a Local<ArrayBuffer> converts to either.
+template <class T, class Arr> v8::Local<v8::Value> typedCopy(v8::Isolate* iso, const std::vector<T>& v) {
   auto ab = v8::ArrayBuffer::New(iso, v.size() * sizeof(T)); if (!v.empty()) memcpy(ab->GetBackingStore()->Data(), v.data(), v.size() * sizeof(T));
-  return make(ab, 0, v.size());
+  return Arr::New(ab, 0, v.size());
 }
 void xrSceneEntities(const v8::FunctionCallbackInfo<v8::Value>& a) {
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
@@ -87,8 +89,8 @@ void xrSceneEntities(const v8::FunctionCallbackInfo<v8::Value>& a) {
     if (e.slot < 0) continue;
     v8::Local<v8::Object> o = v8::Object::New(iso);
     bind::setNum(ctx, o, "slot", e.slot); bind::setStr(ctx, o, "id", e.id); bind::setNum(ctx, o, "kind", e.kind); bind::setStr(ctx, o, "label", e.label); bind::setNum(ctx, o, "changed", e.changed);
-    if (e.kind == 1) bind::set(ctx, o, "polygon", typedCopy<float, v8::Local<v8::Float32Array>>(iso, e.polygon, v8::Float32Array::New));
-    else { bind::set(ctx, o, "vertices", typedCopy<float, v8::Local<v8::Float32Array>>(iso, e.vertices, v8::Float32Array::New)); bind::set(ctx, o, "indices", typedCopy<uint32_t, v8::Local<v8::Uint32Array>>(iso, e.indices, v8::Uint32Array::New)); }
+    if (e.kind == 1) bind::set(ctx, o, "polygon", typedCopy<float, v8::Float32Array>(iso, e.polygon));
+    else { bind::set(ctx, o, "vertices", typedCopy<float, v8::Float32Array>(iso, e.vertices)); bind::set(ctx, o, "indices", typedCopy<uint32_t, v8::Uint32Array>(iso, e.indices)); }
     arr->Set(ctx, n++, o).Check();
   }
   a.GetReturnValue().Set(arr);

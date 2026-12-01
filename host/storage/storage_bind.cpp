@@ -252,7 +252,7 @@ void sGet(const FCI& a) {
   if (r < 0) return throwDb(iso, c->db);
   if (r == 0) return;  // undefined
   if (bind::boolean(a, 3)) a.GetReturnValue().Set(copyOut(iso, v));
-  else { v8::Local<v8::Value> out; if (deserializeFrom(iso, ctx, hooksOf(iso, ctx, a.Data()), v).ToLocal(&out)) a.GetReturnValue().Set(out); }
+  else { v8::Local<v8::Value> out; if (deserializeFrom(iso, ctx, hooksOf(iso, ctx, host::callbackData(a)), v).ToLocal(&out)) a.GetReturnValue().Set(out); }
   c->db.release();
 }
 void sHas(const FCI& a) { Conn* c = conn(a); if (!c) return; const int r = c->db.has(i64(a, 1), arg(a, 2)); if (r < 0) return throwDb(a.GetIsolate(), c->db); a.GetReturnValue().Set(r == 1); }
@@ -279,7 +279,7 @@ void sScan(const FCI& a) {  // (h, ns, lo, hi, reverse, limit, mode)
   Conn* c = conn(a); if (!c) return;
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
   ScanCtx s{iso, ctx, v8::Array::New(iso), 1, bind::i32(a, 6), false, {}, false};
-  if (s.mode == 1) s.h = hooksOf(iso, ctx, a.Data());
+  if (s.mode == 1) s.h = hooksOf(iso, ctx, host::callbackData(a));
   t.packK.clear();
   const int64_t rows = c->db.scan(i64(a, 1), arg(a, 2), arg(a, 3), bind::boolean(a, 4), i64(a, 5, -1), s.mode != 0, onRow, &s);
   finishScan(a, s, rows, c->db);
@@ -293,7 +293,7 @@ void sIxScan(const FCI& a) {  // (h, ns, lo, hi, cK, cP, reverse, limit, storeNs
   Conn* c = conn(a); if (!c) return;
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
   ScanCtx s{iso, ctx, v8::Array::New(iso), 2, bind::i32(a, 9), true, {}, false};
-  if (s.mode == 1) s.h = hooksOf(iso, ctx, a.Data());
+  if (s.mode == 1) s.h = hooksOf(iso, ctx, host::callbackData(a));
   t.packK.clear(); t.packP.clear();
   const int64_t rows = c->db.ixScan(i64(a, 1), arg(a, 2), arg(a, 3), arg(a, 4), arg(a, 5), bind::boolean(a, 6), i64(a, 7, -1), s.mode != 0 ? i64(a, 8, -1) : -1, onRow, &s);
   finishScan(a, s, rows, c->db);
@@ -302,20 +302,20 @@ void sIxScan(const FCI& a) {  // (h, ns, lo, hi, cK, cP, reverse, limit, storeNs
 void sSerialize(const FCI& a) {
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
   std::pair<uint8_t*, size_t> buf{nullptr, 0};
-  if (!serializeTo(iso, ctx, hooksOf(iso, ctx, a.Data()), a[0], buf)) return;
+  if (!serializeTo(iso, ctx, hooksOf(iso, ctx, host::callbackData(a)), a[0], buf)) return;
   a.GetReturnValue().Set(copyOut(iso, Bytes{buf.first, buf.second})); free(buf.first);
 }
 void sDeserialize(const FCI& a) {
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
   Bytes b = arg(a, 0); if (!b.p && b.n == 0) return;
-  v8::Local<v8::Value> out; if (deserializeFrom(iso, ctx, hooksOf(iso, ctx, a.Data()), b).ToLocal(&out)) a.GetReturnValue().Set(out);
+  v8::Local<v8::Value> out; if (deserializeFrom(iso, ctx, hooksOf(iso, ctx, host::callbackData(a)), b).ToLocal(&out)) a.GetReturnValue().Set(out);
 }
 void sSetBlobHooks(const FCI& a) {
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
-  if (!a.Data()->IsObject()) return;
+  if (!host::callbackData(a)->IsObject()) return;
   if (!a[0]->IsObject() || !a[1]->IsObject()) return bind::throwType(iso, "setBlobHooks(Blob.prototype, File.prototype)");
   v8::Local<v8::Array> arr = v8::Array::New(iso, 2); arr->Set(ctx, 0, a[0]).Check(); arr->Set(ctx, 1, a[1]).Check();
-  (void)a.Data().As<v8::Object>()->SetPrivate(ctx, hooksKey(iso), arr);
+  (void)host::callbackData(a).As<v8::Object>()->SetPrivate(ctx, hooksKey(iso), arr);
 }
 void sEpoch(const FCI& a) { a.GetReturnValue().Set(t.epoch); }
 void sDrain(const FCI& a) {

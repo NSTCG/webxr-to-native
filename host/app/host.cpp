@@ -185,6 +185,9 @@ bool Host::startJs() {
     installCamera(ctx, native, svc_);  // host.json media.camera
 #endif
     installWebGL(ctx, native, svc_); installImages(ctx, native, svc_); installAudio(ctx, native, svc_); installXr(ctx, native, svc_); installWorkers(ctx, native, svc_); installPlatform(ctx, native, svc_); installRtc(ctx, native, svc_); installSteam(ctx, native, svc_);
+#ifdef HOST_HAS_VPX
+    installVideo(ctx, native, svc_);
+#endif
 #ifdef HOST_V8_INTL
     intl::install(ctx, native);
 #endif

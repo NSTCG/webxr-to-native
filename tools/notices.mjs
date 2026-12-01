@@ -22,7 +22,7 @@ const HOSTS = {
 }
 const WEBRTC = ['libdatachannel', 'libjuice', 'usrsctp', 'plog', 'mbedtls']
 // Per-game switches that compile more third-party code in: web.svg (nanosvg), storage.indexedDB / storage.cache
-// (SQLite), and js.intl on Android (the V8 with ICU; every other host's V8 has ICU already).
+// (SQLite), video.elements (libvpx), and js.intl on Android (the V8 with ICU; every other host's V8 has ICU already).
 const EXTRA = {
   mac: 'ANGLE (libEGL, libGLESv2) from Electron 37.2.0: see LICENSES.chromium.html beside this file in the app.',
   win: 'ANGLE (libEGL.dll, libGLESv2.dll) and d3dcompiler_47.dll from Electron 37.2.0: see LICENSES.chromium.html\n' +
@@ -39,14 +39,15 @@ EXTRA.desktop = [EXTRA.mac, EXTRA.win, EXTRA.linux].join('\n')
 export const NOTICE_HOSTS = Object.keys(HOSTS)
 
 // The notices text for `host` (quest | phone | mac | win | linux | ios | vision | desktop); `webrtc` adds the WebRTC stack
-// (host.json network.webrtc), `svg` nanosvg (web.svg), `storage` SQLite (storage.*), `intl` ICU on Android (js.intl);
+// (host.json network.webrtc), `svg` nanosvg (web.svg), `storage` SQLite (storage.*), `intl` ICU on Android (js.intl),
+// `video` libvpx (video.elements);
 // `platformSdk` notes the Meta Platform SDK loader when the game bundles it.
 // `webrtcMedia` (network.webrtc with media.microphone: audio tracks) adds libsrtp.
-export function notices(root, host, { webrtc = false, webrtcMedia = false, svg = false, storage = false, intl = false, platformSdk = false } = {}) {
+export function notices(root, host, { webrtc = false, webrtcMedia = false, svg = false, storage = false, intl = false, video = false, platformSdk = false } = {}) {
   const ids = HOSTS[host]
   if (!ids) throw new Error(`notices: unknown host "${host}" (${NOTICE_HOSTS.join(', ')})`)
   const list = [...ids, ...(intl && !ids.includes('icu') ? ['icu'] : []), ...(svg ? ['nanosvg'] : []),
-    ...(storage ? ['sqlite'] : []), ...(webrtc ? WEBRTC : []), ...(webrtc && webrtcMedia ? ['libsrtp'] : [])]
+    ...(storage ? ['sqlite'] : []), ...(video ? ['libvpx'] : []), ...(webrtc ? WEBRTC : []), ...(webrtc && webrtcMedia ? ['libsrtp'] : [])]
   const rule = '='.repeat(79)
   let out = 'THIRD-PARTY SOFTWARE NOTICES\n\n' +
     'This application runs on webxr-to-native (https://github.com/Srile/webxr-to-native, MIT licence), which\n' +

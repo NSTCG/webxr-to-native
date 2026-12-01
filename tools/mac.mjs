@@ -11,7 +11,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { gameArg, webrtcSwitch, microphoneSwitch, storageSwitch } from './game.mjs'
+import { gameArg, webrtcSwitch, microphoneSwitch, storageSwitch, videoSwitch } from './game.mjs'
 import { appVersion } from './app-version.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -36,7 +36,8 @@ const webrtc = webrtcSwitch(cfg, build)
 // terminal app this runs from for the microphone; an --app bundle asks in its own name (NSMicrophoneUsageDescription).
 const mic = microphoneSwitch(cfg, build)
 const storage = storageSwitch(cfg, build)  // IndexedDB + Cache API (host.json storage, WP-26)
-if (!existsSync(join(build, 'build.ninja')) || webrtc.stale || mic.stale || storage.stale) run('cmake', ['-S', 'host', '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', webrtc.define, mic.define, storage.define])
+const vid = videoSwitch(cfg, build)  // Video elements (host.json video.elements)
+if (!existsSync(join(build, 'build.ninja')) || webrtc.stale || mic.stale || storage.stale || vid.stale) run('cmake', ['-S', 'host', '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', webrtc.define, mic.define, storage.define, vid.define])
 run('ninja', ['-C', build, 'webxrhost-mac'])
 if (flag('--app')) { packageApp(); process.exit(0) }
 if (flag('--no-run')) process.exit(0)

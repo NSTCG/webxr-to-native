@@ -16,6 +16,8 @@ option(HOST_CAMERA "Android: camera capture, getUserMedia video (host.json media
 include(${CMAKE_CURRENT_SOURCE_DIR}/camera.cmake)
 option(HOST_STORAGE "IndexedDB + Cache API over SQLite (host.json storage.indexedDB / storage.cache, WP-26)" OFF)
 include(${CMAKE_CURRENT_SOURCE_DIR}/storage.cmake)
+option(HOST_VIDEO "Video element support: VP9/VP8 through libvpx (host.json video.elements)" OFF)
+include(${CMAKE_CURRENT_SOURCE_DIR}/video.cmake)
 
 # Canvas 2D text (stb_truetype, img/text.cpp) and SVG images (nanosvg, img/decode.cpp): host.json web.canvasText and
 # web.svg. An APK carries them only when its game asks (tools/pack.mjs passes the switches to Gradle); the desktop
@@ -142,6 +144,9 @@ if(ANDROID)
   if(HOST_STORAGE)
     host_enable_storage(webxrhost)
   endif()
+  if(HOST_VIDEO)
+    host_enable_video(webxrhost)
+  endif()
 endif()
 
 # The experimental hosts without a headset: mac/, win/, ios/ and linux/. Each runs the same runtime and bindings
@@ -230,6 +235,9 @@ if(APPLE AND NOT IOS AND NOT CMAKE_SYSTEM_NAME STREQUAL "visionOS" AND NOT HOST_
   if(HOST_STORAGE)
     host_enable_storage(webxrhost-mac)
   endif()
+  if(HOST_VIDEO)
+    host_enable_video(webxrhost-mac)
+  endif()
   # ANGLE is loaded from next to the executable (tools/setup-mac.sh rewrites its install names to @rpath).
   set_target_properties(webxrhost-mac PROPERTIES BUILD_RPATH "${ANGLE_DIR};${V8_PREFIX}/lib;${V8_PREFIX}/libexec")
 endif()
@@ -292,6 +300,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND NOT HOST_TESTS)
   if(HOST_STORAGE)
     host_enable_storage(webxrhost-linux)
   endif()
+  if(HOST_VIDEO)
+    host_enable_video(webxrhost-linux)
+  endif()
   # The bottle is a component build: libv8 needs libv8_libbase, absl, icu, zlib and partition_alloc, which live in
   # libexec/ (lib/ links only the three public ones) and carry no RUNPATH of their own. An old-style DT_RPATH
   # applies to the whole load chain, a RUNPATH would reach only the executable's direct dependencies; GNU ld also
@@ -329,6 +340,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND NOT HOST_TESTS)
     endif()
     if(HOST_STORAGE)
       host_enable_storage(webxrhost-linux-xr)
+    endif()
+    if(HOST_VIDEO)
+      host_enable_video(webxrhost-linux-xr)
     endif()
     get_target_property(_rpath webxrhost-linux BUILD_RPATH)
     set_target_properties(webxrhost-linux-xr PROPERTIES BUILD_RPATH "${_rpath}")
@@ -548,6 +562,19 @@ if(HOST_TESTS)
   add_executable(camera_test tests/camera_test.cpp camera/camera.cpp core/loop.cpp)
   target_include_directories(camera_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(camera_test Threads::Threads)
+  # video.elements: the Y'CbCr conversion and the WebM demuxer's video track; with a libvpx on this machine
+  # (pkg-config), the player over the clips in tests/data too.
+  add_executable(video_test tests/video_test.cpp audio/webm.cpp video/decode.cpp video/player.cpp)
+  target_include_directories(video_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(video_test Threads::Threads)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(VPX IMPORTED_TARGET vpx)
+  endif()
+  if(VPX_FOUND)
+    target_compile_definitions(video_test PRIVATE HOST_HAS_VPX)
+    target_link_libraries(video_test PkgConfig::VPX)
+  endif()
   # WP-26: the SQLite store under IndexedDB and the Cache API (no V8), when tools/setup-storage.sh has fetched SQLite.
   if(EXISTS ${TP}/sqlite/sqlite3.c)
     host_sqlite_library()

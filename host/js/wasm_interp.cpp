@@ -162,7 +162,7 @@ void throwFailure(v8::Isolate* iso, wasm_module_inst_t mi) {
 }
 
 void callExport(const v8::FunctionCallbackInfo<v8::Value>& a) {
-  auto* ef = (ExportFn*)externalValue(a.Data()); v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  auto* ef = (ExportFn*)externalValue(host::callbackData(a)); v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
   wasm_val_t args[16], res[4]; std::vector<wasm_val_t> bigArgs, bigRes; wasm_val_t* ap = args; wasm_val_t* rp = res;
   if (ef->params.size() > 16) { bigArgs.resize(ef->params.size()); ap = bigArgs.data(); }
   if (ef->results.size() > 4) { bigRes.resize(ef->results.size()); rp = bigRes.data(); }
