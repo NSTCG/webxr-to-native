@@ -135,11 +135,11 @@ export function install(g) {
     getSynchronizationSources() { return [] } getContributingSources() { return [] }
   }
   class RTCRtpTransceiver {
-    constructor(pc, direction) {
+    constructor(pc, direction, kind = 'audio') {
       this._pc = pc; this.mid = null; this._direction = direction; this.currentDirection = null; this.stopped = false
       this._xid = 0; this._fired = false; this._bps = 0
       this.sender = new RTCRtpSender(this)
-      this.receiver = new RTCRtpReceiver(g.__hostMedia ? g.__hostMedia.remoteTrack() : null)
+      this.receiver = new RTCRtpReceiver(kind === 'audio' && g.__hostMedia ? g.__hostMedia.remoteTrack() : null)
     }
     get direction() { return this._direction }
     set direction(d) { if (['sendrecv', 'sendonly', 'recvonly', 'inactive'].includes(d)) { this._direction = d; this._source() } }
@@ -283,6 +283,12 @@ export function install(g) {
       if (!MEDIA) throw err('NotSupportedError', 'RTCPeerConnection: no media on this host')
       this._live()
       const track = typeof trackOrKind === 'string' ? null : trackOrKind, kind = track ? track.kind : trackOrKind
+      // mediasoup-client adds a video transceiver while Device.load() probes what the browser can do. This host has no
+      // video: the transceiver comes back already stopped, so it negotiates nothing and the probe reads the audio m-line.
+      if (kind === 'video' && !track) {
+        const t = new RTCRtpTransceiver(this, 'stopped', 'video'); t.stopped = true; t.currentDirection = 'stopped'; this._xcvs.push(t)
+        return t
+      }
       if (kind !== 'audio') throw err('NotSupportedError', 'RTCPeerConnection: audio transceivers only on this host')
       const t = new RTCRtpTransceiver(this, init.direction ?? 'sendrecv'); this._xcvs.push(t)
       if (track) { t._used = true; t.sender.track = track }

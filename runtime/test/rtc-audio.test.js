@@ -98,6 +98,18 @@ test('sender: maxBitrate reaches the encoder, replaceTrack(null) sends nothing, 
   assert.deepEqual(calls.filter(c => c[0] === 'audioSource').at(-1), ['audioSource', 101, 0])
 })
 
+test('addTransceiver(video) is a stopped dummy, so mediasoup Device.load can probe', async () => {
+  const { g, calls } = sandbox()
+  const pc = new g.RTCPeerConnection()
+  pc.addTransceiver('audio')
+  const video = pc.addTransceiver('video')
+  assert.equal(video.stopped, true); assert.equal(video.direction, 'stopped'); assert.equal(video.receiver.track, null)
+  assert.equal(pc.getTransceivers().length, 2); assert.equal(pc.getSenders().length, 1)
+  await pc.createOffer()
+  assert.equal(calls.filter(c => c[0] === 'audioAdd').length, 1)
+  assert.throws(() => pc.addTransceiver({ kind: 'video' }), { name: 'NotSupportedError' })
+})
+
 test('close ends the remote tracks; a build without media still refuses addTrack', () => {
   const { g } = sandbox()
   const pc = new g.RTCPeerConnection(); pc.addTransceiver('audio', { direction: 'recvonly' })
