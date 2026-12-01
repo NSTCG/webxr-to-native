@@ -13,7 +13,7 @@ constexpr uint32_t ID_EBML = 0x1A45DFA3, ID_DOCTYPE = 0x4282, ID_SEGMENT = 0x185
                    ID_SAMPLINGFREQ = 0xB5, ID_CHANNELS = 0x9F, ID_CONTENTENCODINGS = 0x6D80, ID_SIMPLEBLOCK = 0xA3,
                    ID_BLOCKGROUP = 0xA0, ID_BLOCK = 0xA1, ID_DISCARDPADDING = 0x75A2,
                    ID_VIDEO = 0xE0, ID_PIXELWIDTH = 0xB0, ID_PIXELHEIGHT = 0xBA,
-                   ID_DEFAULTDURATION = 0x23E383, ID_TIMECODE = 0xE7, ID_TIMECODESCALE = 0x2AD7B1;
+                   ID_DEFAULTDURATION = 0x23E383, ID_TIMECODE = 0xE7, ID_INFO = 0x1549A966, ID_TIMECODESCALE = 0x2AD7B1;
 constexpr uint64_t UNKNOWN = ~0ull;  // an element size of all ones: "until the parent ends"
 constexpr uint64_t TRACK_VIDEO = 1, TRACK_AUDIO = 2;
 
@@ -169,28 +169,21 @@ bool demuxWebm(const uint8_t* b, size_t len, WebmAudio* audioOut, WebmVideo* vid
 
   bool wantAudio = audioOut != nullptr, wantVideo = videoOut != nullptr;
   Track aTrack, vTrack; bool haveAudio = false, haveVideo = false; bool bad = false;
-  uint64_t timecodeScale = 1000000;  // default: 1 ms
+  uint64_t timecodeScale = 1000000;  // nanoseconds per timestamp tick; the default is 1 ms
   int64_t clusterTsNs = 0;
 
+  // A flat walk: the Segment, its Info and its Clusters are entered (their children follow them, and a Segment or a
+  // Cluster may be of unknown size), every other element is read whole or skipped by its size. So a Cluster's
+  // Timecode and the Info's TimecodeScale are met here like any other element, after the bounds check below.
   while (p < len) {
     if (!r.header(p, &id, &size)) break;
-    if (id == ID_SEGMENT) continue;
-    if (id == ID_CLUSTER) {
-      // Peek at the cluster's Timecode child before entering it.
-      size_t cp = p; uint64_t clEnd = (size == UNKNOWN) ? len : p + size;
-      while (cp < clEnd) {
-        uint32_t cid; uint64_t csz;
-        if (!r.header(cp, &cid, &csz) || csz == UNKNOWN || csz > clEnd - cp) break;
-        if (cid == ID_TIMECODE) { clusterTsNs = (int64_t)(r.uint(cp, csz) * timecodeScale); break; }
-        if (cid == ID_SIMPLEBLOCK || cid == ID_BLOCKGROUP) break;  // stop looking
-        cp += csz;
-      }
-      continue;
-    }
-    if (size == UNKNOWN || size > len - p) break;
+    if (id == ID_SEGMENT || id == ID_CLUSTER || id == ID_INFO) continue;
+    if (size == UNKNOWN || size > len - p) break;  // the file ends inside this element: keep what came before
 
     if (id == ID_TIMECODESCALE) {
-      timecodeScale = r.uint(p, size);
+      const uint64_t v = r.uint(p, size); if (v) timecodeScale = v;
+    } else if (id == ID_TIMECODE) {
+      clusterTsNs = (int64_t)(r.uint(p, size) * timecodeScale);
     } else if (id == ID_TRACKS) {
       children(r, p, p + size, [&](uint32_t cid, size_t d, uint64_t n) {
         Track t;
