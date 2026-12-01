@@ -18,6 +18,10 @@
 // Sound: the file's audio track (Vorbis or Opus) is decoded whole by decodeAudioData and played through the Web
 // Audio graph, at the element's volume. While it plays, the picture follows the sound's clock, so the two stay
 // together. It is decoded the first time the element plays unmuted: a muted video never pays for it.
+// audioContext.createMediaElementSource(video) takes the sound into the page's own graph instead, as in a browser:
+// through a PannerNode at the place the video is shown, an analyser, a mix (Three.js's PositionalAudio does this
+// with setMediaElementSource). The element's volume and muted still apply, and nothing of it plays that the page
+// did not connect.
 //
 // A stream (`srcObject`, a camera) stays media/video.js's: everything here steps aside for an element playing one.
 // Events: loadedmetadata, loadeddata, canplay, canplaythrough, play, playing, pause, seeking, seeked, timeupdate,
@@ -46,7 +50,7 @@ export function install(g) {
   const state = (el) => el.__vstate || (el.__vstate = {
     src: '', dirty: false, handle: 0, opening: 0, abort: null, url: null, loading: null, gen: 0, playing: false, rafId: 0, lastTime: null, lastUpdate: 0,
     frame: null, callbacks: new Map(), nextCb: 0, seekTo: null, cell: null, decoder: '',
-    hasAudio: false, bytes: null, buffer: null, decoding: false, sound: null,
+    hasAudio: false, bytes: null, buffer: null, decoding: false, sound: null, route: null,
   })
   // An element playing a camera (media/video.js keeps its track in __video).
   const isStream = (el) => !!(el.__video && el.__video.track)
@@ -71,6 +75,9 @@ export function install(g) {
     if (!a) return
     try { a.node.stop() } catch {} try { a.node.disconnect() } catch {} try { a.gain.disconnect() } catch {}
   }
+  // The graph the element's sound plays in: the page's, where it took the element as a source (`route`, the
+  // MediaElementAudioSourceNode), else one of this module's own, straight to the output.
+  const contextOf = (s) => (s.route ? s.route.context : context())
   // The video's sound, from where its clock is. Called when playing starts, after a seek and when a loop goes around.
   function audioStart(el) {
     const s = state(el)
@@ -80,10 +87,10 @@ export function install(g) {
       if (el.muted || s.decoding || !s.bytes) return
       const handle = s.handle, bytes = s.bytes
       s.bytes = null; s.decoding = true
-      Promise.resolve().then(() => context().decodeAudioData(bytes)).then((buffer) => {
+      Promise.resolve().then(() => contextOf(s).decodeAudioData(bytes)).then((buffer) => {
         if (s.handle !== handle) return
         s.decoding = false; s.buffer = buffer
-        if (s.playing && !el.paused && !V.seeking(handle)) audioStart(el)
+        if (s.playing && !el.paused && !V.seeking(handle)) { try { audioStart(el) } catch (e) { g.__native?.log?.(3, `video: ${s.url}: its sound did not start (${e?.message ?? e})`) } }
       }, (e) => {
         if (s.handle !== handle) return
         s.decoding = false; s.hasAudio = false
@@ -91,23 +98,55 @@ export function install(g) {
       })
       return
     }
-    const c = context(), t = V.currentTime(s.handle)
-    if (t >= s.buffer.duration) return  // the picture is past the end of the sound
+    const c = contextOf(s), t = V.currentTime(s.handle)
+    if (c.state === 'closed' || t >= s.buffer.duration) return  // the page closed its graph; the picture is past the end of the sound
     const node = c.createBufferSource(), gain = c.createGain(), l = level(el)
     node.buffer = s.buffer; gain.gain.value = l
-    node.connect(gain); gain.connect(c.destination)
+    node.connect(gain)
+    if (s.route) {
+      // The source node has no input for the page to connect to; this is the one connection into it.
+      s.route.numberOfInputs = 1
+      try { gain.connect(s.route) } finally { s.route.numberOfInputs = 0 }
+    } else gain.connect(c.destination)
     node.start(0, t)
-    s.sound = { node, gain, level: l, ctxStart: c.currentTime, mediaStart: t }
+    s.sound = { node, gain, level: l, ctx: c, ctxStart: c.currentTime, mediaStart: t }
   }
   // Where the sound is, when it is what the picture follows; null when the wall clock is (no sound, or an audio
   // context that is not running).
-  const audioClock = (s) => (s.sound && ctx && ctx.state === 'running' ? s.sound.mediaStart + (ctx.currentTime - s.sound.ctxStart) : null)
+  const audioClock = (s) => (s.sound && s.sound.ctx.state === 'running' ? s.sound.mediaStart + (s.sound.ctx.currentTime - s.sound.ctxStart) : null)
   // volume and muted are plain properties: followed while the element plays. Unmuting a video whose sound was
   // never decoded starts it.
   function audioLevel(el) {
     const s = state(el), l = level(el)
     if (s.sound) { if (s.sound.level !== l) { s.sound.level = l; s.sound.gain.gain.value = l } }
     else if (l > 0 && s.hasAudio && !s.buffer && !s.decoding && s.bytes) audioStart(el)
+  }
+
+  // createMediaElementSource(video): the element's sound comes out of this node from then on, into whatever the
+  // page connects it to. One node an element, as in a browser; other elements (an <audio>, a <video> playing a
+  // stream) are refused as they were.
+  if (AudioContext && typeof g.GainNode === 'function') {
+    const refuse = AudioContext.prototype.createMediaElementSource
+    class MediaElementAudioSourceNode extends g.GainNode {
+      constructor(context_, opts) {
+        if (!(context_ instanceof AudioContext)) throw new TypeError("MediaElementAudioSourceNode: parameter 1 is not of type 'AudioContext'")
+        const el = opts?.mediaElement
+        if (!(el instanceof g.HTMLVideoElement) || isStream(el)) { if (typeof refuse === 'function') refuse.call(context_, el); throw err('NotSupportedError', 'only a <video> playing a file can be an audio source here') }
+        if (state(el).route) throw err('InvalidStateError', 'the media element is already the source of a MediaElementAudioSourceNode')
+        if (context_.state === 'closed') throw err('InvalidStateError', 'the AudioContext is closed')
+        super(context_)  // a unity gain: the point the element's sound enters the page's graph at
+        delete this.gain
+        this.numberOfInputs = 0
+        this._element = el
+        const s = state(el)
+        s.route = this
+        // sound already playing moves over; sound decoded for another graph plays in this one as it is
+        if (s.playing && !el.paused && s.handle && !V.seeking(s.handle)) audioStart(el); else audioStop(s)
+      }
+      get mediaElement() { return this._element }
+    }
+    AudioContext.prototype.createMediaElementSource = function createMediaElementSource(mediaElement) { return new MediaElementAudioSourceNode(this, { mediaElement }) }
+    g.MediaElementAudioSourceNode = MediaElementAudioSourceNode
   }
 
   // ---- loading -------------------------------------------------------------------------------------------------------

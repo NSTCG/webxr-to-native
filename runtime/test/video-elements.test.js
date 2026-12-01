@@ -74,8 +74,11 @@ function fakeAudio() {
     resume() { A.state = 'running' }
     decodeAudioData(bytes) { A.decoded++; return A.failDecode ? Promise.reject(new Error('unknown codec')) : Promise.resolve({ duration: 4.0, bytes }) }
     createBufferSource() { return { buffer: null, connect() {}, disconnect() {}, start(when, offset) { A.started.push(offset) }, stop() { A.stopped++ } } }
-    createGain() { const n = { gain: { value: 1 }, connect() {}, disconnect() {} }; A.gains.push(n); return n }
+    createGain() { const n = { gain: { value: 1 }, to: null, connect(d) { if (d.numberOfInputs === 0) throw new Error('connect: input index 0 out of range'); n.to = d }, disconnect() {} }; A.gains.push(n); return n }
+    createMediaElementSource() { const e = new Error('media elements are not implemented by this host'); e.name = 'NotSupportedError'; throw e }
   }
+  // the runtime's GainNode, as far as a MediaElementAudioSourceNode needs one
+  A.GainNode = class { constructor(ctx) { this.context = ctx; this.gain = { value: 1 }; this.numberOfInputs = 1; this.numberOfOutputs = 1; this.connected = [] } connect(d) { this.connected.push(d); return d } disconnect() {} }
   return A
 }
 
@@ -99,7 +102,7 @@ function setup({ audioCodecs, audio } = {}) {
   }
 
   installCore(g)
-  if (audio) g.AudioContext = audio.Context
+  if (audio) { g.AudioContext = audio.Context; g.GainNode = audio.GainNode }
   installVideo(g)
 
   const video = () => {
@@ -110,7 +113,7 @@ function setup({ audioCodecs, audio } = {}) {
   }
 
   // Timers and promise jobs settle: the load that follows a `src`, the events that follow a seek.
-  const settle = (ms = 5) => new Promise(r => setTimeout(r, ms))
+  const settle = (ms = 25) => new Promise(r => setTimeout(r, ms))  // generous: a loaded machine once took more than 5 ms
   const drain = () => new Promise(r => setImmediate(r))
   const runRafs = async (n = 1) => {
     for (let i = 0; i < n; i++) {
@@ -512,6 +515,58 @@ test('sound: a muted video decodes none until it is unmuted; a loop starts the s
   x.src = 'silent.webm'
   await x.play(); await drain(); await runRafs(2)
   assert.equal(audio.decoded, 2)
+})
+
+test('createMediaElementSource(video): the sound goes into the page\'s graph, at the element\'s volume, and not to the output', async () => {
+  const audio = fakeAudio()
+  const { g, video, fakeVideo, runRafs, drain } = setup({ audio })
+  fakeVideo.hasAudio = true
+  const page = new g.AudioContext()
+  const v = video()
+  v.volume = 0.5
+  v.src = 'spatial.webm'
+  await v.play(); await drain()
+  const direct = audio.gains.at(-1).to
+  assert.notEqual(direct, undefined)
+
+  // taken as a source while it plays: the sound starts again, into the node
+  const source = page.createMediaElementSource(v)
+  assert.ok(source instanceof g.MediaElementAudioSourceNode)
+  assert.equal(source.mediaElement, v)
+  assert.equal(source.context, page)
+  assert.equal(source.numberOfInputs, 0)
+  assert.equal(source.gain, undefined)
+  assert.equal(audio.stopped, 1)
+  assert.equal(audio.started.length, 2)
+  assert.equal(audio.gains.at(-1).to, source, 'the element\'s gain feeds the source node')
+  assert.equal(audio.gains.at(-1).gain.value, 0.5)
+  assert.equal(audio.decoded, 1, 'the sound is not decoded again')
+  const panner = { name: 'panner' }
+  assert.equal(source.connect(panner), panner)
+  // the picture follows the page's context now
+  audio.time = 2
+  await runRafs(1)
+  assert.ok(Math.abs(v.currentTime - 2) < 0.05, `the picture is at ${v.currentTime}`)
+  // a seek and a new src keep the route
+  v.currentTime = 1
+  await runRafs(1)
+  assert.equal(audio.gains.at(-1).to, source)
+  v.src = 'other.webm'
+  await new Promise(r => setTimeout(r, 5))
+  await v.play(); await drain()
+  assert.equal(audio.gains.at(-1).to, source)
+
+  // one node an element; nothing but a <video> with a file
+  assert.throws(() => page.createMediaElementSource(v), (e) => e.name === 'InvalidStateError')
+  assert.throws(() => page.createMediaElementSource(g.document.createElement('audio')), (e) => e.name === 'NotSupportedError')
+  assert.throws(() => page.createMediaElementSource({}), (e) => e.name === 'NotSupportedError')
+
+  // taken before it is loaded: the sound is decoded by the page's context and never reaches the output
+  const w = video()
+  const early = page.createMediaElementSource(w)
+  w.src = 'later.webm'
+  await w.play(); await drain()
+  assert.equal(audio.gains.at(-1).to, early)
 })
 
 test('an element playing a stream is left to the stream\'s implementation', async () => {

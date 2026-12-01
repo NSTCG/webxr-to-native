@@ -83,7 +83,8 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   works as it is: `play`, `pause`, `loop`, `currentTime` (`seeking` until the frame is there, paused too), `ended`,
   the load and seek events, `requestVideoFrameCallback`, `getVideoPlaybackQuality`, `canPlayType`. The file's audio
   track (Vorbis, Opus) plays through the Web Audio graph at the element's `volume`, and the picture follows its
-  clock. See the limits below.
+  clock. `audioContext.createMediaElementSource(video)` takes that sound into the page's own graph instead, for a
+  `PannerNode` where the video is shown (Three.js's `PositionalAudio.setMediaElementSource`). See the limits below.
 - **Network and storage**:
   - `fetch` and `XMLHttpRequest` read from the bundled assets, and from an allow-list of HTTPS origins.
   - `localStorage` and `Blob` URLs.
