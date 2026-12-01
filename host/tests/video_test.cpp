@@ -1,5 +1,6 @@
 // video.elements: the Y'CbCr conversion (video/yuv.h), the WebM demuxer's video track (audio/webm.cpp) and, where
-// the build has libvpx, the player over real clips (video/player.cpp, video/decode.cpp).
+// the build has libvpx, the player over real clips (video/player.cpp, video/decode.cpp): its decode thread, its
+// seeks, and the fall back from a hardware decoder, which a stand-in plays here.
 //
 // The clips, host/tests/data: five bars (black, white, red, green, blue) under a strip that is 0x20, 0x60, 0xA0
 // then 0xE0 grey for half a second each, 128x72 at 24 fps, a key frame every 12 frames:
@@ -20,12 +21,15 @@
 #include "audio/webm.h"
 #include "video/player.h"
 #include "video/yuv.h"
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <deque>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace host;
@@ -92,6 +96,27 @@ template <class S> static void testImage(int w, int h, int xs, int ys, int bits,
       yuvPixel(c, yr[x] >> drop, ur[x >> xs] >> drop, vr[x >> xs] >> drop, &ref[((size_t)r * w + x) * 4]);
     }
   CHECK(memcmp(out.data(), ref.data(), ref.size()) == 0, "%dx%d shifts %d %d, %d bits: the image differs from the per-pixel arithmetic", w, h, xs, ys, bits);
+  for (size_t i = ref.size(); i < out.size(); i++) if (out[i] != 0xAB) { CHECK(false, "%dx%d: wrote past the image", w, h); break; }
+}
+
+// The 8-bit half-width path (NEON where there is any) against the per-pixel arithmetic: planar and semi-planar
+// chroma, 4:2:0 and 4:2:2, sizes around the 16-pixel block, planes that end at their last sample.
+static void testImage8(int w, int h, int uvStep, int ys, unsigned seed) {
+  const int cw = (w + 1) / 2, ch = ys ? (h + 1) / 2 : h;
+  const int yStride = w + 7, uvStride = cw * uvStep + 5;
+  std::vector<uint8_t> y((size_t)yStride * h), u((size_t)uvStride * ch), v((size_t)uvStride * ch), out((size_t)w * h * 4 + 16, 0xAB), ref((size_t)w * h * 4);
+  srand(seed);
+  for (auto& b : y) b = (uint8_t)rand();
+  for (auto& b : u) b = (uint8_t)rand();
+  for (auto& b : v) b = (uint8_t)rand();
+  const size_t uvLen = (size_t)uvStride * (ch - 1) + (size_t)(cw - 1) * uvStep + 1;
+  std::vector<uint8_t> ue(u.begin(), u.begin() + uvLen), ve(v.begin(), v.begin() + uvLen);
+  const YuvCoeffs c = yuvCoeffs(seed & 1, seed & 2);
+  yuv8ToRgba(c, y.data(), yStride, ue.data(), uvStride, ve.data(), uvStride, uvStep, w, h, ys, out.data());
+  for (int r = 0; r < h; r++)
+    for (int x = 0; x < w; x++)
+      yuvPixel(c, y[(size_t)r * yStride + x], u[(size_t)(r >> ys) * uvStride + (x / 2) * uvStep], v[(size_t)(r >> ys) * uvStride + (x / 2) * uvStep], &ref[((size_t)r * w + x) * 4]);
+  CHECK(memcmp(out.data(), ref.data(), ref.size()) == 0, "%dx%d chroma step %d, row shift %d: the image differs from the per-pixel arithmetic", w, h, uvStep, ys);
   for (size_t i = ref.size(); i < out.size(); i++) if (out[i] != 0xAB) { CHECK(false, "%dx%d: wrote past the image", w, h); break; }
 }
 
@@ -175,64 +200,194 @@ static void checkBars(const VideoPlayer::Frame& f, int strip, int tol, const cha
   CHECK(near(s, strip, strip, strip, tol), "%s: the strip is %d %d %d, want %d", what, s[0], s[1], s[2], strip);
 }
 
-// 6. The player: colours as encoded (not washed out), frames at their times, a seek that shows its frame at once
-// and matches the frame playing reaches, the end.
+// The player decodes on its own thread: these wait on it, a millisecond at a time, for at most ten seconds.
+static void nap() { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+template <class F> static bool until(F&& f) { for (int i = 0; i < 10000; i++) { if (f()) return true; nap(); } return false; }
+// Opens and waits for the first frame; false if the player failed.
+static bool openAndLoad(VideoPlayer& p, const std::vector<uint8_t>& bytes, bool hardware, std::string* err, int* calls = nullptr) {
+  auto n = std::make_shared<std::atomic<int>>(0);
+  if (!p.open(bytes.data(), bytes.size(), hardware, [n] { (*n)++; }, err)) return false;
+  until([&] { return p.state() != VideoPlayer::State::Loading; });
+  until([&] { return n->load() > 0; });
+  if (calls) *calls = n->load();
+  if (p.state() != VideoPlayer::State::Ready) { *err = p.error(); return false; }
+  p.tick(0, false);
+  return true;
+}
+static bool settle(VideoPlayer& p, bool loop = false) { return until([&] { p.tick(0, loop); return !p.seeking(); }); }
+static bool reach(VideoPlayer& p, int idx, bool loop = false) { return until([&] { p.tick(0, loop); return p.frameIndex() == idx; }); }
+
+// 6. The player: colours as encoded (not washed out), every frame at its time, seeks that match the frame playing
+// reaches, the end, around again with loop.
 static void testPlayer() {
-  std::string err;
+  std::string err; int calls = 0;
   const std::vector<uint8_t> vp9 = data("vp9-bars.webm");
   VideoPlayer p;
-  CHECK(p.open(vp9.data(), vp9.size(), &err), "open vp9-bars.webm: %s", err.c_str());
+  CHECK(openAndLoad(p, vp9, false, &err, &calls) && calls == 1, "open vp9-bars.webm: %s (%d calls)", err.c_str(), calls);
   CHECK(p.info().width == 128 && p.info().height == 72 && std::fabs(p.info().durationSec - 2.0) < 0.01 && !p.info().hasAudio, "info: %ux%u, %.3f s", p.info().width, p.info().height, p.info().durationSec);
+  CHECK(!p.stats().hardware && p.stats().decoder == "libvpx VP9", "decoder: %s", p.stats().decoder.c_str());
   VideoPlayer::Frame f = p.frame();
-  CHECK(f.changed, "the first frame is there after open");
+  CHECK(f.changed && !p.seeking() && p.frameIndex() == 0, "the first frame is there once loaded");
   checkBars(f, 0x20, 6, "vp9 first frame");
   CHECK(!p.frame().changed, "a frame is new once");
 
-  // paused: a tick does nothing, a seek shows the frame at its time
-  p.tick(1.0); CHECK(p.currentTime() == 0 && !p.frame().changed, "paused: the clock stands");
-  p.seek(1.2); f = p.frame();
-  CHECK(f.changed && std::fabs(p.currentTime() - 1.2) < 1e-9, "a paused seek decodes its frame");
+  // paused: a tick does not move the clock; a seek brings the frame at its time
+  p.tick(1.0, false); CHECK(p.currentTime() == 0 && !p.frame().changed, "paused: the clock stands");
+  p.seek(1.2);
+  CHECK(p.seeking() && std::fabs(p.currentTime() - 1.2) < 1e-9, "a seek is under way, the clock at its time");
+  CHECK(settle(p) && p.frameIndex() == 28, "the seek to 1.2 s ends on frame 28, got %d", p.frameIndex());
+  f = p.frame(); CHECK(f.changed, "a paused seek shows its frame");
   checkBars(f, 0xA0, 6, "seek to 1.2 s");
-  const std::vector<uint8_t> at12(f.rgba, f.rgba + (size_t)f.width * f.height * 4);
-  p.seek(0.6); checkBars(p.frame(), 0x60, 6, "seek back to 0.6 s");
-  p.seek(1.9); checkBars(p.frame(), 0xE0, 6, "seek ahead to 1.9 s");
-  p.seek(0); checkBars(p.frame(), 0x20, 6, "seek to 0");
+  p.seek(1.21); settle(p);  // frame 29
+  f = p.frame(); const std::vector<uint8_t> at29(f.rgba, f.rgba + (size_t)f.width * f.height * 4);
+  p.seek(0.6); settle(p); checkBars(p.frame(), 0x60, 6, "seek back to 0.6 s");
+  p.seek(1.9); settle(p); checkBars(p.frame(), 0xE0, 6, "seek ahead to 1.9 s");
+  // seeks in a row: the last one counts
+  p.seek(0.3); p.seek(1.7); p.seek(0);
+  CHECK(settle(p) && p.frameIndex() == 0 && p.currentTime() == 0, "three seeks end on the last one's frame, got %d", p.frameIndex());
+  checkBars(p.frame(), 0x20, 6, "seek to 0");
 
-  // playing from the start reaches the same frame a seek jumped to, byte for byte (a seek starts at a key frame)
-  p.play();
-  for (int i = 0; i < 29; i++) p.tick(1.0 / 24);  // 1.208 s: frame 29, as 1.2 s is
+  // playing at the clip's pace shows every frame, none passed over; frame 29 is the frame the seek jumped to, byte
+  // for byte (a seek starts at a key frame)
+  // (the clock runs 5 ms ahead of the frame times, which the file rounds to milliseconds)
+  p.play(); p.tick(0.005, false);
+  bool every = true;
+  for (int i = 1; i <= 29; i++) { p.tick(1.0 / 24, false); const bool ok = reach(p, i); if (!ok && every) fprintf(stderr, "  frame %d did not come (at %d, clock %.4f)\n", i, p.frameIndex(), p.currentTime()); every = every && ok; }
   f = p.frame();
-  CHECK(f.changed && !memcmp(f.rgba, at12.data(), at12.size()), "frame 29 by playing differs from frame 29 by seeking");
+  CHECK(every && p.stats().dropped == 0, "playing shows each frame in turn (%llu passed over)", (unsigned long long)p.stats().dropped);
+  CHECK(f.rgba && !memcmp(f.rgba, at29.data(), at29.size()), "frame 29 by playing differs from frame 29 by seeking");
   CHECK(!p.ended() && !p.paused(), "still playing");
-  p.tick(5); CHECK(p.ended() && p.paused() && std::fabs(p.currentTime() - 2.0) < 0.01, "the end: ended, paused, at the duration");
+  // a clock that jumps ahead passes over the frames in between instead of showing them late
+  p.tick(0.5, false);
+  CHECK(reach(p, 41) && p.stats().dropped > 0, "after half a second's jump: frame %d, %llu passed over", p.frameIndex(), (unsigned long long)p.stats().dropped);
+  p.tick(5, false);
+  CHECK(until([&] { p.tick(0, false); return p.ended(); }) && p.paused() && std::fabs(p.currentTime() - 2.0) < 0.01 && p.frameIndex() == 47, "the end: ended, paused, at the duration, on frame %d", p.frameIndex());
   checkBars(p.frame(), 0xE0, 6, "the last frame");
-  p.play(); CHECK(!p.ended() && p.currentTime() == 0, "play() at the end starts over");
+  p.play(); CHECK(!p.ended() && p.currentTime() == 0 && settle(p) && p.frameIndex() == 0, "play() at the end starts over");
   checkBars(p.frame(), 0x20, 6, "the first frame again");
+
+  // loop: past the end the clock starts over and the frames go on
+  p.tick(1.9, true); reach(p, 45, true);
+  p.tick(0.2, true);
+  CHECK(!p.ended() && !p.paused() && std::fabs(p.currentTime() - 0.1) < 0.01 && reach(p, 2, true), "loop: at %.3f s on frame %d", p.currentTime(), p.frameIndex());
+  checkBars(p.frame(), 0x20, 6, "around again");
+  // loop switched off on the way: this time around is the last
+  p.tick(1.0, false);
+  p.tick(2.0, false);
+  CHECK(until([&] { p.tick(0, false); return p.ended(); }) && p.frameIndex() == 47, "loop off: it ends, on frame %d", p.frameIndex());
   p.seek(NAN); CHECK(p.currentTime() == 0, "a NaN time is 0");
-  p.seek(99); CHECK(std::fabs(p.currentTime() - 2.0) < 0.01, "a time past the end is the end");
+  p.seek(99); CHECK(std::fabs(p.currentTime() - 2.0) < 0.01 && settle(p) && p.frameIndex() == 47, "a time past the end is the end");
   p.close();
+  CHECK(p.state() == VideoPlayer::State::Closed && !p.frame().rgba, "closed");
 
   // full range: the same picture from samples that span 0-255
   const std::vector<uint8_t> full = data("vp9-full.webm");
   VideoPlayer pf; err.clear();
-  CHECK(pf.open(full.data(), full.size(), &err), "open vp9-full.webm: %s", err.c_str());
+  CHECK(openAndLoad(pf, full, false, &err), "open vp9-full.webm: %s", err.c_str());
   checkBars(pf.frame(), 0x20, 6, "vp9 full range");
 
   // VP8 (BT.601), with an audio track beside it
   const std::vector<uint8_t> vp8 = data("vp8-bars.webm");
   VideoPlayer p8; err.clear();
-  CHECK(p8.open(vp8.data(), vp8.size(), &err), "open vp8-bars.webm: %s", err.c_str());
+  CHECK(openAndLoad(p8, vp8, false, &err), "open vp8-bars.webm: %s", err.c_str());
   CHECK(p8.info().hasAudio && std::fabs(p8.info().durationSec - 1.0) < 0.01, "vp8 info: audio %d, %.3f s", p8.info().hasAudio, p8.info().durationSec);
   checkBars(p8.frame(), 0x20, 10, "vp8 first frame");
-  p8.seek(0.7); checkBars(p8.frame(), 0x60, 10, "vp8 seek to 0.7 s");
-  p8.seek(0.1); checkBars(p8.frame(), 0x20, 10, "vp8 seek back to 0.1 s");
+  p8.seek(0.7); settle(p8); checkBars(p8.frame(), 0x60, 10, "vp8 seek to 0.7 s");
+  p8.seek(0.1); settle(p8); checkBars(p8.frame(), 0x20, 10, "vp8 seek back to 0.1 s");
 
-  // not a video: refused with a reason, and the player is as closed
+  // not a video: refused at once with a reason; a file cut inside its first frame: refused by the decode
   VideoPlayer bad; err.clear();
   const std::vector<uint8_t> tone = data("vorbis-tone.webm");
-  CHECK(!bad.open(tone.data(), tone.size(), &err) && !err.empty() && !bad.frame().rgba, "an audio-only file is refused: %s", err.c_str());
+  CHECK(!bad.open(tone.data(), tone.size(), false, [] {}, &err) && !err.empty() && bad.state() == VideoPlayer::State::Closed, "an audio-only file is refused: %s", err.c_str());
   err.clear(); std::vector<uint8_t> cutv(vp9.begin(), vp9.begin() + 300);
-  CHECK(!bad.open(cutv.data(), cutv.size(), &err) && !err.empty(), "a file cut before its first frame is refused: %s", err.c_str());
+  CHECK(!openAndLoad(bad, cutv, false, &err) && !err.empty(), "a file cut before its first frame is refused: %s", err.c_str());
+  // closed while it loads, and while it plays: the thread is gone with it
+  for (int i = 0; i < 20; i++) { VideoPlayer q; std::string e; q.open(vp9.data(), vp9.size(), false, [] {}, &e); if (i & 1) nap(); }
+}
+
+// A stand-in for a hardware decoder: libvpx behind it, but its pictures come out `lag` packets after they went in,
+// as a real one's do, it is busy now and then, and it can fail: at open, or once it has put out `failAfter` pictures.
+struct FakeHardware : VideoDecoder {
+  static inline int opened = 0, failOpen = 0, failAfter = -1, lag = 3;
+  std::unique_ptr<VideoDecoder> sw = createSoftwareDecoder();
+  struct Held { int64_t pts; DecodedFrame f; bool has; };
+  std::deque<Held> held; bool ended = false; int out = 0, calls = 0;
+  const char* name() const override { return "fake hardware"; }
+  bool hardware() const override { return true; }
+  bool open(const VideoFormat& f, std::string* err) override { if (failOpen) { *err = "no such chip"; return false; } opened++; return sw->open(f, err); }
+  Push push(const uint8_t* d, size_t n, int64_t pts, std::string* err) override {
+    if (++calls % 3 == 0) return Push::Busy;
+    if (sw->push(d, n, pts, err) != Push::Ok) return Push::Error;
+    Held h{}; std::string e;
+    if (sw->pull(&h.pts, [](int64_t) { return true; }, &h.f, &h.has, 0, &e) == Pull::Frame) held.push_back(std::move(h));
+    return Push::Ok;
+  }
+  Push pushEnd(std::string*) override { ended = true; return Push::Ok; }
+  Pull pull(int64_t* pts, const std::function<bool(int64_t)>& want, DecodedFrame* o, bool* has, int, std::string* err) override {
+    *has = false;
+    if (failAfter >= 0 && out >= failAfter) { *err = "the chip went away"; return Pull::Error; }
+    if (held.empty()) return ended ? Pull::End : Pull::None;
+    if (!ended && (int)held.size() <= lag) return Pull::None;
+    Held h = std::move(held.front()); held.pop_front(); out++;
+    *pts = h.pts;
+    if (want(h.pts) && h.has) { *o = std::move(h.f); *has = true; }
+    return Pull::Frame;
+  }
+  void flush() override { held.clear(); ended = false; sw->flush(); }
+};
+
+// 7. A hardware decoder: used when it opens, its late pictures in order to the end; passed over for libvpx when it
+// does not open; replaced by libvpx where it stopped when it fails on the way.
+static void testHardware() {
+  const std::vector<uint8_t> vp9 = data("vp9-bars.webm");
+  setHardwareDecoderFactory([] { return std::unique_ptr<VideoDecoder>(new FakeHardware()); });
+  std::string err;
+  {
+    FakeHardware::opened = 0; FakeHardware::failOpen = 0; FakeHardware::failAfter = -1;
+    VideoPlayer p;
+    CHECK(openAndLoad(p, vp9, true, &err) && p.stats().hardware && p.stats().decoder == "fake hardware" && FakeHardware::opened == 1, "hardware: %s (%s)", err.c_str(), p.stats().decoder.c_str());
+    checkBars(p.frame(), 0x20, 6, "hardware first frame");
+    p.seek(1.2); CHECK(settle(p) && p.frameIndex() == 28, "hardware seek: frame %d", p.frameIndex());
+    checkBars(p.frame(), 0xA0, 6, "hardware seek to 1.2 s");
+    p.play(); p.tick(0.005, false); bool every = true;
+    for (int i = 29; i <= 47; i++) { p.tick(1.0 / 24, false); every = every && reach(p, i); }
+    p.tick(1, false);
+    CHECK(every && until([&] { p.tick(0, false); return p.ended(); }) && p.frameIndex() == 47, "hardware plays to the end: frame %d", p.frameIndex());
+    checkBars(p.frame(), 0xE0, 6, "hardware last frame");
+    // around twice with loop
+    p.play(); settle(p, true);
+    p.tick(1.99, true); p.tick(0.1, true); CHECK(reach(p, 2, true) && !p.ended(), "hardware loop, once");
+    p.tick(1.99, true); p.tick(0.1, true); CHECK(reach(p, 4, true) && !p.ended() && p.stats().hardware, "hardware loop, twice: frame %d", p.frameIndex());
+    // not asked for: libvpx
+    VideoPlayer q; err.clear();
+    CHECK(openAndLoad(q, vp9, false, &err) && !q.stats().hardware && FakeHardware::opened == 1, "software when hardware is not asked for");
+  }
+  {
+    FakeHardware::opened = 0; FakeHardware::failOpen = 1;
+    VideoPlayer p; err.clear();
+    CHECK(openAndLoad(p, vp9, true, &err) && !p.stats().hardware && p.stats().decoder == "libvpx VP9", "a hardware decoder that does not open: %s (%s)", err.c_str(), p.stats().decoder.c_str());
+    checkBars(p.frame(), 0x20, 6, "fallback at open");
+  }
+  {
+    // fails before its first picture: the load itself goes through on libvpx
+    FakeHardware::failOpen = 0; FakeHardware::failAfter = 0;
+    VideoPlayer p; err.clear();
+    CHECK(openAndLoad(p, vp9, true, &err) && !p.stats().hardware, "a hardware decoder that fails on the first frame: %s", err.c_str());
+    checkBars(p.frame(), 0x20, 6, "fallback on the first frame");
+  }
+  {
+    // fails in the middle of playing: the frames go on, none missing, from libvpx
+    FakeHardware::failAfter = 20;
+    VideoPlayer p; err.clear();
+    CHECK(openAndLoad(p, vp9, true, &err) && p.stats().hardware, "hardware at first: %s", err.c_str());
+    p.play(); p.tick(0.005, false); bool every = true;
+    for (int i = 1; i <= 47; i++) { p.tick(1.0 / 24, false); const bool ok = reach(p, i); if (!ok && every) fprintf(stderr, "  frame %d did not come (at %d, clock %.4f, %s)\n", i, p.frameIndex(), p.currentTime(), p.stats().decoder.c_str()); every = every && ok; }
+    CHECK(every && !p.stats().hardware && p.stats().decoder == "libvpx VP9", "after the failure every frame still comes, from %s", p.stats().decoder.c_str());
+    checkBars(p.frame(), 0xE0, 6, "fallback while playing");
+    p.seek(0.6); CHECK(settle(p), "and it seeks"); checkBars(p.frame(), 0x60, 6, "fallback, then a seek");
+  }
+  FakeHardware::failAfter = -1;
+  setHardwareDecoderFactory(nullptr);
 }
 #endif
 
@@ -243,11 +398,13 @@ int main() {
     testImage<uint8_t>(w, h, 1, 1, 8, seed++); testImage<uint8_t>(w, h, 1, 0, 8, seed++); testImage<uint8_t>(w, h, 0, 0, 8, seed++);
     testImage<uint16_t>(w, h, 1, 1, 10, seed++); testImage<uint16_t>(w, h, 0, 0, 12, seed++);
   }
+  for (int w : {1, 2, 15, 16, 17, 31, 32, 33, 48, 130}) for (int h : {1, 2, 7}) for (int step : {1, 2}) { testImage8(w, h, step, 1, seed++); testImage8(w, h, step, 0, seed++); }
   testDemux();
   testTimecodeScale();
   testTruncated();
 #ifdef HOST_HAS_VPX
   testPlayer();
+  testHardware();
 #else
   puts("(built without libvpx: the player's tests skipped)");
 #endif

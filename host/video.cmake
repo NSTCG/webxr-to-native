@@ -1,12 +1,21 @@
-# Video element support (host.json video.elements): VP9/VP8 decoding through libvpx, WebM demuxing (shared with
-# audio), frame pacing, and __native.video JS binding. Games without video.elements compile none of this.
+# Video element support (host.json video.elements): VP9/VP8 decoding (the platform's hardware decoder on Android,
+# libvpx everywhere and as its fallback), WebM demuxing (shared with audio), a decode thread a player, and the
+# __native.video JS binding. Games without video.elements compile none of this.
 function(host_enable_video target)
   set(src
     ${CMAKE_CURRENT_SOURCE_DIR}/video/decode.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/video/player.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/video/video_bind.cpp)
+  if(ANDROID)
+    # The hardware decoder (MediaCodec through an image reader; mediandk is linked already), with libvpx to fall
+    # back on.
+    list(APPEND src ${CMAKE_CURRENT_SOURCE_DIR}/video/decode_mediacodec.cpp)
+  endif()
   target_sources(${target} PRIVATE ${src})
   target_compile_definitions(${target} PRIVATE HOST_HAS_VPX)
+  # The colour conversion (video/yuv.h, inlined into the decoders) runs on every pixel of every frame: optimised in
+  # a debug build too, where at -O0 its NEON intrinsics are calls (as camera.cmake does for the camera's).
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/video/decode.cpp ${CMAKE_CURRENT_SOURCE_DIR}/video/decode_mediacodec.cpp PROPERTIES COMPILE_OPTIONS "-O2")
 
   if(ANDROID)
     # The static libvpx tools/setup-video.sh builds with the NDK. Never pkg-config here: under the NDK's toolchain

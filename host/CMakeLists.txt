@@ -566,6 +566,7 @@ if(HOST_TESTS)
   # (pkg-config), the player over the clips in tests/data too.
   add_executable(video_test tests/video_test.cpp audio/webm.cpp video/decode.cpp video/player.cpp)
   target_include_directories(video_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(video_test Threads::Threads)
   find_package(PkgConfig QUIET)
   if(PkgConfig_FOUND)
     pkg_check_modules(VPX IMPORTED_TARGET vpx)
