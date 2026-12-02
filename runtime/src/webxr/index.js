@@ -339,10 +339,11 @@ export function install(g) {
     sceneGen = f[F.SCENE_GEN]
     try { input.write(rec) } catch (e) { log(3, 'xr input: ' + (e && e.stack || e)) }
     if (anchors) { try { anchors.frame(f) } catch (e) { log(3, 'xr anchors: ' + (e && e.stack || e)) } }
+    // the GL queue's and the state cache's framebuffer bindings start the XR frame at 0 (the host unbinds after every
+    // XR frame, hidden ones too)
+    const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null
+    if (gl && gl.__hostXrFrameStart) gl.__hostXrFrameStart()
     if (session.visibilityState !== 'hidden') {
-      // the GL queue's framebuffer bindings start the XR frame at 0 (the host unbinds after the last submit)
-      const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null
-      if (gl && gl.__hostXrFrameStart) gl.__hostXrFrameStart()
       // the projection layers' colorTexture now names this frame's image wherever the page attached it
       if (opaque !== undefined && opaque._ctx) {
         try { opaque._ctx._reattachOpaque(opaque) } catch (e) { log(3, 'opaque texture reattach: ' + (e && e.stack || e)) }

@@ -24,6 +24,7 @@ import { rewriteDrawId, drawIdMode, std140Blocks, DRAW_ID_UNIFORM, DRAW_ID_ATTRI
 import { MultiDrawIndirect, DRAW_ID_LOC_ATTRIB } from './multidraw.js'
 import { decodeProgram, uniformLocation, programInfoFromCalls, INVALID_INDEX } from './reflection.js'
 import { usage } from './switch.js'
+import { cacheReset, fbCacheGet, fbCacheSet } from './state-cache.js'
 
 // Object names fetched per round trip to the GL thread (_pooledName).
 const NAME_BATCH = 64
@@ -45,6 +46,7 @@ const UNIFORM_FIELD = new Map([[GL.UNIFORM_TYPE, 'type'], [GL.UNIFORM_SIZE, 'siz
   [GL.UNIFORM_ARRAY_STRIDE, 'aStride'], [GL.UNIFORM_MATRIX_STRIDE, 'mStride'], [GL.UNIFORM_IS_ROW_MAJOR, 'rowMajor']])
 
 // texture internalformat → the upload format a GPU copy out of an RGBA8 drawing buffer reproduces exactly.
+const FB_SAVED = [0, 0]   // _reattachOpaque: the cached framebuffer bindings around glqSaveFb / glqRestoreFb
 const COPY_FORMAT = new Map([[GL.RGBA, GL.RGBA], [GL.RGBA8, GL.RGBA], [GL.RGB, GL.RGB], [GL.RGB8, GL.RGB]])
 
 // getParameter pname → the object kind its GL name wraps into.
@@ -135,6 +137,7 @@ export class WebGL2RenderingContext {
   // (N.drawCount), and a frame without any (an on-demand renderer between changes) keeps what it showed.
   __hostBeginFlatFrame() {
     if (this._secondary || this._lost) return
+    fbCacheSet(NaN, NaN)  // the host's own GL between frames (a screenshot) may have rebound them
     if (this._msaa === undefined) this._msaa = this._wantsMsaa()
     if (this._msaa) this._ensureMsaaBuffer()
     if (this._pendingClear && N.clearDrawingBuffer)
@@ -311,7 +314,7 @@ export class WebGL2RenderingContext {
     return N.getParameter(target === GL.READ_FRAMEBUFFER ? GL.READ_FRAMEBUFFER_BINDING : GL.DRAW_FRAMEBUFFER_BINDING) | 0
   }
   // Each XR frame starts with both bindings 0 (the host unbinds after the previous frame's submit).
-  __hostXrFrameStart() { if (methods.queued) fbReset() }
+  __hostXrFrameStart() { if (methods.queued) fbReset(); fbCacheSet(0, 0) }
   _noteAttach(texture, rec) {
     if (!texture || !texture._opaque || this._reattaching) return
     rec.fbo = this._boundFb(rec.target)
@@ -328,7 +331,8 @@ export class WebGL2RenderingContext {
     // With the GL thread on, the bindings are saved and restored there (no getParameter round trip every frame).
     const onThread = typeof N.glqSaveFb === 'function'
     let prevDraw = null, prevRead = null
-    const fb0 = FB[0], fb1 = FB[1]
+    const fb0 = FB[0], fb1 = FB[1], cached = fbCacheGet(FB_SAVED)
+    const cd = cached[0], cr = cached[1]
     if (onThread) N.glqSaveFb(); else { prevDraw = this.getParameter(GL.DRAW_FRAMEBUFFER_BINDING); prevRead = this.getParameter(GL.READ_FRAMEBUFFER_BINDING) }
     for (const a of tex._attachments) {
       this.bindFramebuffer(a.target, this._lookup('framebuffer', a.fbo))
@@ -338,7 +342,7 @@ export class WebGL2RenderingContext {
         if (a.kind === 'mv') mv.framebufferTextureMultiviewOVR(a.target, a.attachment, tex, a.level, a.base, a.n)
         else mv.framebufferTextureMultisampleMultiviewOVR(a.target, a.attachment, tex, a.level, a.samples, a.base, a.n) }
     }
-    if (onThread) { N.glqRestoreFb(); FB[0] = fb0; FB[1] = fb1 } else { this.bindFramebuffer(GL.DRAW_FRAMEBUFFER, prevDraw); this.bindFramebuffer(GL.READ_FRAMEBUFFER, prevRead) }
+    if (onThread) { N.glqRestoreFb(); FB[0] = fb0; FB[1] = fb1; fbCacheSet(cd, cr) } else { this.bindFramebuffer(GL.DRAW_FRAMEBUFFER, prevDraw); this.bindFramebuffer(GL.READ_FRAMEBUFFER, prevRead) }
     this._reattaching = false
   }
   framebufferTexture2D(target, attachment, textarget, texture, level) {
@@ -442,11 +446,13 @@ export class WebGL2RenderingContext {
   }
   _loseContext() {
     if (this._lost) return
+    cacheReset()
     this._lost = true; this._lostErrorPending = true
     this._dispatch('webglcontextlost')
   }
   _restoreContext() {
     if (!this._lost) return
+    cacheReset()
     this._lost = false
     this._dispatch('webglcontextrestored')
   }

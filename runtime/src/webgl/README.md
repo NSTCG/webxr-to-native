@@ -218,6 +218,19 @@ counts, sets the draw id before each draw — `glUniform1i(drawIdLoc, i)` when
   `texImage2D` / `texSubImage2D` (6- / 7- / 9- / 10-argument forms).
 - `methods.gen.js` — the generated pass-throughs (unwrapping, null uniform
   location = no-op, plain arrays → typed arrays for the `*v` forms).
+- `state-cache.js` — the redundant-state cache (WP-28c, host.json `gl.stateCache`, default on): a holder between
+  `N` and the GL-thread encoders / native (`N → CACHED → NX → (QUEUED →) native`) that drops `bindBuffer`,
+  `bindTexture` (per unit and target), `activeTexture`, `useProgram`, `bindFramebuffer`, `bindRenderbuffer`,
+  `bindVertexArray`, `enable` / `disable`, `viewport`, `scissor`, `blendFunc[Separate]`, `blendEquation[Separate]`,
+  `depthFunc`, `depthMask`, `colorMask`, `cullFace`, `frontFace`, `clearColor`, `clearDepth`, `clearStencil` and
+  `stencil{Func,Op,Mask}[Separate]` calls that change nothing, and answers `isEnabled` and the binding
+  `getParameter`s it knows without a round trip. Deletes unbind as GL does; the VAO owns ELEMENT_ARRAY_BUFFER.
+  Forgotten (or reset to the host's value) where state changes behind JS: switch.js's restore, every XR frame start
+  (the host binds FRAMEBUFFER 0), every flat frame start, `glqRestoreFb`, context loss, the indexed draw-buffer
+  calls. Uniform values are not cached (per program and location, the compare costs what the encoder does, three
+  skips unchanged ones). Skips are counted in `__native.gl.counters` (the GL thread's stats line, `glSkipped` in
+  the bridge's `stats`).
+- `reflection.js` — decodes the program reflection record and resolves uniform names (above).
 - `pixels.js` — the pixelStorei emulation. `UNPACK_FLIP_Y_WEBGL` flips rows
   on the CPU into one scratch buffer grown to the largest upload;
   `UNPACK_PREMULTIPLY_ALPHA_WEBGL` premultiplies RGBA/UNSIGNED_BYTE (all

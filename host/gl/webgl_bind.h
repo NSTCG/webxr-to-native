@@ -327,6 +327,9 @@ int generatedFunctionCount();
 // The GL thread's decoder for the generated commands (gl_queue.h): runs one, returns its length in words.
 uint32_t execQueued(const uint32_t* cmd);
 int generatedFastCount();  // entry points with a V8 fast-API C function
+// Counters the runtime writes into __native.gl.counters (a Uint32Array over this array; runtime/src/webgl/state-cache.js):
+// [0] GL calls the redundant-state cache skipped. Read on the host thread for the stats line.
+extern uint32_t g_jsCounters[4];
 
 }  // namespace wgl
 // A transform feedback draw with RASTERIZER_DISCARD runs against the default framebuffer instead of the bound one, the

@@ -208,7 +208,7 @@ bool Host::startJs() {
   if (!ok) return false;
   bridge_.engine = &engine_;
   bridge_.loop = &loop_;  // eval of a promise replies from the loop when it settles
-  bridge_.stats = [this] { char b[640]; snprintf(b, sizeof b, "{\"fps\":%.1f,\"jsMs\":%.2f,\"rate\":%.0f,\"xr\":%s,\"state\":%d,\"timers\":%zu,\"heapMB\":%.1f,\"foveation\":%d,\"perfCpu\":%d,\"perfGpu\":%d,\"gcPre\":%ld,\"gcPost\":%ld,\"glThread\":%s,\"glBusyMs\":%.2f,\"firstXrSyncs\":%lld}", fpsNow_, jsAvg_, xrInstance_ ? xr_.refreshRate() : 0.0, (xrInstance_ && xrActive_) ? "true" : "false", xrInstance_ ? (int)xr_.state() : 0, loop_.timerCount(), heapMB(), xrInstance_ ? xr_.foveationLevel() : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_CPU_EXT) : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_GPU_EXT) : -1, gc_.totalPre(), gc_.totalPost(), glq::active() ? "true" : "false", glBusy_, firstXrSyncs_); return std::string(b); };
+  bridge_.stats = [this] { char b[640]; snprintf(b, sizeof b, "{\"fps\":%.1f,\"jsMs\":%.2f,\"rate\":%.0f,\"xr\":%s,\"state\":%d,\"timers\":%zu,\"heapMB\":%.1f,\"foveation\":%d,\"perfCpu\":%d,\"perfGpu\":%d,\"gcPre\":%ld,\"gcPost\":%ld,\"glThread\":%s,\"glBusyMs\":%.2f,\"firstXrSyncs\":%lld,\"glSkipped\":%u}", fpsNow_, jsAvg_, xrInstance_ ? xr_.refreshRate() : 0.0, (xrInstance_ && xrActive_) ? "true" : "false", xrInstance_ ? (int)xr_.state() : 0, loop_.timerCount(), heapMB(), xrInstance_ ? xr_.foveationLevel() : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_CPU_EXT) : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_GPU_EXT) : -1, gc_.totalPre(), gc_.totalPost(), glq::active() ? "true" : "false", glBusy_, firstXrSyncs_, wgl::g_jsCounters[0]); return std::string(b); };
   // The boot timeline (core/boot.h) and the code caches' hits and misses, appended to the stats object.
   bridge_.stats = [this, base = std::move(bridge_.stats)] { std::string j = base(); j.pop_back(); return j + ",\"boot\":" + boot::json() + ",\"codeCache\":" + (codeCache_.enabled() ? codeCache_.statsJson() : std::string("null")) + "}"; };
   bridge_.shot = [this](int eye, std::function<void(const std::string&)> reply) { shots_.push_back({eye, std::move(reply)}); };
@@ -403,7 +403,8 @@ void Host::stats(const XrFrameInfo* f) {
     if (glq::active()) {
       const glq::Stats q = glq::takeStats(); const double n = frames_;
       glBusy_ = q.busyUs / 1000.0 / n;
-      HOST_LOGI("gl thread: busy %.2f ms/frame  %.0f words/frame  %.1f syncs/frame (%s)  wraps %llu  full %llu", glBusy_, q.words / n, q.syncs / n, glq::topSyncs(), (unsigned long long)q.wraps, (unsigned long long)q.fullWaits);
+      const uint32_t skipped = wgl::g_jsCounters[0] - skipped_; skipped_ = wgl::g_jsCounters[0];
+      HOST_LOGI("gl thread: busy %.2f ms/frame  %.0f words/frame  %.1f syncs/frame (%s)  wraps %llu  full %llu  state cache skipped %.0f/frame", glBusy_, q.words / n, q.syncs / n, glq::topSyncs(), (unsigned long long)q.wraps, (unsigned long long)q.fullWaits, skipped / n);
     }
     frames_ = 0; statT_ = now; jsMs_ = 0; waitMs_ = 0; endMs_ = 0;
   }

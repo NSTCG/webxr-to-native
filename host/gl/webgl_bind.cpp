@@ -32,6 +32,7 @@
 namespace host {
 namespace wgl {
 std::atomic<uint64_t> drawCalls{0};
+uint32_t g_jsCounters[4] = {0, 0, 0, 0};
 uint32_t g_xrImage = 0;
 // Where the page attached kXrImage: (framebuffer, attachment) and how (kind 0 = 2D (a = textarget, b = level),
 // 1 = layer (a = level, b = layer), 2 = multiview (a = level, b = base, c = n), 3 = multisampled multiview
@@ -1300,6 +1301,12 @@ void installWebGL(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Host
   glq::registerOp(kOpSaveFb, h_saveFb); glq::registerOp(kOpRestoreFb, h_restoreFb); glq::registerOp(kOpMultiDraw, h_multiDraw);
   glq::registerOp(kOpClearFrame, h_clearFrame); glq::registerOp(kOpReflect, h_reflect); glq::registerOp(kOpReflectDrop, h_reflectDrop);
 
+#ifndef V8_ENABLE_SANDBOX
+  {  // the runtime's counters (wgl::g_jsCounters), written from JS without a native call
+    auto store = v8::ArrayBuffer::NewBackingStore(wgl::g_jsCounters, sizeof wgl::g_jsCounters, [](void*, size_t, void*) {}, nullptr);
+    bind::set(ctx, gl, "counters", v8::ArrayBuffer::New(isolateOf(ctx), std::move(store)));
+  }
+#endif
   if (glq::active()) {
     v8::Isolate* iso = isolateOf(ctx);
     wgl::installFn(ctx, gl, "glqReserve", [](const Args& a) { uint32_t n = 0; if (!wgl::argU32(a, 0, n)) return; wgl::retU(a, glq::reserve(n)); });

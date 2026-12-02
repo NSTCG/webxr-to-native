@@ -91,6 +91,7 @@ class Host {
   double fpsNow_ = 0, jsAvg_ = 0, glBusy_ = 0; unsigned glCallsFrame_ = 0;
   // Sync waits for the GL thread during the first XR frame of a session (WP-28c; -1 = none yet), logged and in the bridge's stats.
   bool firstXrFrame_ = false; uint64_t firstXrSync0_ = 0; long long firstXrSyncs_ = -1;
+  uint32_t skipped_ = 0;  // wgl::g_jsCounters[0] at the last stats line (calls the JS state cache dropped)
   bool eglUp_ = false, xrInstance_ = false, xrSession_ = false, xrActive_ = false, resumed_ = false, clearUp_ = false, jsUp_ = false;
   ANativeWindow* window_ = nullptr;
   double statT_ = 0; int frames_ = 0; double lastFlat_ = 0; double jsMs_ = 0, waitMs_ = 0, endMs_ = 0;
