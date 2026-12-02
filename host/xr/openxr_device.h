@@ -116,7 +116,26 @@ class OpenXrDevice {
   // host.json xr.baseSpace "local-floor": XR_EXT_local_floor as the base instead of the stage (before createSession).
   void setPreferLocalFloor(bool v) { preferLocalFloor_ = v; }
   bool stageBounds(float& w, float& d) const { w = boundsW_; d = boundsD_; return boundsW_ > 0; }
-  bool referenceSpaceChanged() { bool c = refChanged_; refChanged_ = false; return c; }
+  // A recentre goes to the page as one `reset`, on the first frame whose views jump (the poses are in the new origin),
+  // after that frame's poses are located and before its callbacks run, as a browser sends it: a game that keeps the
+  // view steady across a recentre (WebXR's reset contract) compares the last pose it saw, still in the old origin, with
+  // this frame's. The runtime's changeTime does not say when that frame is: a Quest 3 announced one recentre as two
+  // LOCAL changes 60 ms apart, both changeTimes already past, and its poses moved one frame after the first. So: a
+  // jump of more than 15 cm or 15 degrees in one frame (no head moves that fast) while a change is pending, else
+  // 300 ms after the change (a recentre where the person already stood at the origin moves nothing to see). A change
+  // whose changeTime is not after the frame that already took a reset is that same recentre (pollEvents).
+  bool referenceSpaceReset(const XrFrameInfo& f) {
+    const bool have = f.shouldRender && f.viewCount > 0, jump = have && havePrevView_ && viewJumped(prevView_, f.views[0]);
+    if (have) { prevView_ = f.views[0]; havePrevView_ = true; }
+    if (!refPending_ || !(jump || f.displayTime >= refDeadline_)) return false;
+    refPending_ = false; lastResetAt_ = f.displayTime; resetByJump_ = jump; return true;
+  }
+  bool lastResetByJump() const { return resetByJump_; }
+  static bool viewJumped(const XrViewInfo& a, const XrViewInfo& b) {
+    const float dx = a.pos[0] - b.pos[0], dy = a.pos[1] - b.pos[1], dz = a.pos[2] - b.pos[2];
+    float dot = a.quat[0] * b.quat[0] + a.quat[1] * b.quat[1] + a.quat[2] * b.quat[2] + a.quat[3] * b.quat[3]; if (dot < 0) dot = -dot;
+    return dx * dx + dy * dy + dz * dz > 0.15f * 0.15f || dot < 0.99144f;  // cos(7.5 degrees): a 15-degree turn
+  }
 
   // Extensions
   const std::vector<float>& refreshRates() const { return rates_; }
@@ -189,7 +208,11 @@ class OpenXrDevice {
   double prof_[5] = {0, 0, 0, 0, 0}; int profN_ = 0;
   double wakeMs_ = 0;
   XrSessionState state_ = XR_SESSION_STATE_UNKNOWN;
-  bool running_ = false, exitRequested_ = false, refChanged_ = false, rateChanged_ = false;
+  bool running_ = false, exitRequested_ = false, rateChanged_ = false;
+  // A recentre announced and not yet sent to the page: sent at a view jump or at refDeadline_; lastResetAt_ the display
+  // time of the frame that took the last one. prevView_: the last frame's first view, for the jump.
+  bool refPending_ = false; XrTime refDeadline_ = 0, lastResetAt_ = 0;
+  XrViewInfo prevView_{}; bool havePrevView_ = false, resetByJump_ = false;
   float boundsW_ = 0, boundsD_ = 0;
   std::vector<float> rates_; float rate_ = 0;
   std::string systemName_;

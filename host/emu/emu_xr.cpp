@@ -135,7 +135,7 @@ bool OpenXrDevice::beginFrame(XrFrameInfo& out, double loopNowMs) {
   if (c.swapHand) { g_w.mouseHand ^= 1; HOST_LOGI("emu: the aimed hand is the %s controller", g_w.mouseHand ? "right" : "left"); }
   if (c.toggleStereo) g_w.stereo = !g_w.stereo;
   if (c.toggleSystemMenu) { g_w.focused = !g_w.focused; state_ = g_w.focused ? XR_SESSION_STATE_FOCUSED : XR_SESSION_STATE_VISIBLE; HOST_LOGI("emu: system menu %s", g_w.focused ? "closed" : "open"); }
-  if (c.recenter) { g_w.pos[0] = 0; g_w.pos[1] = kEyeHeight; g_w.pos[2] = 0; g_w.yaw = g_w.pitch = 0; refChanged_ = true; }
+  if (c.recenter) { g_w.pos[0] = 0; g_w.pos[1] = kEyeHeight; g_w.pos[2] = 0; g_w.yaw = g_w.pitch = 0; refPending_ = true; refDeadline_ = 0; }  // applies at once: the next frame's reset
   g_w.yaw += c.lookYaw; g_w.pitch = std::clamp(g_w.pitch + c.lookPitch, -1.5f, 1.5f);
   { const float r = c.walk[0], u = c.walk[1], f = c.walk[2];
     const float speed = (c.fast ? 3.f : 1.f) * (float)dt, sy = sinf(g_w.yaw), cyw = cosf(g_w.yaw);

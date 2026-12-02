@@ -204,11 +204,12 @@ void Host::xrTick() {
     bool vis = lastState_ == XR_SESSION_STATE_VISIBLE || lastState_ == XR_SESSION_STATE_FOCUSED;
     engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchEvent(iso, ctx, "state", vis, lastState_ == XR_SESSION_STATE_FOCUSED); });
   }
-  if (xr_.referenceSpaceChanged()) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchEvent(iso, ctx, "reset", 0, 0); });
   XrFrameInfo f;
   if (!xr_.beginFrame(f, loop_.now())) return;
   const double t0 = loop_.now();
   gc_.setInFrame(true);
+  // A recentre's `reset` on the first frame in the new origin, before that frame's callbacks (host/app/host.cpp dispatchReset).
+  if (xr_.referenceSpaceReset(f)) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchEvent(iso, ctx, "reset", 0, 0); });
   engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   if (f.shouldRender) { splash_.sampleEye(f.colorTexture, f.width, f.height, f.arraySize, loop_.now()); captureShots(&f); }

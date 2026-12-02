@@ -72,7 +72,7 @@ export class WebGL2RenderingContext {
     this._warned = new Set()
     this._objs = {}
     for (const kind in KIND_CLASS) this._objs[kind] = new Map()
-    this._pixel = { flipY: false, premultiply: false, colorspace: GL.BROWSER_DEFAULT_WEBGL, alignment: 4, rowLength: 0, skipPixels: 0, skipRows: 0, skipImages: 0 }
+    this._pixel = { flipY: false, premultiply: false, colorspace: GL.BROWSER_DEFAULT_WEBGL, alignment: 4, rowLength: 0, skipPixels: 0, skipRows: 0, skipImages: 0, imageHeight: 0 }
     this._scratch = new UploadScratch()
     this._currentProgram = null
     this._srgbRawFb = null  // an sRGB XRWebGLLayer's framebuffer (bindFramebuffer)
@@ -502,8 +502,21 @@ export class WebGL2RenderingContext {
       case GL.UNPACK_SKIP_PIXELS: p.skipPixels = param | 0; break
       case GL.UNPACK_SKIP_ROWS: p.skipRows = param | 0; break
       case GL.UNPACK_SKIP_IMAGES: p.skipImages = param | 0; break
+      case GL.UNPACK_IMAGE_HEIGHT: p.imageHeight = param | 0; break
     }
     N.pixelStorei(pname, param)
+  }
+  // An image-source upload hands GL exactly the rect it asked for (pixels.js prepareImageUpload), so GL's own unpack
+  // row length, skips and image height must not apply to it: zeroed around the call when the page set any of them.
+  _sourceUpload(call) {
+    const p = this._pixel
+    if (!(p.rowLength || p.skipPixels || p.skipRows || p.skipImages || p.imageHeight)) return call()
+    N.pixelStorei(GL.UNPACK_ROW_LENGTH, 0); N.pixelStorei(GL.UNPACK_SKIP_PIXELS, 0); N.pixelStorei(GL.UNPACK_SKIP_ROWS, 0)
+    N.pixelStorei(GL.UNPACK_SKIP_IMAGES, 0); N.pixelStorei(GL.UNPACK_IMAGE_HEIGHT, 0)
+    try { return call() } finally {
+      N.pixelStorei(GL.UNPACK_ROW_LENGTH, p.rowLength); N.pixelStorei(GL.UNPACK_SKIP_PIXELS, p.skipPixels); N.pixelStorei(GL.UNPACK_SKIP_ROWS, p.skipRows)
+      N.pixelStorei(GL.UNPACK_SKIP_IMAGES, p.skipImages); N.pixelStorei(GL.UNPACK_IMAGE_HEIGHT, p.imageHeight)
+    }
   }
 
   // ---- getParameter and the typed getters ------------------------------------------------------
@@ -762,11 +775,10 @@ export class WebGL2RenderingContext {
   _texImage2DSource(target, level, internalformat, width, height, border, format, type, source, sizeFromSource) {
     source = frameSource(source); if (source === null) return  // a <video> with no frame yet uploads nothing, as in a browser
     if (source.__gl && this._copyFromCanvas(source, target, level, internalformat, 0, 0, sizeFromSource ? source.width | 0 : width | 0, sizeFromSource ? source.height | 0 : height | 0, border | 0, format >>> 0, type >>> 0, true)) return
-    const u = prepareImageUpload(this._pixel, source, format, type, this._scratch, (m) => this._warn(m))
+    const u = prepareImageUpload(this._pixel, source, format, type, this._scratch, (m) => this._warn(m), sizeFromSource ? undefined : width | 0, sizeFromSource ? undefined : height | 0)
     if (!u) throw new TypeError('texImage2D: the image source carries no pixels')
     this._ensureCurrent()  // the source may have been another canvas's WebGL context (troika's SDF atlas): its readback switched the GL to it
-    const w = sizeFromSource ? u.width : width, h = sizeFromSource ? u.height : height
-    N.texImage2D(target, level, internalformat, w, h, border, u.format, u.type, u.data, 0)
+    this._sourceUpload(() => N.texImage2D(target, level, internalformat, u.width, u.height, border, u.format, u.type, u.data, 0))
     this._noteFormat(target, level, internalformat)
   }
   // texSubImage2D(target, level, xoffset, yoffset, format, type, source)
@@ -784,11 +796,10 @@ export class WebGL2RenderingContext {
   _texSubImage2DSource(target, level, xo, yo, width, height, format, type, source, sizeFromSource) {
     source = frameSource(source); if (source === null) return
     if (source.__gl && this._copyFromCanvas(source, target, level, 0, xo, yo, sizeFromSource ? source.width | 0 : width | 0, sizeFromSource ? source.height | 0 : height | 0, 0, format >>> 0, type >>> 0, false)) return
-    const u = prepareImageUpload(this._pixel, source, format, type, this._scratch, (m) => this._warn(m))
+    const u = prepareImageUpload(this._pixel, source, format, type, this._scratch, (m) => this._warn(m), sizeFromSource ? undefined : width | 0, sizeFromSource ? undefined : height | 0)
     if (!u) throw new TypeError('texSubImage2D: the image source carries no pixels')
     this._ensureCurrent()
-    const w = sizeFromSource ? u.width : width, h = sizeFromSource ? u.height : height
-    N.texSubImage2D(target, level, xo, yo, w, h, u.format, u.type, u.data, 0)
+    this._sourceUpload(() => N.texSubImage2D(target, level, xo, yo, u.width, u.height, u.format, u.type, u.data, 0))
   }
   texStorage2D(target, levels, internalformat, width, height) {
     this._ensureCurrent()
@@ -803,15 +814,17 @@ export class WebGL2RenderingContext {
     this._noteFormat(target >>> 0, level, internalformat)
   }
   // texImage3D(target, level, internalformat, width, height, depth, border, format, type, source | pixels | pboOffset | null[, srcOffset])
-  // Flip / premultiply are not applied to 3D uploads (per-slice flipping is undefined for arrays; three never asks).
+  // An image source is one slice: flipped / premultiplied as the unpack state asks and cut to w x h like a 2D sub-rect
+  // upload (pixels.js prepareImageUpload). Typed-array pixels go through as given (no flip: per-slice flipping is
+  // undefined for arrays, and three never asks).
   texImage3D(target, level, internalformat, w, h, d, border, format, type, pixels, srcOffset) {
     this._ensureCurrent()
     if (isImageSource(pixels)) {
       pixels = frameSource(pixels); if (pixels === null) return  // a <video> with no frame yet uploads nothing
-      const u = prepareImageUpload(this._pixel, pixels, format, type, this._scratch, (m) => this._warn(m))
+      const u = prepareImageUpload(this._pixel, pixels, format, type, this._scratch, (m) => this._warn(m), w | 0, h | 0)
       if (!u) throw new TypeError('texImage3D: the image source carries no pixels')
       this._ensureCurrent()
-      return N.texImage3D(target, level, internalformat, w, h, d, border, u.format, u.type, u.data, 0)
+      return this._sourceUpload(() => N.texImage3D(target, level, internalformat, w, h, d, border, u.format, u.type, u.data, 0))
     }
     N.texImage3D(target, level, internalformat, w, h, d, border, format, type, pixels == null ? null : pixels, srcOffset | 0)
   }
@@ -819,9 +832,9 @@ export class WebGL2RenderingContext {
     this._ensureCurrent()
     if (isImageSource(pixels)) {
       pixels = frameSource(pixels); if (pixels === null) return
-      const u = prepareImageUpload(this._pixel, pixels, format, type, this._scratch, (m) => this._warn(m))
+      const u = prepareImageUpload(this._pixel, pixels, format, type, this._scratch, (m) => this._warn(m), w | 0, h | 0)
       if (!u) throw new TypeError('texSubImage3D: the image source carries no pixels')
-      return N.texSubImage3D(target, level, xo, yo, zo, w, h, d, u.format, u.type, u.data, 0)
+      return this._sourceUpload(() => N.texSubImage3D(target, level, xo, yo, zo, w, h, d, u.format, u.type, u.data, 0))
     }
     N.texSubImage3D(target, level, xo, yo, zo, w, h, d, format, type, pixels == null ? null : pixels, srcOffset | 0)
   }

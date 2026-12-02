@@ -139,3 +139,50 @@ test('rewriteDrawId: placement after #version / #extension, no-op without gl_Dra
   assert.equal(r3.usesDrawId, false)
   assert.equal(r3.source, '#version 300 es\n#define webgl_ANGLE_multi_draw 1\nvoid main(){}', 'the ANGLE line becomes the macro ANGLE would define, even when gl_DrawID is unused')
 })
+
+// A 4 × 3 RGBA8 source whose every pixel says where it is: (x, y, 0, 255), y counted from the top.
+const GRID_4x3 = () => { const p = new Uint8Array(4 * 3 * 4); for (let y = 0; y < 3; y++) for (let x = 0; x < 4; x++) p.set([x, y, 0, 255], (y * 4 + x) * 4); return { width: 4, height: 3, __rgba: p } }
+const cells = (data, w, h) => { const out = []; for (let i = 0; i < w * h; i++) out.push(`${data[i * 4]},${data[i * 4 + 1]}`); return out.join(' ') }
+
+test('an explicit-size source upload sends the WebGL 2 sub-rectangle at the unpack skips, not the whole source', () => {
+  const { gl, ctx } = host()
+  const img = GRID_4x3()
+  // Wonderland's Texture.updateSubImage at the canvas origin: the whole canvas with the dirty rect's size
+  ctx.texSubImage3D(ctx.TEXTURE_2D_ARRAY, 0, 5, 6, 1, 2, 2, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, img)
+  let c = last(gl, 'texSubImage3D')
+  assert.deepEqual([c[6], c[7]], [2, 2])
+  assert.equal(cells(c[11], 2, 2), '0,0 1,0 0,1 1,1', 'the top-left 2 × 2 of the source, rows at the rect width')
+  // the skips pick where the rect starts, at the source's own width
+  ctx.pixelStorei(ctx.UNPACK_SKIP_PIXELS, 1); ctx.pixelStorei(ctx.UNPACK_SKIP_ROWS, 1)
+  ctx.texSubImage2D(ctx.TEXTURE_2D, 0, 0, 0, 3, 2, ctx.RGBA, ctx.UNSIGNED_BYTE, img)
+  c = last(gl, 'texSubImage2D')
+  assert.deepEqual([c[5], c[6]], [3, 2])
+  assert.equal(cells(c[9], 3, 2), '1,1 2,1 3,1 1,2 2,2 3,2')
+  // and GL does not apply them a second time to the rect it is handed: zeroed around the call, then put back
+  const i = gl.calls.lastIndexOf(c), store = (k) => gl.calls.slice(0, i).filter(x => x[0] === 'pixelStorei' && x[1] === k).at(-1)?.[2]
+  assert.equal(store(ctx.UNPACK_SKIP_PIXELS), 0); assert.equal(store(ctx.UNPACK_SKIP_ROWS), 0)
+  const after = gl.calls.slice(i).filter(x => x[0] === 'pixelStorei')
+  assert.ok(after.some(x => x[1] === ctx.UNPACK_SKIP_PIXELS && x[2] === 1) && after.some(x => x[1] === ctx.UNPACK_SKIP_ROWS && x[2] === 1))
+})
+
+test('UNPACK_FLIP_Y flips the selected sub-rectangle, not the whole source', () => {
+  const { gl, ctx } = host()
+  const img = GRID_4x3()
+  ctx.pixelStorei(ctx.UNPACK_FLIP_Y_WEBGL, true)
+  ctx.texSubImage3D(ctx.TEXTURE_2D_ARRAY, 0, 0, 0, 0, 2, 2, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, img)
+  assert.equal(cells(last(gl, 'texSubImage3D')[11], 2, 2), '0,1 1,1 0,0 1,0', 'rows 0..1 of the source, bottom row first')
+  // the whole-source form still flips the whole source
+  ctx.texSubImage2D(ctx.TEXTURE_2D, 0, 0, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, img)
+  assert.equal(cells(last(gl, 'texSubImage2D')[9], 4, 3).split(' ').slice(0, 4).join(' '), '0,2 1,2 2,2 3,2')
+})
+
+test('a sub-rectangle reaching past the source is zero there; one that matches the source goes by reference', () => {
+  const { gl, ctx } = host()
+  const img = GRID_4x3()
+  ctx.pixelStorei(ctx.UNPACK_SKIP_PIXELS, 3)
+  ctx.texSubImage2D(ctx.TEXTURE_2D, 0, 0, 0, 2, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, img)
+  assert.deepEqual([...last(gl, 'texSubImage2D')[9].subarray(0, 8)], [3, 0, 0, 255, 0, 0, 0, 0])
+  ctx.pixelStorei(ctx.UNPACK_SKIP_PIXELS, 0)
+  ctx.texSubImage2D(ctx.TEXTURE_2D, 0, 0, 0, 4, 3, ctx.RGBA, ctx.UNSIGNED_BYTE, img)
+  assert.equal(last(gl, 'texSubImage2D')[9], img.__rgba)
+})
