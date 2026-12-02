@@ -4,10 +4,10 @@ import { install as installCore } from '../src/dom-lite/index.js'
 import { rejectionHook, EventTarget, PromiseRejectionEvent } from '../src/dom-lite/events.js'
 
 // The page's side of host/js/engine.cpp Rejections: native calls the hook registered through __native.onRejection.
-function page(extra = {}) {
+function page(extra = {}, config) {
   let hook = null, marks = []
   const g = Object.create(null); Object.assign(g, extra)
-  g.__native = fakeNative({ onRejection: (h) => { hook = h }, bootMark: (m) => marks.push(m) }); g.Promise = Promise
+  g.__native = fakeNative({ onRejection: (h) => { hook = h }, bootMark: (m) => marks.push(m), ...(config ? { config } : {}) }); g.Promise = Promise
   installCore(g)
   return { g, hook: () => hook, marks }
 }
@@ -47,9 +47,11 @@ test('rejectionHook on a plain target (the worker global)', () => {
   assert.ok(new PromiseRejectionEvent('x', { cancelable: true }).cancelable)
 })
 
-test('crossOriginIsolated follows SharedArrayBuffer; the first rAF is a boot mark', () => {
-  assert.equal(page().g.crossOriginIsolated, false)
-  const { g, marks } = page({ SharedArrayBuffer })
+// crossOriginIsolated is what a site's COOP/COEP headers would make it: host.json web.crossOriginIsolated, not whether
+// SharedArrayBuffer exists (an engine picks its threaded build from it; a game that never asked for one has none).
+test('crossOriginIsolated follows host.json web.crossOriginIsolated; the first rAF is a boot mark', () => {
+  assert.equal(page({ SharedArrayBuffer }).g.crossOriginIsolated, false)
+  const { g, marks } = page({ SharedArrayBuffer }, { web: { origin: 'https://app.local', crossOriginIsolated: true } })
   assert.equal(g.crossOriginIsolated, true)
   g.requestAnimationFrame(() => {}); g.__hostRunWindowFrame(1); g.requestAnimationFrame(() => {}); g.__hostRunWindowFrame(2)
   assert.deepEqual(marks, ['raf'])

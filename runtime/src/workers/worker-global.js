@@ -19,7 +19,8 @@ g.__native = { loop: { now: n.now, setTimer: n.setTimer, clearTimer: n.clearTime
 Object.assign(g, ev)
 g.self = g; g.window = undefined
 // SharedArrayBuffer, shared WebAssembly.Memory and WebAssembly.Module cross to and from the page (host/js/worker.cpp)
-g.isSecureContext = true; g.crossOriginIsolated = typeof g.SharedArrayBuffer === 'function'
+// crossOriginIsolated as the page has it: host.json web.crossOriginIsolated, what a site's COOP/COEP headers would say.
+g.isSecureContext = true; g.crossOriginIsolated = n.crossOriginIsolated === true
 g.location = { href: n.url, origin: n.origin, protocol: n.origin.split(':')[0] + ':', host: n.origin.replace(/^https?:\/\//, ''), hostname: n.origin.replace(/^https?:\/\//, '').split(':')[0], pathname: '/', search: '', hash: '', toString: () => n.url }
 g.__hostBaseURL = /^(blob|data):/.test(n.url) ? n.origin + '/' : n.url
 g.navigator = { userAgent: n.userAgent, hardwareConcurrency: 4, language: 'en-US', languages: ['en-US'], onLine: true, platform: 'Linux aarch64' }

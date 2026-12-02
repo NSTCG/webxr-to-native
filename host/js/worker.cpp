@@ -355,6 +355,7 @@ void Worker::run() {
     bind::setNum(ctx, n, "workerId", id); clone::install(ctx, n);
     bind::fn(ctx, n, "randomFill", nativeRandomFill);  // crypto, as on the page (js/natives.h)
     bind::setStr(ctx, n, "url", url); bind::setStr(ctx, n, "origin", g_svc->config->at("web").s("origin", "https://app.local")); bind::setStr(ctx, n, "userAgent", "webxr-host worker");
+    bind::setBool(ctx, n, "crossOriginIsolated", g_svc->config->at("web").bo("crossOriginIsolated", false));
     {  // web.remote: the same-origin prefixes fetched from the network, as in the page (fetch/index.js)
       const Json& remote = g_svc->config->at("web").at("remote");
       v8::Local<v8::Array> list = v8::Array::New(iso); uint32_t k = 0;
