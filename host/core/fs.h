@@ -10,4 +10,7 @@ inline std::filesystem::path fsPath(const std::string& utf8) {
   return std::filesystem::u8path(utf8);
 #endif
 }
+// Replaces `path` with `data` durably (core/fs.cpp): "<path>.tmp" written and synced, renamed over `path`, the
+// directory synced (not on Windows). Blocks on the disk: never call it from the frame loop. false: *error says why.
+bool writeFileDurable(const std::string& path, const std::string& data, std::string* error = nullptr);
 }  // namespace host

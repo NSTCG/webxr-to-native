@@ -41,17 +41,17 @@ size_t onHeader(char* p, size_t sz, size_t n, void* ud) {
 }
 }  // namespace
 
-// Redirects are followed here, one hop at a time, rather than by curl: every hop must pass network.allow (and
-// stay on http/https), as the first one did in Http::request. A 303, or a 301/302 answering a POST, goes on as a
-// GET without the body (what HttpURLConnection and browsers do); 307/308 keep the method and body.
+// Redirects are followed here, one hop at a time, rather than by curl: Http::redirect (net/http_common.cpp) checks
+// each hop against network.allow, turns a 303 (or a 301/302 answering a POST) into a GET without the body, and
+// drops Authorization once the chain leaves the first origin.
 HttpResponse Http::perform(JNIEnv*, const HttpRequest& r) {
   HttpResponse out;
-  std::string url = r.url, method = r.method; bool sendBody = !r.body.empty();
+  std::string url = r.url, method = r.method; bool sendBody = !r.body.empty(), dropAuth = false;
   for (int hop = 0; ; ++hop) {
-    out = HttpResponse{};
+    out = HttpResponse{}; out.url = url;
     CURL* c = curl_easy_init(); if (!c) { out.error = "curl_easy_init failed"; return out; }
     curl_slist* hdrs = nullptr;
-    for (auto& h : r.headers) hdrs = curl_slist_append(hdrs, (h.first + ": " + h.second).c_str());
+    for (auto& h : r.headers) if (sendsHeader(h.first, dropAuth)) hdrs = curl_slist_append(hdrs, (h.first + ": " + h.second).c_str());
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
     if (method == "GET") curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
@@ -80,9 +80,7 @@ HttpResponse Http::perform(JNIEnv*, const HttpRequest& r) {
     }
     curl_slist_free_all(hdrs); curl_easy_cleanup(c);
     if (next.empty()) return out;
-    if (hop >= 10) { out.error = "too many redirects"; return out; }
-    if (!allowed(next)) { out = HttpResponse{}; out.error = "redirect blocked by network.allow: " + next; return out; }
-    if (out.status == 303 || ((out.status == 301 || out.status == 302) && method == "POST")) { method = "GET"; sendBody = false; }
+    if (!redirect(hop, r.url, next, out.status, method, sendBody, dropAuth, out)) return out;
     url = next;
   }
 }

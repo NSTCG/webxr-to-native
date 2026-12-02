@@ -1,6 +1,7 @@
 // The platform-neutral half of net/http.h: the network.allow check, the request queue and shutdown. Each host
 // brings its own init/worker/perform (net/http.cpp: JNI HttpURLConnection; mac/http_curl.cpp: libcurl).
 #include "net/http.h"
+#include "core/log.h"
 #include <algorithm>
 #include <cctype>
 
@@ -44,6 +45,28 @@ bool Http::allowed(const std::string& url) const {
     if (e.path == "/" || u.path == e.path || u.path.rfind(base, 0) == 0) return true;
   }
   return false;
+}
+
+bool Http::sameOrigin(const std::string& a, const std::string& b) {
+  UrlParts x = parseUrl(a), y = parseUrl(b);
+  return x.ok && y.ok && x.scheme == y.scheme && x.host == y.host && x.port == y.port;
+}
+
+bool Http::sendsHeader(const std::string& name, bool dropAuth) {
+  if (!dropAuth || name.size() != 13) return true;
+  static const char kAuth[] = "authorization";
+  for (size_t i = 0; i < 13; ++i) if (tolower((unsigned char)name[i]) != kAuth[i]) return true;
+  return false;
+}
+
+bool Http::redirect(int hop, const std::string& first, const std::string& to, int status, std::string& method, bool& sendBody, bool& dropAuth, HttpResponse& out) const {
+  UrlParts u = parseUrl(to);
+  if (hop + 1 > kMaxRedirects) { out = HttpResponse{}; out.error = "too many redirects"; HOST_LOGW("http: more than %d redirects, stopped at %s", kMaxRedirects, to.c_str()); return false; }
+  if (!u.ok || (u.scheme != "http" && u.scheme != "https")) { out = HttpResponse{}; out.error = "redirect to an unsupported URL: " + to; HOST_LOGW("http: %s", out.error.c_str()); return false; }
+  if (!allowed(to)) { out = HttpResponse{}; out.error = "redirect blocked by network.allow: " + to; HOST_LOGW("http: %s", out.error.c_str()); return false; }
+  if (status == 303 ? method != "GET" && method != "HEAD" : (status == 301 || status == 302) && method == "POST") { method = "GET"; sendBody = false; }
+  if (!sameOrigin(first, to)) dropAuth = true;
+  return true;
 }
 
 void Http::request(HttpRequest req, std::function<void(HttpResponse)> cb) {

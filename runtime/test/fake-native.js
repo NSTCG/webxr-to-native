@@ -14,6 +14,7 @@ export function fakeNative(over = {}) {
     net: { fetch: (m, u, h, b, cb) => cb(0, '', [], new ArrayBuffer(0), 'offline') },
     store: (() => { const m = new Map(); return { get: k => m.has(k) ? m.get(k) : null, set: (k, v) => { m.set(k, String(v)); return true }, remove: k => m.delete(k), clear: () => m.clear(), length: () => m.size, key: i => [...m.keys()][i] ?? null } })(),
     clone: (v) => structuredClone(v),
+    randomFill: (v) => { globalThis.crypto.getRandomValues(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) },  // host/core/random.cpp
     log: (l, t) => {}, config: { web: { origin: 'https://app.local', entry: 'assets/index.js' } },
     info: { version: 'test', userAgent: 'webxr-host-test', systemName: 'test', package: 'test', filesDir: '/tmp' },
     gl: {}, img: {}, audio: {}, xr: { supported: () => false }, worker: {},

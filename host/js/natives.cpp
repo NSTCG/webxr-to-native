@@ -4,6 +4,7 @@
 #include "js/engine.h"
 #include "js/dom_input.h"
 #include "js/clone.h"
+#include "core/random.h"
 #include <v8-value-serializer.h>
 #include <memory>
 
@@ -68,8 +69,8 @@ void netFetch(const v8::FunctionCallbackInfo<v8::Value>& a) {
     v8::HandleScope hs(iso); v8::Local<v8::Context> c = cb->ctx.Get(iso); v8::Context::Scope cs(c);
     v8::Local<v8::Array> hdrs = v8::Array::New(iso, (int)r.headers.size());
     for (size_t i = 0; i < r.headers.size(); ++i) { v8::Local<v8::Array> p = v8::Array::New(iso, 2); p->Set(c, 0, bind::str(iso, r.headers[i].first)).Check(); p->Set(c, 1, bind::str(iso, r.headers[i].second)).Check(); hdrs->Set(c, (uint32_t)i, p).Check(); }
-    v8::Local<v8::Value> argv[5] = { v8::Number::New(iso, r.status), bind::str(iso, r.statusText), hdrs, toArrayBuffer(iso, r.body), r.error.empty() ? v8::Local<v8::Value>(v8::Null(iso)) : v8::Local<v8::Value>(bind::str(iso, r.error)) };
-    callFn(iso, cb.get(), 5, argv);
+    v8::Local<v8::Value> argv[6] = { v8::Number::New(iso, r.status), bind::str(iso, r.statusText), hdrs, toArrayBuffer(iso, r.body), r.error.empty() ? v8::Local<v8::Value>(v8::Null(iso)) : v8::Local<v8::Value>(bind::str(iso, r.error)), bind::str(iso, r.url) };
+    callFn(iso, cb.get(), 6, argv);
   });
 }
 
@@ -81,6 +82,19 @@ void storeClear(const v8::FunctionCallbackInfo<v8::Value>&) { g_svc->store->clea
 void storeLength(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set((uint32_t)g_svc->store->size()); }
 void storeKey(const v8::FunctionCallbackInfo<v8::Value>& a) { uint32_t i = bind::u32(a, 0); if (i >= g_svc->store->size()) { a.GetReturnValue().SetNull(); return; } a.GetReturnValue().Set(bind::str(a.GetIsolate(), g_svc->store->key(i))); }
 
+}  // namespace
+
+// crypto.getRandomValues' fill (runtime/src/dom-lite/crypto.js checks the WebCrypto rules first: an integer typed
+// array of at most 65536 bytes): the OS CSPRNG straight into the view's backing store, no copy.
+void nativeRandomFill(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  v8::Isolate* iso = a.GetIsolate();
+  if (a.Length() < 1 || !a[0]->IsArrayBufferView()) return bind::throwType(iso, "randomFill(view)");
+  bind::Bytes b = bind::bytes(a[0]);
+  if (b.len > 65536) return bind::throwType(iso, "randomFill: more than 65536 bytes");
+  if (b.len && !secureRandom(b.data, b.len)) return bind::throwError(iso, "randomFill: the OS random source failed");
+}
+
+namespace {
 void nativeLog(const v8::FunctionCallbackInfo<v8::Value>& a) {
   int level = bind::i32(a, 0); std::string s = bind::string(a, 1);
   JS_LOG(level >= 3 ? ANDROID_LOG_ERROR : level == 2 ? ANDROID_LOG_WARN : level == 1 ? ANDROID_LOG_INFO : ANDROID_LOG_DEBUG, "%s", s.c_str());
@@ -108,7 +122,7 @@ v8::Local<v8::Object> installNativeCore(v8::Local<v8::Context> ctx, HostServices
   v8::Local<v8::Object> net = bind::obj(ctx, n, "net"); bind::fn(ctx, net, "fetch", netFetch);
   v8::Local<v8::Object> store = bind::obj(ctx, n, "store");
   bind::fn(ctx, store, "get", storeGet); bind::fn(ctx, store, "set", storeSet); bind::fn(ctx, store, "remove", storeRemove); bind::fn(ctx, store, "clear", storeClear); bind::fn(ctx, store, "length", storeLength); bind::fn(ctx, store, "key", storeKey);
-  bind::fn(ctx, n, "log", nativeLog); clone::install(ctx, n);
+  bind::fn(ctx, n, "randomFill", nativeRandomFill); bind::fn(ctx, n, "log", nativeLog); clone::install(ctx, n);
   bind::set(ctx, n, "config", jsonToV8(iso, ctx, *svc.config));
   v8::Local<v8::Object> info = bind::obj(ctx, n, "info");
   bind::setStr(ctx, info, "version", "0.1.0"); bind::setStr(ctx, info, "systemName", svc.systemName); bind::setStr(ctx, info, "package", svc.packageName); bind::setStr(ctx, info, "filesDir", svc.filesDir);

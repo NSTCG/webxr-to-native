@@ -12,6 +12,7 @@ import { install as installIntl } from '../intl/index.js'
 import { install as installStorage } from '../storage/index.js'
 import { install as installWorkers } from './index.js'
 import { makePorts } from './ports.js'
+import { installCrypto } from '../dom-lite/crypto.js'
 const g = globalThis; const n = g.__native
 // A minimal shim of the loop/assets/net/store/log/config/info surface the shared fetch module expects.
 g.__native = { loop: { now: n.now, setTimer: n.setTimer, clearTimer: n.clearTimer, postTask: (cb) => n.setTimer(0, false, cb), onFrame() {}, exit: n.close }, assets: { read: n.assetRead, readText: (p) => { const b = n.assetRead(p); return b == null ? null : new TextDecoder().decode(new Uint8Array(b)) }, exists: (p) => n.assetRead(p) != null, mime: n.assetMime }, net: { fetch: n.fetch }, store: null, storage: n.storage, clone: n.clone ?? ((v) => v), log: n.log, config: { web: { origin: n.origin, remote: n.remote ?? [] } }, info: { userAgent: n.userAgent }, worker: n.worker, blobHooks: n.blobHooks, _raw: n }
@@ -28,7 +29,7 @@ g.queueMicrotask = (cb) => Promise.resolve().then(cb)
 g.performance = { now: () => n.now(), timeOrigin: Date.now() - n.now(), mark() {}, measure() {}, getEntriesByName: () => [], getEntriesByType: () => [] }
 // The host's clone (V8's serializer, Blobs and Files included: host/js/clone.h), as in the page.
 g.structuredClone = n.clone ? (v) => n.clone(v) : (v) => JSON.parse(JSON.stringify(v))
-g.crypto = g.crypto ?? { getRandomValues: (a) => { for (let i = 0; i < a.length; i++) a[i] = (Math.random() * 256) | 0; return a }, randomUUID: () => Math.random().toString(16).slice(2) }
+installCrypto(g, n)  // the OS CSPRNG, as on the page (dom-lite/crypto.js)
 g.atob = atob; g.btoa = btoa; g.DOMException = DOMException; installAbort(g)
 installWasm(g, n)  // before fetch, as in the page
 installFetch(g)

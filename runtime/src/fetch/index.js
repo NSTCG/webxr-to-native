@@ -211,9 +211,11 @@ export function installFetch(g) {
         return resolve(new Response(req.method === 'HEAD' ? null : bytes, { status: 200, statusText: 'OK', url, headers: { 'content-type': n.assets.mime(path), 'content-length': String(bytes.byteLength), 'cache-control': 'max-age=31536000' } }))
       }
       const headers = [...req.headers.entries()]
-      const send = (body) => n.net.fetch(req.method, url, headers, body, (status, statusText, hdrs, bodyBuf, error) => {
+      // finalUrl: the URL that answered once the host followed any redirects (each hop checked against network.allow).
+      const send = (body) => n.net.fetch(req.method, url, headers, body, (status, statusText, hdrs, bodyBuf, error, finalUrl) => {
         if (error) { n.log(2, `fetch failed ${url}: ${error}`); return reject(new TypeError(`Failed to fetch: ${error}`)) }
-        const r = new Response(status === 204 || status === 304 || req.method === 'HEAD' ? null : bodyBuf, { status, statusText, headers: hdrs, url }); r.type = originOf(url) === origin ? 'basic' : 'cors'; resolve(r)
+        const at = finalUrl || url
+        const r = new Response(status === 204 || status === 304 || req.method === 'HEAD' ? null : bodyBuf, { status, statusText, headers: hdrs, url: at }); r.type = originOf(at) === origin ? 'basic' : 'cors'; r.redirected = at !== url; resolve(r)
       })
       if (req._body || req._stream) req._bytes().then(b => send(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)), reject); else send(null)
     })

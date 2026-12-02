@@ -34,6 +34,9 @@ struct HostServices {
 
 // Creates __native with loop/assets/net/store/clone/log/config/info and returns it.
 v8::Local<v8::Object> installNativeCore(v8::Local<v8::Context> ctx, HostServices& svc);
+// __native.randomFill (crypto.getRandomValues over the OS CSPRNG, core/random.h): the page's, also bound on every
+// worker's __native (js/worker.cpp). __native.clone is js/clone.h's.
+void nativeRandomFill(const v8::FunctionCallbackInfo<v8::Value>& a);
 // The frame callback registered by the prelude (if any); Host calls these per frame.
 void nativeFlatFrame(v8::Isolate* iso, v8::Local<v8::Context> ctx, double timeMs);
 
