@@ -1,6 +1,6 @@
 // webxr/index.js — WebXR through IWER's host mode (`iwer/lib/host.js`, the `iwer/host` entry of Meta's Immersive Web Emulation Runtime, MIT).
 // IWER is the WebXR implementation: XRSystem, XRSession, spaces, poses, input sources, layers, events. This file
-// is the host side of its contract (iwer/lib/host/types.d.ts): it drives `device.runHostFrame` from
+// is the host side of its contract (IWER 2.9, iwer/lib/host/types.d.ts): it drives `device.runHostFrame` from
 // `__native.xr.onFrame`, writes the native input record into IWER's host input (input.js), creates the swapchain
 // through `__native.xr.begin` when the first layer asks (XRHostBackend.beginSwapchain), feeds plane and mesh
 // detection from the native scene (scene.js) and turns native events into host events.
@@ -51,6 +51,8 @@ export function install(g) {
   const config = () => (native && native.config && native.config.xr) || {}
   const supported = () => { try { return !!(nx && typeof nx.supported === 'function' && nx.supported()) } catch (e) { return false } }
   const caps = () => { try { return (nx && typeof nx.caps === 'function' && nx.caps()) || {} } catch (e) { return {} } }
+  // The active session enabled `feature` (IWER's session state).
+  const sessionHas = (feature) => active !== null && active[P_SESSION].enabledFeatures.includes(feature)
   const DOMException = g.DOMException || globalThis.DOMException
   if (typeof globalThis.DOMPointReadOnly !== 'function') globalThis.DOMPointReadOnly = g.DOMPointReadOnly || DOMPointReadOnlyShim
   if (typeof g.DOMPointReadOnly !== 'function') g.DOMPointReadOnly = globalThis.DOMPointReadOnly
@@ -289,6 +291,7 @@ export function install(g) {
 
   function started(session) {
     active = session
+    input.handTracking = sessionHas('hand-tracking')
     depthNear = NaN; depthFar = NaN
     if (anchors) anchors.start(session)
     // Opened while the runtime's session is READY or SYNCHRONIZED, the session starts hidden: those frames carry no

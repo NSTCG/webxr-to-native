@@ -44,7 +44,7 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   - WebGL's own rules are kept: `UNPACK_FLIP_Y_WEBGL` and premultiplication, std140 uniform blocks, the implicit
     clear of the drawing buffer.
   - On the Quest the GL calls are recorded into a ring and run on a GL thread, as a browser's GPU process does.
-- **WebXR** through [IWER](https://github.com/meta-quest/immersive-web-emulation-runtime) 2.8 in host mode:
+- **WebXR** through [IWER](https://github.com/meta-quest/immersive-web-emulation-runtime) 2.9 in host mode:
   - **Sessions:** `immersive-vr`, and `immersive-ar` with passthrough (the passthrough layer extension, or the
     runtime's alpha-blend environment mode where there is none, as on the Steam Frame). `offerSession` is supported.
   - **Spaces:** `local`, `local-floor` and `bounded-floor` reference spaces; `xr.baseSpace: "local-floor"` makes

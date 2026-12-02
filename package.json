@@ -23,6 +23,6 @@
     "esbuild": "^0.24.0"
   },
   "dependencies": {
-    "iwer": "2.8.0"
+    "iwer": "2.9.2"
   }
 }

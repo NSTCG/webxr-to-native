@@ -33,6 +33,10 @@ export class InputBridge {
     this.states = [hostInput.left, hostInput.right]
     this.held = [[false, false], [false, false]]  // per hand: trigger, squeeze pressed (the hysteresis)
     this.flipAim = [true, true]  // per hand: the aim's +X is opposite the grip's (rollAim), as last seen
+    // The session enabled 'hand-tracking': a tracked hand is an XRHand source. Without it the hand is still a
+    // pointer (XRHostInputMode.HandPointer: the hand profiles and gamepad, aim ray, palm grip, no joints), as Quest
+    // Browser lists it; IWER drops a Hand-mode source in such a session.
+    this.handTracking = true
   }
 
   write(rec) {
@@ -86,7 +90,7 @@ export class InputBridge {
     }
     held[0] = false; held[1] = false
     if (rec[b + I.HAND_TRACKED] > 0.5) {
-      st.mode = XRHostInputMode.Hand
+      st.mode = this.handTracking ? XRHostInputMode.Hand : XRHostInputMode.HandPointer
       // a tracked hand's grip is its palm in the record already; the palm joint (OpenXR joint 0) stands in when not
       pose7(st.grip, rec, b + I.GRIP_POS)
       st.gripValid = rec[b + I.GRIP_VALID] > 0.5

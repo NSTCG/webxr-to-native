@@ -34,7 +34,7 @@ the matching texts from `licenses/` in a `LICENSES/` folder.
 
 | Component | Version | Licence (SPDX) | Comes from | In |
 |---|---|---|---|---|
-| [IWER](https://github.com/meta-quest/immersive-web-emulation-runtime) (the WebXR implementation, host mode) | 2.8.0 | MIT | npm `iwer`, bundled into `host-runtime.js` | all |
+| [IWER](https://github.com/meta-quest/immersive-web-emulation-runtime) (the WebXR implementation, host mode) | 2.9.2 | MIT | npm `iwer`, bundled into `host-runtime.js` | all |
 | [gl-matrix](https://github.com/toji/gl-matrix) | 3.4.4 | MIT | npm, via IWER | all |
 | [V8](https://v8.dev) | Android 14.9.207.39 (NativeScript's build); macOS/Linux Homebrew 15.6; Windows NuGet 13.0.245.25; iOS/visionOS 15.6.75.19 from source, or npm `v8-ios` 11.110.1 | BSD-3-Clause, with fdlibm and Strongtalk notices | `tools/setup*.sh` | all |
 | Code built into V8: Abseil, Dragonbox, fast_float, FP16, Highway, inspector_protocol, LLVM libc, PartitionAlloc, rapidhash, simdutf, SipHash, UTF-8 decoder, zlib | as pinned by V8 | Apache-2.0, BSL-1.0, MIT, BSD-3-Clause, BSD-2-Clause, CC0-1.0, Zlib | inside V8 | all |
