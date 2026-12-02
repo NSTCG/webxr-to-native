@@ -44,11 +44,26 @@ if (cfg.media?.camera === true && phone) console.warn('pack: camera capture (hos
 const sharedSpaces = cfg.xr?.sharedSpaces === true && !phone
 // navigator.horizon (the Meta Platform SDK): a Quest APK whose host.json names its app (app.metaAppId) carries the
 // SDK's loader, Maven Central's libovrplatformloader.so (tools/setup.sh), which the host opens at run time.
-const metaPlatform = !phone && app.metaAppId != null && String(app.metaAppId) !== ''
+// A string of digits: a JSON number past 2^53 is rounded by every parser on the way, and Platform init then fails.
+if (app.metaAppId != null && (typeof app.metaAppId !== 'string' || !/^[0-9]+$/.test(app.metaAppId))) { console.error(`app.metaAppId must be a string of digits ("${app.metaAppId}"), as the Developer Dashboard shows it`); process.exit(2) }
+const metaPlatform = !phone && app.metaAppId != null
 const metaLoader = join(root, 'third_party/ovr_platform_android/lib/arm64-v8a/libovrplatformloader.so')
 // app.cloudBackup: Android Auto Backup of the app's files (localStorage, IndexedDB, the game's saves), which Meta
 // Cloud Backup syncs between a person's headsets. Off by default: a store build opts in.
 const cloudBackup = app.cloudBackup === true && !phone
+// What a backup holds (written for every Android build, the manifest names it): localStorage and the origin's IndexedDB
+// databases (host/storage: storage/<origin dir>/idb/), nothing else. The Cache API store re-downloads, and a game that
+// precaches its assets would otherwise go over the backup quota (100 MB on Meta's Cloud Backup), and then no backup
+// is made at all. Spatial anchors (xr-anchors.txt) and the code cache belong to one headset.
+function writeBackupRules() {
+  let origin = String(cfg.web?.origin ?? 'https://app.local').replace(/\/+$/, '')
+  for (const p of ['https://', 'http://']) if (origin.startsWith(p)) { origin = p.slice(0, -3) + '_' + origin.slice(p.length); break }
+  const dir = origin.replace(/[^A-Za-z0-9._-]/g, '_') || 'default'  // host/storage/storage_bind.cpp originDirName
+  const rules = `    <include domain="file" path="localStorage.json"/>\n    <include domain="file" path="storage/${dir}/idb/"/>\n`
+  const xml = join(root, 'android/app/build/host-res/xml'); mkdirSync(xml, { recursive: true })
+  writeFileSync(join(xml, 'host_backup_rules.xml'), `<?xml version="1.0" encoding="utf-8"?>\n<!-- Android 11 and lower. Written by tools/pack.mjs. -->\n<full-backup-content>\n${rules}</full-backup-content>\n`)
+  writeFileSync(join(xml, 'host_data_extraction_rules.xml'), `<?xml version="1.0" encoding="utf-8"?>\n<!-- Android 12 and later. Written by tools/pack.mjs. -->\n<data-extraction-rules>\n  <cloud-backup>\n${rules.replace(/^    /gm, '      ')}  </cloud-backup>\n  <device-transfer>\n${rules.replace(/^    /gm, '      ')}  </device-transfer>\n</data-extraction-rules>\n`)
+}
 // Intl (WP-24): js.intl links V8 with ICU (third_party/v8-intl) in place of the stock Android V8, which has none.
 const intl = opt('--stage') ? cfg.js?.intl === true : ensureV8Intl(cfg)
 // Video elements: VP9/VP8 through libvpx (host.json video.elements); native decoding and <video> playback. The APK
@@ -212,6 +227,7 @@ if (cfg.steam?.lib) {
 }
 
 // 3. gradle
+writeBackupRules()
 const task = release ? 'assembleRelease' : 'assembleDebug'
 const versionCode = app.versionCode ?? Math.floor(Date.now() / 60000) % 2000000000
 const gradleArgs = [task, `-Phost.package=${pkg}`, `-Phost.appName=${name}`, `-Phost.versionCode=${versionCode}`, `-Phost.versionName=${appVersion(cfg, cfgPath)}`, `-Phost.osSplash=${osSplash}`, `-Phost.formFactor=${phone ? 'phone' : 'quest'}`, `-Phost.orientation=${orientation}`, `-Phost.webrtc=${webrtc}`, `-Phost.canvasText=${canvasText}`, `-Phost.svg=${svg}`, `-Phost.microphone=${microphone}`, `-Phost.camera=${camera}`, `-Phost.sharedSpaces=${sharedSpaces}`, `-Phost.intl=${intl}`, `-Phost.storage=${storage}`, `-Phost.video=${video}`, `-Phost.metaPlatform=${metaPlatform}`, `-Phost.cloudBackup=${cloudBackup}`, '--console=plain', '-q']

@@ -150,7 +150,7 @@ void settle(v8::Isolate* iso, v8::Local<v8::Context> ctx, Pending& p, ovrMessage
 void installPlatform(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostServices& svc) {
   g_svc = &svc;
   const Json& id = svc.config->at("app").at("metaAppId");
-  if (svc.formFactor == "phone" || (id.type != Json::String && id.type != Json::Number)) { HOST_LOGI("no app.metaAppId: navigator.horizon absent"); return; }
+  if (svc.formFactor == "phone" || id.type != Json::String || id.str.empty()) { HOST_LOGI("no app.metaAppId (a string): navigator.horizon absent"); return; }
   if (!ovr::load()) { HOST_LOGW("Meta Platform SDK loader missing from the APK: navigator.horizon absent"); return; }
   v8::Local<v8::Object> p = bind::obj(ctx, native, "platform");
   bind::fn(ctx, p, "init", pInit); bind::fn(ctx, p, "entitled", pEntitled); bind::fn(ctx, p, "user", pUser); bind::fn(ctx, p, "ageCategory", pAge);

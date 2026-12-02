@@ -363,7 +363,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `app.splash` | | an image the Quest shows instead of its loading void until the first frame |
 | `app.version` | the game's `package.json` version | the version name |
 | `app.orientation` | `landscape` | phones: `landscape`, `portrait` or `any` |
-| `app.metaAppId` | | the app's id in Meta's Developer Dashboard: `navigator.horizon` (the Platform SDK's loader goes into the APK) |
+| `app.metaAppId` | | the app's id in Meta's Developer Dashboard, as a string of digits (`"1234…"`: a JSON number that long loses digits): `navigator.horizon` (the Platform SDK's loader goes into the APK) |
 | `app.cloudBackup` | `false` | Android Auto Backup of the app's files (`localStorage`, IndexedDB, saves), which Meta Cloud Backup syncs |
 | `web.dist` | | the built web app |
 | `web.entry` | from `index.html` | the module the page starts from, for an `index.html` that loads it from a classic `<script src>` (the host does not run those) |
