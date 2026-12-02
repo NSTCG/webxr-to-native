@@ -47,7 +47,7 @@ std::string resultJson(v8::Isolate* iso, v8::Local<v8::Context> ctx, v8::Local<v
 std::string errorJson(const std::string& e) { return "{\"error\":" + jsonStr(e) + "}"; }
 
 void settle(const v8::FunctionCallbackInfo<v8::Value>& a, bool fulfilled) {
-  auto it = g_pending.find(a.Data().As<v8::Number>()->Value()); if (it == g_pending.end()) return;
+  auto it = g_pending.find(host::callbackData(a).As<v8::Number>()->Value()); if (it == g_pending.end()) return;
   std::shared_ptr<PendingEval> p = it->second; g_pending.erase(it); p->loop->clearTimer(p->timer);
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Value> v = a.Length() ? a[0] : v8::Local<v8::Value>(v8::Undefined(iso));
   std::string text = fulfilled ? resultJson(iso, iso->GetCurrentContext(), v) : errorJson(Engine::toStdString(iso, v));

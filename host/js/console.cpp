@@ -76,7 +76,7 @@ void toV8Console(ConsoleState& st, int m, const v8::FunctionCallbackInfo<v8::Val
 
 void consoleCall(const v8::FunctionCallbackInfo<v8::Value>& a) {
   ConsoleState* stp = t_console.get(); if (!stp) return;
-  ConsoleState& st = *stp; int m = a.Data().As<v8::Int32>()->Value(); const Method& d = kMethods[m];
+  ConsoleState& st = *stp; int m = host::callbackData(a).As<v8::Int32>()->Value(); const Method& d = kMethods[m];
   switch (d.kind) {
     case kLog: emit(st, d.level, fmtArgs(a)); break;
     case kAssert: if (!bind::boolean(a, 0)) emit(st, d.level, "Assertion failed" + std::string(a.Length() > 1 ? ": " + fmtArgs(a, 1) : "")); break;
