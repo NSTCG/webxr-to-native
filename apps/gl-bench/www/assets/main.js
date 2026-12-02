@@ -12,6 +12,8 @@
 // screen shows them below the call bars (orange = indirect, grey = loop; 50 us = full width). host-loop.json turns the
 // indirect path off (host.json gl.multiDrawIndirect false: the old uniform loop, both case sets then loop);
 // host-subdata.json uploads commands with glBufferSubData instead of the persistent map.
+// The bindBuffer / bindVertexArray / useProgram cases re-bind what is bound: the JS state cache (WP-28c) drops those, so
+// they measure the cache; host-nocache.json (host.json gl.stateCache false) measures the call down to the native.
 const log = (m) => console.log('gl-bench ' + m)
 const canvas = document.getElementById('c') || document.createElement('canvas')
 const gl = canvas.getContext('webgl2')

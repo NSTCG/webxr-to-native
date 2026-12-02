@@ -251,9 +251,13 @@ static void f_colorMask(const Args& a) {
   glColorMask(p0, p1, p2, p3);
 }
 #if HOST_FAST_API
-static void ff_colorMask(v8::Local<v8::Object>, bool p0, bool p1, bool p2, bool p3) {
+static void ff_colorMask(v8::Local<v8::Object>, bool d0, bool d1, bool d2, bool d3) {
+  const GLboolean p0 = d0 ? GL_TRUE : GL_FALSE;
+  const GLboolean p1 = d1 ? GL_TRUE : GL_FALSE;
+  const GLboolean p2 = d2 ? GL_TRUE : GL_FALSE;
+  const GLboolean p3 = d3 ? GL_TRUE : GL_FALSE;
   if (glq::active() && !glq::onGLThread()) { glq::put(79u, (uint32_t)(p0 ? 1u : 0u), (uint32_t)(p1 ? 1u : 0u), (uint32_t)(p2 ? 1u : 0u), (uint32_t)(p3 ? 1u : 0u)); return; }
-  glColorMask((GLboolean)(p0 ? GL_TRUE : GL_FALSE), (GLboolean)(p1 ? GL_TRUE : GL_FALSE), (GLboolean)(p2 ? GL_TRUE : GL_FALSE), (GLboolean)(p3 ? GL_TRUE : GL_FALSE));
+  glColorMask(p0, p1, p2, p3);
 }
 static const v8::CFunction cf_colorMask = v8::CFunction::Make(ff_colorMask);
 #endif
@@ -418,9 +422,10 @@ static void f_depthMask(const Args& a) {
   glDepthMask(p0);
 }
 #if HOST_FAST_API
-static void ff_depthMask(v8::Local<v8::Object>, bool p0) {
+static void ff_depthMask(v8::Local<v8::Object>, bool d0) {
+  const GLboolean p0 = d0 ? GL_TRUE : GL_FALSE;
   if (glq::active() && !glq::onGLThread()) { glq::put(91u, (uint32_t)(p0 ? 1u : 0u)); return; }
-  glDepthMask((GLboolean)(p0 ? GL_TRUE : GL_FALSE));
+  glDepthMask(p0);
 }
 static const v8::CFunction cf_depthMask = v8::CFunction::Make(ff_depthMask);
 #endif
@@ -506,10 +511,11 @@ static void f_drawElements(const Args& a) {
   glDrawElements(p0, p1, p2, (const void*)(intptr_t)p3);
 }
 #if HOST_FAST_API
-static void ff_drawElements(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, double p3) {
-  if (glq::active() && !glq::onGLThread() && wgl::toI64(p3) >= 0 && wgl::toI64(p3) <= 0x7fffffff) { glq::put(97u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)wgl::toI64(p3)); return; }
+static void ff_drawElements(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, double d3) {
+  const int64_t p3 = wgl::toI64(d3);
+  if (glq::active() && !glq::onGLThread() && p3 >= 0 && p3 <= 0x7fffffff) { glq::put(97u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3); return; }
   ++wgl::drawCalls;
-  glDrawElements(p0, p1, p2, (const void*)(intptr_t)wgl::toI64(p3));
+  glDrawElements(p0, p1, p2, (const void*)(intptr_t)p3);
 }
 static const v8::CFunction cf_drawElements = v8::CFunction::Make(ff_drawElements);
 #endif
@@ -641,7 +647,7 @@ static void f_getError(const Args& a) {
 }
 #if HOST_FAST_API
 static uint32_t ff_getError(v8::Local<v8::Object>) {
-  return (uint32_t)wgl::takeError();
+  return wgl::takeError();
 }
 static const v8::CFunction cf_getError = v8::CFunction::Make(ff_getError);
 #endif
@@ -845,9 +851,10 @@ static void f_sampleCoverage(const Args& a) {
   glSampleCoverage(p0, p1);
 }
 #if HOST_FAST_API
-static void ff_sampleCoverage(v8::Local<v8::Object>, float p0, bool p1) {
+static void ff_sampleCoverage(v8::Local<v8::Object>, float p0, bool d1) {
+  const GLboolean p1 = d1 ? GL_TRUE : GL_FALSE;
   if (glq::active() && !glq::onGLThread()) { glq::put(111u, p0, (uint32_t)(p1 ? 1u : 0u)); return; }
-  glSampleCoverage(p0, (GLboolean)(p1 ? GL_TRUE : GL_FALSE));
+  glSampleCoverage(p0, p1);
 }
 static const v8::CFunction cf_sampleCoverage = v8::CFunction::Make(ff_sampleCoverage);
 #endif
@@ -1123,10 +1130,14 @@ static void f_uniform1fv(const Args& a) {
   glUniform1fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 1)), (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform1fv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 1, e, n)) { o.fallback = true; return; }
-  glUniform1fv(p0, (GLsizei)(n / 1), (const GLfloat*)e);
+static void ff_uniform1fv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 1)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 129u; d[1] = (uint32_t)p0; d[2] = n / 1; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform1fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 1)), (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniform1fv = v8::CFunction::Make(ff_uniform1fv);
 #endif
@@ -1143,10 +1154,14 @@ static void f_uniform2fv(const Args& a) {
   glUniform2fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 2)), (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform2fv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 2, e, n)) { o.fallback = true; return; }
-  glUniform2fv(p0, (GLsizei)(n / 2), (const GLfloat*)e);
+static void ff_uniform2fv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 2)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 130u; d[1] = (uint32_t)p0; d[2] = n / 2; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform2fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 2)), (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniform2fv = v8::CFunction::Make(ff_uniform2fv);
 #endif
@@ -1163,10 +1178,14 @@ static void f_uniform3fv(const Args& a) {
   glUniform3fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 3)), (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform3fv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 3, e, n)) { o.fallback = true; return; }
-  glUniform3fv(p0, (GLsizei)(n / 3), (const GLfloat*)e);
+static void ff_uniform3fv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 3)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 131u; d[1] = (uint32_t)p0; d[2] = n / 3; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform3fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 3)), (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniform3fv = v8::CFunction::Make(ff_uniform3fv);
 #endif
@@ -1183,10 +1202,14 @@ static void f_uniform4fv(const Args& a) {
   glUniform4fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 4)), (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform4fv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 4, e, n)) { o.fallback = true; return; }
-  glUniform4fv(p0, (GLsizei)(n / 4), (const GLfloat*)e);
+static void ff_uniform4fv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 4)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 132u; d[1] = (uint32_t)p0; d[2] = n / 4; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform4fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 4)), (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniform4fv = v8::CFunction::Make(ff_uniform4fv);
 #endif
@@ -1203,10 +1226,14 @@ static void f_uniform1iv(const Args& a) {
   glUniform1iv(p0, (GLsizei)(v.len / (sizeof(GLint) * 1)), (const GLint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform1iv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<int32_t>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  int32_t* e; size_t n; if (!wgl::fastSpan(d, off, len, 1, e, n)) { o.fallback = true; return; }
-  glUniform1iv(p0, (GLsizei)(n / 1), (const GLint*)e);
+static void ff_uniform1iv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Int32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLint) * 1)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 133u; d[1] = (uint32_t)p0; d[2] = n / 1; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform1iv(p0, (GLsizei)(v.len / (sizeof(GLint) * 1)), (const GLint*)v.data);
 }
 static const v8::CFunction cf_uniform1iv = v8::CFunction::Make(ff_uniform1iv);
 #endif
@@ -1223,10 +1250,14 @@ static void f_uniform2iv(const Args& a) {
   glUniform2iv(p0, (GLsizei)(v.len / (sizeof(GLint) * 2)), (const GLint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform2iv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<int32_t>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  int32_t* e; size_t n; if (!wgl::fastSpan(d, off, len, 2, e, n)) { o.fallback = true; return; }
-  glUniform2iv(p0, (GLsizei)(n / 2), (const GLint*)e);
+static void ff_uniform2iv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Int32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLint) * 2)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 134u; d[1] = (uint32_t)p0; d[2] = n / 2; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform2iv(p0, (GLsizei)(v.len / (sizeof(GLint) * 2)), (const GLint*)v.data);
 }
 static const v8::CFunction cf_uniform2iv = v8::CFunction::Make(ff_uniform2iv);
 #endif
@@ -1243,10 +1274,14 @@ static void f_uniform3iv(const Args& a) {
   glUniform3iv(p0, (GLsizei)(v.len / (sizeof(GLint) * 3)), (const GLint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform3iv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<int32_t>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  int32_t* e; size_t n; if (!wgl::fastSpan(d, off, len, 3, e, n)) { o.fallback = true; return; }
-  glUniform3iv(p0, (GLsizei)(n / 3), (const GLint*)e);
+static void ff_uniform3iv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Int32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLint) * 3)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 135u; d[1] = (uint32_t)p0; d[2] = n / 3; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform3iv(p0, (GLsizei)(v.len / (sizeof(GLint) * 3)), (const GLint*)v.data);
 }
 static const v8::CFunction cf_uniform3iv = v8::CFunction::Make(ff_uniform3iv);
 #endif
@@ -1263,10 +1298,14 @@ static void f_uniform4iv(const Args& a) {
   glUniform4iv(p0, (GLsizei)(v.len / (sizeof(GLint) * 4)), (const GLint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform4iv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<int32_t>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  int32_t* e; size_t n; if (!wgl::fastSpan(d, off, len, 4, e, n)) { o.fallback = true; return; }
-  glUniform4iv(p0, (GLsizei)(n / 4), (const GLint*)e);
+static void ff_uniform4iv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Int32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLint) * 4)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 136u; d[1] = (uint32_t)p0; d[2] = n / 4; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform4iv(p0, (GLsizei)(v.len / (sizeof(GLint) * 4)), (const GLint*)v.data);
 }
 static const v8::CFunction cf_uniform4iv = v8::CFunction::Make(ff_uniform4iv);
 #endif
@@ -1284,10 +1323,15 @@ static void f_uniformMatrix2fv(const Args& a) {
   glUniformMatrix2fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 4)), t, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniformMatrix2fv(v8::Local<v8::Object>, int32_t p0, bool t, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 4, e, n)) { o.fallback = true; return; }
-  glUniformMatrix2fv(p0, (GLsizei)(n / 4), t ? GL_TRUE : GL_FALSE, e);
+static void ff_uniformMatrix2fv(v8::Local<v8::Object>, int32_t p0, bool tb, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  const GLboolean t = tb ? GL_TRUE : GL_FALSE;
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 4)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 4 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 137u; d[1] = (uint32_t)p0; d[2] = t ? 1u : 0u; d[3] = n / 4; memcpy(d + 4, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniformMatrix2fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 4)), t, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniformMatrix2fv = v8::CFunction::Make(ff_uniformMatrix2fv);
 #endif
@@ -1305,10 +1349,15 @@ static void f_uniformMatrix3fv(const Args& a) {
   glUniformMatrix3fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 9)), t, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniformMatrix3fv(v8::Local<v8::Object>, int32_t p0, bool t, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 9, e, n)) { o.fallback = true; return; }
-  glUniformMatrix3fv(p0, (GLsizei)(n / 9), t ? GL_TRUE : GL_FALSE, e);
+static void ff_uniformMatrix3fv(v8::Local<v8::Object>, int32_t p0, bool tb, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  const GLboolean t = tb ? GL_TRUE : GL_FALSE;
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 9)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 4 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 138u; d[1] = (uint32_t)p0; d[2] = t ? 1u : 0u; d[3] = n / 9; memcpy(d + 4, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniformMatrix3fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 9)), t, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniformMatrix3fv = v8::CFunction::Make(ff_uniformMatrix3fv);
 #endif
@@ -1326,10 +1375,15 @@ static void f_uniformMatrix4fv(const Args& a) {
   glUniformMatrix4fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 16)), t, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniformMatrix4fv(v8::Local<v8::Object>, int32_t p0, bool t, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 16, e, n)) { o.fallback = true; return; }
-  glUniformMatrix4fv(p0, (GLsizei)(n / 16), t ? GL_TRUE : GL_FALSE, e);
+static void ff_uniformMatrix4fv(v8::Local<v8::Object>, int32_t p0, bool tb, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  const GLboolean t = tb ? GL_TRUE : GL_FALSE;
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 16)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 4 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 139u; d[1] = (uint32_t)p0; d[2] = t ? 1u : 0u; d[3] = n / 16; memcpy(d + 4, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniformMatrix4fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 16)), t, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniformMatrix4fv = v8::CFunction::Make(ff_uniformMatrix4fv);
 #endif
@@ -1433,10 +1487,13 @@ static void f_vertexAttrib1fv(const Args& a) {
   glVertexAttrib1fv(p0, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_vertexAttrib1fv(v8::Local<v8::Object>, uint32_t p0, const v8::FastApiTypedArray<float>& d, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; if (d.length() < 1 || !d.getStorageIfAligned(&e)) { o.fallback = true; return; }
-  glVertexAttrib1fv(p0, (const GLfloat*)e);
+static void ff_vertexAttrib1fv(v8::Local<v8::Object>, uint32_t p0, v8::Local<v8::Value> arr, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return;
+  if (v.len < sizeof(GLfloat) * 1) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t pos = glq::reserve(3); uint32_t* d = glq::data() + pos; d[0] = 146u; d[1] = p0; memcpy(d + 2, v.data, 1 * 4); glq::commit(pos + 3); return;
+  }
+  glVertexAttrib1fv(p0, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_vertexAttrib1fv = v8::CFunction::Make(ff_vertexAttrib1fv);
 #endif
@@ -1452,10 +1509,13 @@ static void f_vertexAttrib2fv(const Args& a) {
   glVertexAttrib2fv(p0, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_vertexAttrib2fv(v8::Local<v8::Object>, uint32_t p0, const v8::FastApiTypedArray<float>& d, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; if (d.length() < 2 || !d.getStorageIfAligned(&e)) { o.fallback = true; return; }
-  glVertexAttrib2fv(p0, (const GLfloat*)e);
+static void ff_vertexAttrib2fv(v8::Local<v8::Object>, uint32_t p0, v8::Local<v8::Value> arr, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return;
+  if (v.len < sizeof(GLfloat) * 2) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t pos = glq::reserve(4); uint32_t* d = glq::data() + pos; d[0] = 147u; d[1] = p0; memcpy(d + 2, v.data, 2 * 4); glq::commit(pos + 4); return;
+  }
+  glVertexAttrib2fv(p0, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_vertexAttrib2fv = v8::CFunction::Make(ff_vertexAttrib2fv);
 #endif
@@ -1471,10 +1531,13 @@ static void f_vertexAttrib3fv(const Args& a) {
   glVertexAttrib3fv(p0, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_vertexAttrib3fv(v8::Local<v8::Object>, uint32_t p0, const v8::FastApiTypedArray<float>& d, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; if (d.length() < 3 || !d.getStorageIfAligned(&e)) { o.fallback = true; return; }
-  glVertexAttrib3fv(p0, (const GLfloat*)e);
+static void ff_vertexAttrib3fv(v8::Local<v8::Object>, uint32_t p0, v8::Local<v8::Value> arr, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return;
+  if (v.len < sizeof(GLfloat) * 3) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t pos = glq::reserve(5); uint32_t* d = glq::data() + pos; d[0] = 148u; d[1] = p0; memcpy(d + 2, v.data, 3 * 4); glq::commit(pos + 5); return;
+  }
+  glVertexAttrib3fv(p0, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_vertexAttrib3fv = v8::CFunction::Make(ff_vertexAttrib3fv);
 #endif
@@ -1490,10 +1553,13 @@ static void f_vertexAttrib4fv(const Args& a) {
   glVertexAttrib4fv(p0, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_vertexAttrib4fv(v8::Local<v8::Object>, uint32_t p0, const v8::FastApiTypedArray<float>& d, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; if (d.length() < 4 || !d.getStorageIfAligned(&e)) { o.fallback = true; return; }
-  glVertexAttrib4fv(p0, (const GLfloat*)e);
+static void ff_vertexAttrib4fv(v8::Local<v8::Object>, uint32_t p0, v8::Local<v8::Value> arr, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return;
+  if (v.len < sizeof(GLfloat) * 4) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t pos = glq::reserve(6); uint32_t* d = glq::data() + pos; d[0] = 149u; d[1] = p0; memcpy(d + 2, v.data, 4 * 4); glq::commit(pos + 6); return;
+  }
+  glVertexAttrib4fv(p0, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_vertexAttrib4fv = v8::CFunction::Make(ff_vertexAttrib4fv);
 #endif
@@ -1509,9 +1575,11 @@ static void f_vertexAttribPointer(const Args& a) {
   glVertexAttribPointer(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5);
 }
 #if HOST_FAST_API
-static void ff_vertexAttribPointer(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, bool p3, int32_t p4, double p5) {
-  if (glq::active() && !glq::onGLThread() && wgl::toI64(p5) >= 0 && wgl::toI64(p5) <= 0x7fffffff) { glq::put(150u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)(p3 ? 1u : 0u), (uint32_t)p4, (uint32_t)wgl::toI64(p5)); return; }
-  glVertexAttribPointer(p0, p1, p2, (GLboolean)(p3 ? GL_TRUE : GL_FALSE), p4, (const void*)(intptr_t)wgl::toI64(p5));
+static void ff_vertexAttribPointer(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, bool d3, int32_t p4, double d5) {
+  const GLboolean p3 = d3 ? GL_TRUE : GL_FALSE;
+  const int64_t p5 = wgl::toI64(d5);
+  if (glq::active() && !glq::onGLThread() && p5 >= 0 && p5 <= 0x7fffffff) { glq::put(150u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)(p3 ? 1u : 0u), (uint32_t)p4, (uint32_t)p5); return; }
+  glVertexAttribPointer(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5);
 }
 static const v8::CFunction cf_vertexAttribPointer = v8::CFunction::Make(ff_vertexAttribPointer);
 #endif
@@ -1542,9 +1610,12 @@ static void f_copyBufferSubData(const Args& a) {
   glCopyBufferSubData(p0, p1, p2, p3, p4);
 }
 #if HOST_FAST_API
-static void ff_copyBufferSubData(v8::Local<v8::Object>, uint32_t p0, uint32_t p1, double p2, double p3, double p4) {
-  if (glq::active() && !glq::onGLThread() && wgl::toI64(p2) >= 0 && wgl::toI64(p2) <= 0x7fffffff && wgl::toI64(p3) >= 0 && wgl::toI64(p3) <= 0x7fffffff && wgl::toI64(p4) >= 0 && wgl::toI64(p4) <= 0x7fffffff) { glq::put(152u, (uint32_t)p0, (uint32_t)p1, (uint32_t)wgl::toI64(p2), (uint32_t)wgl::toI64(p3), (uint32_t)wgl::toI64(p4)); return; }
-  glCopyBufferSubData(p0, p1, wgl::toI64(p2), wgl::toI64(p3), wgl::toI64(p4));
+static void ff_copyBufferSubData(v8::Local<v8::Object>, uint32_t p0, uint32_t p1, double d2, double d3, double d4) {
+  const int64_t p2 = wgl::toI64(d2);
+  const int64_t p3 = wgl::toI64(d3);
+  const int64_t p4 = wgl::toI64(d4);
+  if (glq::active() && !glq::onGLThread() && p2 >= 0 && p2 <= 0x7fffffff && p3 >= 0 && p3 <= 0x7fffffff && p4 >= 0 && p4 <= 0x7fffffff) { glq::put(152u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
+  glCopyBufferSubData(p0, p1, p2, p3, p4);
 }
 static const v8::CFunction cf_copyBufferSubData = v8::CFunction::Make(ff_copyBufferSubData);
 #endif
@@ -1758,10 +1829,14 @@ static void f_uniform1uiv(const Args& a) {
   glUniform1uiv(p0, (GLsizei)(v.len / (sizeof(GLuint) * 1)), (const GLuint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform1uiv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<uint32_t>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  uint32_t* e; size_t n; if (!wgl::fastSpan(d, off, len, 1, e, n)) { o.fallback = true; return; }
-  glUniform1uiv(p0, (GLsizei)(n / 1), (const GLuint*)e);
+static void ff_uniform1uiv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Uint32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLuint) * 1)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 164u; d[1] = (uint32_t)p0; d[2] = n / 1; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform1uiv(p0, (GLsizei)(v.len / (sizeof(GLuint) * 1)), (const GLuint*)v.data);
 }
 static const v8::CFunction cf_uniform1uiv = v8::CFunction::Make(ff_uniform1uiv);
 #endif
@@ -1778,10 +1853,14 @@ static void f_uniform2uiv(const Args& a) {
   glUniform2uiv(p0, (GLsizei)(v.len / (sizeof(GLuint) * 2)), (const GLuint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform2uiv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<uint32_t>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  uint32_t* e; size_t n; if (!wgl::fastSpan(d, off, len, 2, e, n)) { o.fallback = true; return; }
-  glUniform2uiv(p0, (GLsizei)(n / 2), (const GLuint*)e);
+static void ff_uniform2uiv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Uint32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLuint) * 2)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 165u; d[1] = (uint32_t)p0; d[2] = n / 2; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform2uiv(p0, (GLsizei)(v.len / (sizeof(GLuint) * 2)), (const GLuint*)v.data);
 }
 static const v8::CFunction cf_uniform2uiv = v8::CFunction::Make(ff_uniform2uiv);
 #endif
@@ -1798,10 +1877,14 @@ static void f_uniform3uiv(const Args& a) {
   glUniform3uiv(p0, (GLsizei)(v.len / (sizeof(GLuint) * 3)), (const GLuint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform3uiv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<uint32_t>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  uint32_t* e; size_t n; if (!wgl::fastSpan(d, off, len, 3, e, n)) { o.fallback = true; return; }
-  glUniform3uiv(p0, (GLsizei)(n / 3), (const GLuint*)e);
+static void ff_uniform3uiv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Uint32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLuint) * 3)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 166u; d[1] = (uint32_t)p0; d[2] = n / 3; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform3uiv(p0, (GLsizei)(v.len / (sizeof(GLuint) * 3)), (const GLuint*)v.data);
 }
 static const v8::CFunction cf_uniform3uiv = v8::CFunction::Make(ff_uniform3uiv);
 #endif
@@ -1818,10 +1901,14 @@ static void f_uniform4uiv(const Args& a) {
   glUniform4uiv(p0, (GLsizei)(v.len / (sizeof(GLuint) * 4)), (const GLuint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniform4uiv(v8::Local<v8::Object>, int32_t p0, const v8::FastApiTypedArray<uint32_t>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  uint32_t* e; size_t n; if (!wgl::fastSpan(d, off, len, 4, e, n)) { o.fallback = true; return; }
-  glUniform4uiv(p0, (GLsizei)(n / 4), (const GLuint*)e);
+static void ff_uniform4uiv(v8::Local<v8::Object>, int32_t p0, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Uint32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLuint) * 4)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 3 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 167u; d[1] = (uint32_t)p0; d[2] = n / 4; memcpy(d + 3, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniform4uiv(p0, (GLsizei)(v.len / (sizeof(GLuint) * 4)), (const GLuint*)v.data);
 }
 static const v8::CFunction cf_uniform4uiv = v8::CFunction::Make(ff_uniform4uiv);
 #endif
@@ -1839,10 +1926,15 @@ static void f_uniformMatrix3x2fv(const Args& a) {
   glUniformMatrix3x2fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 6)), t, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniformMatrix3x2fv(v8::Local<v8::Object>, int32_t p0, bool t, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 6, e, n)) { o.fallback = true; return; }
-  glUniformMatrix3x2fv(p0, (GLsizei)(n / 6), t ? GL_TRUE : GL_FALSE, e);
+static void ff_uniformMatrix3x2fv(v8::Local<v8::Object>, int32_t p0, bool tb, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  const GLboolean t = tb ? GL_TRUE : GL_FALSE;
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 6)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 4 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 168u; d[1] = (uint32_t)p0; d[2] = t ? 1u : 0u; d[3] = n / 6; memcpy(d + 4, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniformMatrix3x2fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 6)), t, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniformMatrix3x2fv = v8::CFunction::Make(ff_uniformMatrix3x2fv);
 #endif
@@ -1860,10 +1952,15 @@ static void f_uniformMatrix4x2fv(const Args& a) {
   glUniformMatrix4x2fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 8)), t, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniformMatrix4x2fv(v8::Local<v8::Object>, int32_t p0, bool t, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 8, e, n)) { o.fallback = true; return; }
-  glUniformMatrix4x2fv(p0, (GLsizei)(n / 8), t ? GL_TRUE : GL_FALSE, e);
+static void ff_uniformMatrix4x2fv(v8::Local<v8::Object>, int32_t p0, bool tb, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  const GLboolean t = tb ? GL_TRUE : GL_FALSE;
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 8)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 4 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 169u; d[1] = (uint32_t)p0; d[2] = t ? 1u : 0u; d[3] = n / 8; memcpy(d + 4, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniformMatrix4x2fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 8)), t, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniformMatrix4x2fv = v8::CFunction::Make(ff_uniformMatrix4x2fv);
 #endif
@@ -1881,10 +1978,15 @@ static void f_uniformMatrix2x3fv(const Args& a) {
   glUniformMatrix2x3fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 6)), t, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniformMatrix2x3fv(v8::Local<v8::Object>, int32_t p0, bool t, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 6, e, n)) { o.fallback = true; return; }
-  glUniformMatrix2x3fv(p0, (GLsizei)(n / 6), t ? GL_TRUE : GL_FALSE, e);
+static void ff_uniformMatrix2x3fv(v8::Local<v8::Object>, int32_t p0, bool tb, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  const GLboolean t = tb ? GL_TRUE : GL_FALSE;
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 6)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 4 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 170u; d[1] = (uint32_t)p0; d[2] = t ? 1u : 0u; d[3] = n / 6; memcpy(d + 4, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniformMatrix2x3fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 6)), t, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniformMatrix2x3fv = v8::CFunction::Make(ff_uniformMatrix2x3fv);
 #endif
@@ -1902,10 +2004,15 @@ static void f_uniformMatrix4x3fv(const Args& a) {
   glUniformMatrix4x3fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 12)), t, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniformMatrix4x3fv(v8::Local<v8::Object>, int32_t p0, bool t, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 12, e, n)) { o.fallback = true; return; }
-  glUniformMatrix4x3fv(p0, (GLsizei)(n / 12), t ? GL_TRUE : GL_FALSE, e);
+static void ff_uniformMatrix4x3fv(v8::Local<v8::Object>, int32_t p0, bool tb, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  const GLboolean t = tb ? GL_TRUE : GL_FALSE;
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 12)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 4 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 171u; d[1] = (uint32_t)p0; d[2] = t ? 1u : 0u; d[3] = n / 12; memcpy(d + 4, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniformMatrix4x3fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 12)), t, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniformMatrix4x3fv = v8::CFunction::Make(ff_uniformMatrix4x3fv);
 #endif
@@ -1923,10 +2030,15 @@ static void f_uniformMatrix2x4fv(const Args& a) {
   glUniformMatrix2x4fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 8)), t, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniformMatrix2x4fv(v8::Local<v8::Object>, int32_t p0, bool t, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 8, e, n)) { o.fallback = true; return; }
-  glUniformMatrix2x4fv(p0, (GLsizei)(n / 8), t ? GL_TRUE : GL_FALSE, e);
+static void ff_uniformMatrix2x4fv(v8::Local<v8::Object>, int32_t p0, bool tb, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  const GLboolean t = tb ? GL_TRUE : GL_FALSE;
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 8)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 4 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 172u; d[1] = (uint32_t)p0; d[2] = t ? 1u : 0u; d[3] = n / 8; memcpy(d + 4, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniformMatrix2x4fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 8)), t, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniformMatrix2x4fv = v8::CFunction::Make(ff_uniformMatrix2x4fv);
 #endif
@@ -1944,10 +2056,15 @@ static void f_uniformMatrix3x4fv(const Args& a) {
   glUniformMatrix3x4fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 12)), t, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_uniformMatrix3x4fv(v8::Local<v8::Object>, int32_t p0, bool t, const v8::FastApiTypedArray<float>& d, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t n; if (!wgl::fastSpan(d, off, len, 12, e, n)) { o.fallback = true; return; }
-  glUniformMatrix3x4fv(p0, (GLsizei)(n / 12), t ? GL_TRUE : GL_FALSE, e);
+static void ff_uniformMatrix3x4fv(v8::Local<v8::Object>, int32_t p0, bool tb, v8::Local<v8::Value> arr, uint32_t off, uint32_t len, v8::FastApiCallbackOptions& o) {
+  const GLboolean t = tb ? GL_TRUE : GL_FALSE;
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, len)) return;
+  if (!wgl::wholeElements(v, sizeof(GLfloat) * 12)) return;
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t n = (uint32_t)(v.len / 4), sz = 4 + n; const uint32_t pos = glq::reserve(sz); uint32_t* d = glq::data() + pos;
+    d[0] = 173u; d[1] = (uint32_t)p0; d[2] = t ? 1u : 0u; d[3] = n / 12; memcpy(d + 4, v.data, v.len); glq::commit(pos + sz); return;
+  }
+  glUniformMatrix3x4fv(p0, (GLsizei)(v.len / (sizeof(GLfloat) * 12)), t, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_uniformMatrix3x4fv = v8::CFunction::Make(ff_uniformMatrix3x4fv);
 #endif
@@ -1980,10 +2097,13 @@ static void f_vertexAttribI4iv(const Args& a) {
   glVertexAttribI4iv(p0, (const GLint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_vertexAttribI4iv(v8::Local<v8::Object>, uint32_t p0, const v8::FastApiTypedArray<int32_t>& d, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  int32_t* e; if (d.length() < 4 || !d.getStorageIfAligned(&e)) { o.fallback = true; return; }
-  glVertexAttribI4iv(p0, (const GLint*)e);
+static void ff_vertexAttribI4iv(v8::Local<v8::Object>, uint32_t p0, v8::Local<v8::Value> arr, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Int32Array, st, v)) return;
+  if (v.len < sizeof(GLint) * 4) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t pos = glq::reserve(6); uint32_t* d = glq::data() + pos; d[0] = 175u; d[1] = p0; memcpy(d + 2, v.data, 4 * 4); glq::commit(pos + 6); return;
+  }
+  glVertexAttribI4iv(p0, (const GLint*)v.data);
 }
 static const v8::CFunction cf_vertexAttribI4iv = v8::CFunction::Make(ff_vertexAttribI4iv);
 #endif
@@ -2016,10 +2136,13 @@ static void f_vertexAttribI4uiv(const Args& a) {
   glVertexAttribI4uiv(p0, (const GLuint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_vertexAttribI4uiv(v8::Local<v8::Object>, uint32_t p0, const v8::FastApiTypedArray<uint32_t>& d, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  uint32_t* e; if (d.length() < 4 || !d.getStorageIfAligned(&e)) { o.fallback = true; return; }
-  glVertexAttribI4uiv(p0, (const GLuint*)e);
+static void ff_vertexAttribI4uiv(v8::Local<v8::Object>, uint32_t p0, v8::Local<v8::Value> arr, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Uint32Array, st, v)) return;
+  if (v.len < sizeof(GLuint) * 4) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t pos = glq::reserve(6); uint32_t* d = glq::data() + pos; d[0] = 177u; d[1] = p0; memcpy(d + 2, v.data, 4 * 4); glq::commit(pos + 6); return;
+  }
+  glVertexAttribI4uiv(p0, (const GLuint*)v.data);
 }
 static const v8::CFunction cf_vertexAttribI4uiv = v8::CFunction::Make(ff_vertexAttribI4uiv);
 #endif
@@ -2034,9 +2157,10 @@ static void f_vertexAttribIPointer(const Args& a) {
   glVertexAttribIPointer(p0, p1, p2, p3, (const void*)(intptr_t)p4);
 }
 #if HOST_FAST_API
-static void ff_vertexAttribIPointer(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, int32_t p3, double p4) {
-  if (glq::active() && !glq::onGLThread() && wgl::toI64(p4) >= 0 && wgl::toI64(p4) <= 0x7fffffff) { glq::put(178u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)wgl::toI64(p4)); return; }
-  glVertexAttribIPointer(p0, p1, p2, p3, (const void*)(intptr_t)wgl::toI64(p4));
+static void ff_vertexAttribIPointer(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, int32_t p3, double d4) {
+  const int64_t p4 = wgl::toI64(d4);
+  if (glq::active() && !glq::onGLThread() && p4 >= 0 && p4 <= 0x7fffffff) { glq::put(178u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
+  glVertexAttribIPointer(p0, p1, p2, p3, (const void*)(intptr_t)p4);
 }
 static const v8::CFunction cf_vertexAttribIPointer = v8::CFunction::Make(ff_vertexAttribIPointer);
 #endif
@@ -2084,10 +2208,11 @@ static void f_drawElementsInstanced(const Args& a) {
   glDrawElementsInstanced(p0, p1, p2, (const void*)(intptr_t)p3, p4);
 }
 #if HOST_FAST_API
-static void ff_drawElementsInstanced(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, double p3, int32_t p4) {
-  if (glq::active() && !glq::onGLThread() && wgl::toI64(p3) >= 0 && wgl::toI64(p3) <= 0x7fffffff) { glq::put(181u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)wgl::toI64(p3), (uint32_t)p4); return; }
+static void ff_drawElementsInstanced(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, double d3, int32_t p4) {
+  const int64_t p3 = wgl::toI64(d3);
+  if (glq::active() && !glq::onGLThread() && p3 >= 0 && p3 <= 0x7fffffff) { glq::put(181u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
   ++wgl::drawCalls;
-  glDrawElementsInstanced(p0, p1, p2, (const void*)(intptr_t)wgl::toI64(p3), p4);
+  glDrawElementsInstanced(p0, p1, p2, (const void*)(intptr_t)p3, p4);
 }
 static const v8::CFunction cf_drawElementsInstanced = v8::CFunction::Make(ff_drawElementsInstanced);
 #endif
@@ -2104,10 +2229,11 @@ static void f_drawRangeElements(const Args& a) {
   glDrawRangeElements(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5);
 }
 #if HOST_FAST_API
-static void ff_drawRangeElements(v8::Local<v8::Object>, uint32_t p0, uint32_t p1, uint32_t p2, int32_t p3, uint32_t p4, double p5) {
-  if (glq::active() && !glq::onGLThread() && wgl::toI64(p5) >= 0 && wgl::toI64(p5) <= 0x7fffffff) { glq::put(182u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4, (uint32_t)wgl::toI64(p5)); return; }
+static void ff_drawRangeElements(v8::Local<v8::Object>, uint32_t p0, uint32_t p1, uint32_t p2, int32_t p3, uint32_t p4, double d5) {
+  const int64_t p5 = wgl::toI64(d5);
+  if (glq::active() && !glq::onGLThread() && p5 >= 0 && p5 <= 0x7fffffff) { glq::put(182u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4, (uint32_t)p5); return; }
   ++wgl::drawCalls;
-  glDrawRangeElements(p0, p1, p2, p3, p4, (const void*)(intptr_t)wgl::toI64(p5));
+  glDrawRangeElements(p0, p1, p2, p3, p4, (const void*)(intptr_t)p5);
 }
 static const v8::CFunction cf_drawRangeElements = v8::CFunction::Make(ff_drawRangeElements);
 #endif
@@ -2126,12 +2252,15 @@ static void f_clearBufferfv(const Args& a) {
   glClearBufferfv(p0, p1, (const GLfloat*)v.data);
 }
 #if HOST_FAST_API
-static void ff_clearBufferfv(v8::Local<v8::Object>, uint32_t p0, int32_t p1, const v8::FastApiTypedArray<float>& d, uint32_t off, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  float* e; size_t need = p0 == GL_COLOR ? 4 : 1;
-  if (off > d.length() || d.length() - off < need || !d.getStorageIfAligned(&e)) { o.fallback = true; return; }
+static void ff_clearBufferfv(v8::Local<v8::Object>, uint32_t p0, int32_t p1, v8::Local<v8::Value> arr, uint32_t off, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Float32Array, st, v)) return; if (!wgl::windowRaw(v, off, 0)) return;
+  size_t need = (p0 == GL_COLOR ? 4 : 1) * sizeof(GLfloat);
+  if (v.len < need) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t pos = glq::reserve(7); uint32_t* d = glq::data() + pos; d[0] = 183u; d[1] = p0; d[2] = (uint32_t)p1; memset(d + 3, 0, 16); memcpy(d + 3, v.data, need); glq::commit(pos + 7); return;
+  }
   ++wgl::drawCalls;
-  glClearBufferfv(p0, p1, (const GLfloat*)(e + off));
+  glClearBufferfv(p0, p1, (const GLfloat*)v.data);
 }
 static const v8::CFunction cf_clearBufferfv = v8::CFunction::Make(ff_clearBufferfv);
 #endif
@@ -2150,12 +2279,15 @@ static void f_clearBufferiv(const Args& a) {
   glClearBufferiv(p0, p1, (const GLint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_clearBufferiv(v8::Local<v8::Object>, uint32_t p0, int32_t p1, const v8::FastApiTypedArray<int32_t>& d, uint32_t off, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  int32_t* e; size_t need = p0 == GL_COLOR ? 4 : 1;
-  if (off > d.length() || d.length() - off < need || !d.getStorageIfAligned(&e)) { o.fallback = true; return; }
+static void ff_clearBufferiv(v8::Local<v8::Object>, uint32_t p0, int32_t p1, v8::Local<v8::Value> arr, uint32_t off, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Int32Array, st, v)) return; if (!wgl::windowRaw(v, off, 0)) return;
+  size_t need = (p0 == GL_COLOR ? 4 : 1) * sizeof(GLint);
+  if (v.len < need) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t pos = glq::reserve(7); uint32_t* d = glq::data() + pos; d[0] = 184u; d[1] = p0; d[2] = (uint32_t)p1; memset(d + 3, 0, 16); memcpy(d + 3, v.data, need); glq::commit(pos + 7); return;
+  }
   ++wgl::drawCalls;
-  glClearBufferiv(p0, p1, (const GLint*)(e + off));
+  glClearBufferiv(p0, p1, (const GLint*)v.data);
 }
 static const v8::CFunction cf_clearBufferiv = v8::CFunction::Make(ff_clearBufferiv);
 #endif
@@ -2174,12 +2306,15 @@ static void f_clearBufferuiv(const Args& a) {
   glClearBufferuiv(p0, p1, (const GLuint*)v.data);
 }
 #if HOST_FAST_API
-static void ff_clearBufferuiv(v8::Local<v8::Object>, uint32_t p0, int32_t p1, const v8::FastApiTypedArray<uint32_t>& d, uint32_t off, v8::FastApiCallbackOptions& o) {
-  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }
-  uint32_t* e; size_t need = p0 == GL_COLOR ? 4 : 1;
-  if (off > d.length() || d.length() - off < need || !d.getStorageIfAligned(&e)) { o.fallback = true; return; }
+static void ff_clearBufferuiv(v8::Local<v8::Object>, uint32_t p0, int32_t p1, v8::Local<v8::Value> arr, uint32_t off, v8::FastApiCallbackOptions& o) {
+  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::Uint32Array, st, v)) return; if (!wgl::windowRaw(v, off, 0)) return;
+  size_t need = (p0 == GL_COLOR ? 4 : 1) * sizeof(GLuint);
+  if (v.len < need) { wgl::synthError(GL_INVALID_VALUE); return; }
+  if (glq::active() && !glq::onGLThread()) {
+    const uint32_t pos = glq::reserve(7); uint32_t* d = glq::data() + pos; d[0] = 185u; d[1] = p0; d[2] = (uint32_t)p1; memset(d + 3, 0, 16); memcpy(d + 3, v.data, need); glq::commit(pos + 7); return;
+  }
   ++wgl::drawCalls;
-  glClearBufferuiv(p0, p1, (const GLuint*)(e + off));
+  glClearBufferuiv(p0, p1, (const GLuint*)v.data);
 }
 static const v8::CFunction cf_clearBufferuiv = v8::CFunction::Make(ff_clearBufferuiv);
 #endif
@@ -2431,9 +2566,11 @@ static void f_bindBufferRange(const Args& a) {
   glBindBufferRange(p0, p1, p2, p3, p4);
 }
 #if HOST_FAST_API
-static void ff_bindBufferRange(v8::Local<v8::Object>, uint32_t p0, uint32_t p1, uint32_t p2, double p3, double p4) {
-  if (glq::active() && !glq::onGLThread() && wgl::toI64(p3) >= 0 && wgl::toI64(p3) <= 0x7fffffff && wgl::toI64(p4) >= 0 && wgl::toI64(p4) <= 0x7fffffff) { glq::put(201u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)wgl::toI64(p3), (uint32_t)wgl::toI64(p4)); return; }
-  glBindBufferRange(p0, p1, p2, wgl::toI64(p3), wgl::toI64(p4));
+static void ff_bindBufferRange(v8::Local<v8::Object>, uint32_t p0, uint32_t p1, uint32_t p2, double d3, double d4) {
+  const int64_t p3 = wgl::toI64(d3);
+  const int64_t p4 = wgl::toI64(d4);
+  if (glq::active() && !glq::onGLThread() && p3 >= 0 && p3 <= 0x7fffffff && p4 >= 0 && p4 <= 0x7fffffff) { glq::put(201u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
+  glBindBufferRange(p0, p1, p2, p3, p4);
 }
 static const v8::CFunction cf_bindBufferRange = v8::CFunction::Make(ff_bindBufferRange);
 #endif
@@ -2694,9 +2831,13 @@ static void f_colorMaskiOES(const Args& a) {
   wgl::ext.colorMaskiOES(p0, p1, p2, p3, p4);
 }
 #if HOST_FAST_API
-static void ff_colorMaskiOES(v8::Local<v8::Object>, uint32_t p0, bool p1, bool p2, bool p3, bool p4) {
+static void ff_colorMaskiOES(v8::Local<v8::Object>, uint32_t p0, bool d1, bool d2, bool d3, bool d4) {
+  const GLboolean p1 = d1 ? GL_TRUE : GL_FALSE;
+  const GLboolean p2 = d2 ? GL_TRUE : GL_FALSE;
+  const GLboolean p3 = d3 ? GL_TRUE : GL_FALSE;
+  const GLboolean p4 = d4 ? GL_TRUE : GL_FALSE;
   if (glq::active() && !glq::onGLThread()) { glq::put(217u, (uint32_t)p0, (uint32_t)(p1 ? 1u : 0u), (uint32_t)(p2 ? 1u : 0u), (uint32_t)(p3 ? 1u : 0u), (uint32_t)(p4 ? 1u : 0u)); return; }
-  wgl::ext.colorMaskiOES(p0, (GLboolean)(p1 ? GL_TRUE : GL_FALSE), (GLboolean)(p2 ? GL_TRUE : GL_FALSE), (GLboolean)(p3 ? GL_TRUE : GL_FALSE), (GLboolean)(p4 ? GL_TRUE : GL_FALSE));
+  wgl::ext.colorMaskiOES(p0, p1, p2, p3, p4);
 }
 static const v8::CFunction cf_colorMaskiOES = v8::CFunction::Make(ff_colorMaskiOES);
 #endif

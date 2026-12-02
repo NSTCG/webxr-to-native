@@ -618,21 +618,20 @@ def read_arg(kind, obj, i):
 
 
 # ---------------------------------------------------------------------------
-# V8 fast API calls (v8-fast-api-calls.h, V8 10.0; on with --turbo-fast-api-calls,
-# see host/js/engine.cpp). A row gets a CFunction beside its slow callback when
-# every argument is a scalar or the one typed array of a uv/um/av/cb row. TurboFan
-# then calls the C function straight from optimized JS: no FunctionCallbackInfo,
-# no HandleScope, no V8 exit frame. The JS pass-through (methods.gen.js) passes
-# the FULL arity with WebIDL-converted values (x>>>0, x|0, +x, !!x), because V8
-# matches an overload by argument count and deopts the call site on a value that
-# is not a number — the JS conversions make both impossible. Anything the fast
-# function cannot handle (wrong typed-array kind, shared/detached buffer, a
-# range that must raise INVALID_VALUE) falls back to the slow callback, which
-# does the full checks; the fast function touches no GL state before deciding.
+# V8 fast API calls (v8-fast-api-calls.h; on with --turbo-fast-api-calls, host/js/engine.cpp). A row gets a
+# CFunction beside its slow callback when every argument is a scalar or the one typed array of a uv/um/av/cb row:
+# TurboFan then calls the C function straight from optimized JS, with no FunctionCallbackInfo and no V8 exit frame.
+# The JS pass-through (methods.gen.js) passes the FULL arity with WebIDL-converted values (x>>>0, x|0, +x, !!x),
+# because V8 matches a CFunction by argument count and deopts the call site on a value of another type.
+# V8 14 and later (Android 14.9, the window hosts 15.6; webgl_bind.h HOST_FAST_API): a typed array arrives as a
+# v8::Local<v8::Value> (ArrayBufferView::GetContents: the off-heap store in place, a small on-heap array copied into
+# stack storage), there is no fallback to the slow callback, and a fast call may throw through
+# FastApiCallbackOptions::isolate. So the fast function does everything the slow one does after reading its
+# arguments: the same checks, the same synthesized errors, the same queued branch (GL thread), the same GL call.
+# V8 13.0 (the Windows host) installs the slow callbacks only.
 # ---------------------------------------------------------------------------
 FAST_SCALAR = {'e': 'uint32_t', 'u': 'uint32_t', 'i': 'int32_t', 'f': 'float', 'b': 'bool', 'p': 'double', 'ptr': 'double'}
 FAST_RET = {'v': 'void', 'b': 'bool', 'i': 'int32_t', 'u': 'uint32_t', 'e': 'uint32_t'}
-FAST_TA = {'f': 'float', 'i': 'int32_t', 'u': 'uint32_t'}
 JS_TA = {'f': 'Float32Array', 'i': 'Int32Array', 'u': 'Uint32Array'}
 
 
@@ -648,73 +647,75 @@ def fast_ctype(k, o):
     return FAST_SCALAR[k]
 
 
-def fast_val(k, i):
-    if k == 'b': return '(GLboolean)(p%d ? GL_TRUE : GL_FALSE)' % i
-    if k in ('p',): return 'wgl::toI64(p%d)' % i
-    if k == 'ptr': return '(const void*)(intptr_t)wgl::toI64(p%d)' % i
-    return 'p%d' % i
-
-
 # Entry points that draw into a framebuffer: each bumps wgl::drawCalls (the implicit clear follows a drawn frame).
 DRAWS = {'clear', 'drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced', 'drawRangeElements',
          'clearBufferfv', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfi', 'blitFramebuffer'}
 
 
 def emit_fast(row):
-    """The CFunction body for a row (fast_ok)."""
+    """The CFunction for a row (fast_ok): the slow callback's body over C arguments."""
     js, gl, args, ret = row[:4]
     argl = parse_args(args)
-    params = ['v8::Local<v8::Object>'] + ['%s p%d' % (fast_ctype(k, o), i) for i, (k, o) in enumerate(argl)]
-    vals = [fast_val(k, i) for i, (k, _) in enumerate(argl)]
-    out = []
-    w = out.append
-    w('#if HOST_FAST_API')
+    n = len(argl)
+    q = queue_kind(row)
     kind = gl.split(':')[0] if ':' in gl and gl.split(':')[0] in ('uv', 'um', 'av', 'cb', 'ext') else ''
-    if kind == 'uv':
-        _, fn, et, cnt = gl.split(':'); ct = FAST_TA[et]
-        params += ['const v8::FastApiTypedArray<%s>& d' % ct, 'uint32_t off', 'uint32_t len', 'v8::FastApiCallbackOptions& o']
-        w('static void ff_%s(%s) {' % (js, ', '.join(params)))
-        w('  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }')
-        w('  %s* e; size_t n; if (!wgl::fastSpan(d, off, len, %s, e, n)) { o.fallback = true; return; }' % (ct, cnt))
-        w('  %s(p0, (GLsizei)(n / %s), (const GL%s*)e);' % (fn, cnt, {'f': 'float', 'i': 'int', 'u': 'uint'}[et]))
+    params = ['v8::Local<v8::Object>']
+    pre = []
+    for i, (k, o) in enumerate(argl):
+        # the slow path's types: GLintptr / offsets as int64_t (WebIDL long long), GLboolean 0/1
+        if k in ('p', 'ptr'): params.append('double d%d' % i); pre.append('  const int64_t p%d = wgl::toI64(d%d);' % (i, i))
+        elif k == 'b': params.append('bool d%d' % i); pre.append('  const GLboolean p%d = d%d ? GL_TRUE : GL_FALSE;' % (i, i))
+        else: params.append('%s p%d' % (fast_ctype(k, o), i))
+    if kind == 'uv': params += ['v8::Local<v8::Value> arr', 'uint32_t off', 'uint32_t len']
+    elif kind == 'um': params += ['bool tb', 'v8::Local<v8::Value> arr', 'uint32_t off', 'uint32_t len']; pre.append('  const GLboolean t = tb ? GL_TRUE : GL_FALSE;')
+    elif kind == 'av': params += ['v8::Local<v8::Value> arr']
+    elif kind == 'cb': params += ['v8::Local<v8::Value> arr', 'uint32_t off']
+    if kind in ('uv', 'um', 'av', 'cb'): params += ['v8::FastApiCallbackOptions& o']
+    plist = ', '.join(('(const void*)(intptr_t)p%d' % i) if k == 'ptr' else 'p%d' % i for i, (k, _) in enumerate(argl))
+    S = (lambda e: e) if q else (lambda e: 'GLQ_SYNC(%s)' % e)
+    out = ['#if HOST_FAST_API', 'static %s ff_%s(%s) {' % (FAST_RET[ret], js, ', '.join(params))]
+    w = out.append
+    out.extend(pre)
+    view = '  View v; alignas(8) uint8_t st[wgl::kFastInline]; if (!wgl::fastTyped(o, arr, wgl::TA::%s, st, v)) return;'
+    if js == 'pixelStorei': w('  wgl::pixelStore(p0, p1);')
+    if q in ('plain', 'ext'): out.extend(emit_queue_branch(row, argl))
+    if js in DRAWS and q in ('plain', 'ext'): w('  ++wgl::drawCalls;')
+    if js == 'getError':
+        w('  return wgl::takeError();')
+    elif kind == 'uv':
+        _, fn, et, cnt = gl.split(':'); ct = ELEM[et][0]
+        w(view % JS_TA[et] + ' if (!wgl::windowRaw(v, off, len)) return;')
+        w('  if (!wgl::wholeElements(v, sizeof(%s) * %s)) return;' % (ct, cnt))
+        out.extend(emit_queue_branch(row, argl))
+        w('  %s(p0, (GLsizei)(v.len / (sizeof(%s) * %s)), (const %s*)v.data);' % (fn, ct, cnt, ct))
     elif kind == 'um':
         _, fn, cnt = gl.split(':')
-        params += ['bool t', 'const v8::FastApiTypedArray<float>& d', 'uint32_t off', 'uint32_t len', 'v8::FastApiCallbackOptions& o']
-        w('static void ff_%s(%s) {' % (js, ', '.join(params)))
-        w('  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }')
-        w('  float* e; size_t n; if (!wgl::fastSpan(d, off, len, %s, e, n)) { o.fallback = true; return; }' % cnt)
-        w('  %s(p0, (GLsizei)(n / %s), t ? GL_TRUE : GL_FALSE, e);' % (fn, cnt))
+        w(view % 'Float32Array' + ' if (!wgl::windowRaw(v, off, len)) return;')
+        w('  if (!wgl::wholeElements(v, sizeof(GLfloat) * %s)) return;' % cnt)
+        out.extend(emit_queue_branch(row, argl))
+        w('  %s(p0, (GLsizei)(v.len / (sizeof(GLfloat) * %s)), t, (const GLfloat*)v.data);' % (fn, cnt))
     elif kind == 'av':
-        _, fn, et, cnt = gl.split(':'); ct = FAST_TA[et]
-        params += ['const v8::FastApiTypedArray<%s>& d' % ct, 'v8::FastApiCallbackOptions& o']
-        w('static void ff_%s(%s) {' % (js, ', '.join(params)))
-        w('  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }')
-        w('  %s* e; if (d.length() < %s || !d.getStorageIfAligned(&e)) { o.fallback = true; return; }' % (ct, cnt))
-        w('  %s(p0, (const GL%s*)e);' % (fn, {'f': 'float', 'i': 'int', 'u': 'uint'}[et]))
+        _, fn, et, cnt = gl.split(':'); ct = ELEM[et][0]
+        w(view % JS_TA[et])
+        w('  if (v.len < sizeof(%s) * %s) { wgl::synthError(GL_INVALID_VALUE); return; }' % (ct, cnt))
+        out.extend(emit_queue_branch(row, argl))
+        w('  %s(p0, (const %s*)v.data);' % (fn, ct))
     elif kind == 'cb':
-        _, fn, et = gl.split(':'); ct = FAST_TA[et]
-        params += ['const v8::FastApiTypedArray<%s>& d' % ct, 'uint32_t off', 'v8::FastApiCallbackOptions& o']
-        w('static void ff_%s(%s) {' % (js, ', '.join(params)))
-        w('  if (glq::active() && !glq::onGLThread()) { o.fallback = true; return; }')
-        w('  %s* e; size_t need = p0 == GL_COLOR ? 4 : 1;' % ct)
-        w('  if (off > d.length() || d.length() - off < need || !d.getStorageIfAligned(&e)) { o.fallback = true; return; }')
-        w('  %s(p0, p1, (const GL%s*)(e + off));' % (fn, {'f': 'float', 'i': 'int', 'u': 'uint'}[et]))
+        _, fn, et = gl.split(':'); ct = ELEM[et][0]
+        w(view % JS_TA[et] + ' if (!wgl::windowRaw(v, off, 0)) return;')
+        w('  size_t need = (p0 == GL_COLOR ? 4 : 1) * sizeof(%s);' % ct)
+        w('  if (v.len < need) { wgl::synthError(GL_INVALID_VALUE); return; }')
+        out.extend(emit_queue_branch(row, argl))
+        w('  ++wgl::drawCalls;')
+        w('  %s(p0, p1, (const %s*)v.data);' % (fn, ct))
+    elif kind == 'ext':
+        w('  wgl::ext.%s(%s);' % (gl[4:], plist))
     else:
-        w('static %s ff_%s(%s) {' % (FAST_RET[ret], js, ', '.join(params)))
-        q = queue_kind(row)
-        if js == 'pixelStorei': w('  wgl::pixelStore(p0, p1);')
-        if q in ('plain', 'ext'):
-            guard = '  if (glq::active() && !glq::onGLThread()' + ''.join(' && wgl::toI64(p%d) >= 0 && wgl::toI64(p%d) <= 0x7fffffff' % (i, i) for i, (k, _) in enumerate(argl) if k in ('p', 'ptr')) + ') {'
-            words = [('(uint32_t)wgl::toI64(p%d)' % i) if k in ('p', 'ptr') else word_expr(k, o, 'p%d' % i) for i, (k, o) in enumerate(argl)]
-            w(guard + ' glq::put(%s); return; }' % ', '.join(['%du' % queue_ops()[js]] + words))
-        call = ('wgl::ext.%s(%s)' % (gl[4:], ', '.join(vals))) if kind == 'ext' else \
-               ('wgl::takeError()' if js == 'getError' else '%s(%s)' % (gl, ', '.join(vals)))
-        if not q and js != 'getError': call = 'GLQ_SYNC(%s)' % call
+        call = S('%s(%s)' % (gl, plist))
         if ret == 'v': w('  %s;' % call)
         elif ret == 'b': w('  return %s != GL_FALSE;' % call)
         elif ret == 'i': w('  return (int32_t)%s;' % call)
         else: w('  return (uint32_t)%s;' % call)
-    if js in DRAWS: out.insert(len(out) - 1, '  ++wgl::drawCalls;')  # the direct path only: the decoder counts queued draws
     w('}')
     w('static const v8::CFunction cf_%s = v8::CFunction::Make(ff_%s);' % (js, js))
     w('#endif')

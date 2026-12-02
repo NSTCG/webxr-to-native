@@ -34,7 +34,11 @@ entry points that exist only when the driver has the GL extension.
   through a constant holder `N` (prototype = `__native.gl`) with WebIDL-converted
   scalars at full arity; 160 generated entry points also carry a V8 fast-API C
   function (`cf_*` in `webgl_bind.gen.cpp`, `--turbo-fast-api-calls`) that
-  optimized JS calls directly. `this._ensureCurrent()` opens every method: free
+  optimized JS calls directly: V8 14 and later (Android 14.9, the window hosts'
+  15.6), typed arrays as `v8::Local<v8::Value>` read by
+  `ArrayBufferView::GetContents`, the same checks and errors as the slow
+  callback (a fast call may throw; there is no fallback). The Windows host's
+  V8 13.0 gets the slow callbacks only. `this._ensureCurrent()` opens every method: free
   until a second context exists, one compare after.
 - Strings go in as JS strings and come back as JS strings.
 - Nothing allocates per call beyond V8 handles, except the `get*` queries that

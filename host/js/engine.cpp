@@ -108,7 +108,7 @@ bool Engine::initPlatform(std::string snapshot, const std::string& flags) {
   if (!snapshot_.empty()) { startup_.data = snapshot_.data(); startup_.raw_size = (int)snapshot_.size(); v8::V8::SetSnapshotDataBlob(&startup_); }
   else HOST_LOGI("snapshot: the one built into V8");  // every V8 the hosts ship carries its startup snapshot
   // Pointer compression and 31-bit smis are build-time. Flags before Initialize:
-  //  --turbo-fast-api-calls  (off by default in V8 10.0) lets TurboFan call the WebGL binding's
+  //  --turbo-fast-api-calls  (on by default since V8 12; set anyway) lets TurboFan call the WebGL binding's
   //    v8::CFunction twins (host/gl/webgl_bind.gen.cpp) straight from optimized JS, skipping the
   //    FunctionCallbackInfo / HandleScope / exit-frame of a regular API call (apps/gl-bench measures
   //    it). Set first so host.json's gc.flags can turn it off again ("--no-turbo-fast-api-calls").
