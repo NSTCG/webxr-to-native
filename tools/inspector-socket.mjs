@@ -2,7 +2,7 @@
 // webxr_host_<package>_devtools_remote (host/js/inspector.h), no TCP port. chrome://inspect finds it over USB by
 // itself; the tools reach it through `adb forward tcp:<port> localabstract:<name>`, which this sets up.
 // Which app: HOST_PACKAGE (or the pkg argument), else the one such socket on the device, else (several apps up) the
-// app in front.
+// app in front; several and none of them in front is an error.
 import { execFileSync } from 'node:child_process'
 
 export const socketName = (pkg) => `webxr_host_${pkg}_devtools_remote`
@@ -27,10 +27,15 @@ export function pickSocket(adb, pkg = process.env.HOST_PACKAGE) {
   if (pkg) return socketName(pkg)
   const up = listeningPackages(adb)
   if (up.length <= 1) return up.length ? socketName(up[0]) : null
+  // Several: the one in front. None of them in front (the headset off, the home shell up): no guess, since a guess
+  // sends a bridge eval to the wrong app without a sign.
   const front = frontPackage(adb)
-  const chosen = up.includes(front) ? front : up[0]
-  process.stderr.write(`inspector: ${up.length} host apps listening (${up.join(', ')}); using ${chosen} (set HOST_PACKAGE to choose)\n`)
-  return socketName(chosen)
+  if (!up.includes(front)) {
+    process.stderr.write(`inspector: ${up.length} host apps listening (${up.join(', ')}) and none in front: set HOST_PACKAGE to one of them\n`)
+    process.exit(2)
+  }
+  process.stderr.write(`inspector: ${up.length} host apps listening; using ${front}, the one in front (HOST_PACKAGE chooses)\n`)
+  return socketName(front)
 }
 
 // adb forward tcp:<port> localabstract:<socket>; returns the socket name, or null if there was nothing to forward to.
