@@ -16,7 +16,8 @@ namespace host::clone {
 
 // The context's Blob and File prototypes (fetch/index.js registers them through __native.blobHooks).
 void setBlobHooks(v8::Isolate* iso, v8::Local<v8::Context> ctx, v8::Local<v8::Object> blobProto, v8::Local<v8::Object> fileProto);
-struct Hooks { v8::Local<v8::Object> blob, file; bool ok = false; };
+// blob, file: the prototypes; plain, array: Object.prototype and Array.prototype, the answer for most objects V8 asks about.
+struct Hooks { v8::Local<v8::Object> blob, file; v8::Local<v8::Value> plain, array; bool ok = false; };
 Hooks hooks(v8::Isolate* iso, v8::Local<v8::Context> ctx);
 
 // Throws DataCloneError for what cannot be cloned; writes a Blob or File as a host object. Subclass it to add

@@ -43,11 +43,20 @@ Hooks hooks(v8::Isolate* iso, v8::Local<v8::Context> ctx) {
   auto arr = v.As<v8::Array>();
   if (!arr->Get(ctx, 0).ToLocal(&b) || !b->IsObject() || !arr->Get(ctx, 1).ToLocal(&f) || !f->IsObject()) return h;
   h.blob = b.As<v8::Object>(); h.file = f.As<v8::Object>(); h.ok = true;
+  h.plain = v8::Object::New(iso)->GetPrototype(); h.array = v8::Array::New(iso)->GetPrototype();
   return h;
 }
 
 void SerializerDelegate::ThrowDataCloneError(v8::Local<v8::String> message) { throwDataClone(iso, ctx, message); }
-v8::Maybe<bool> SerializerDelegate::IsHostObject(v8::Isolate*, v8::Local<v8::Object> o) { return v8::Just(h.ok && inherits(o, h.blob)); }
+// V8 asks for every object it writes: answer from the direct prototype when it can (plain objects and arrays,
+// a Blob or a File), and walk the chain only for other classes (a subclass of Blob).
+v8::Maybe<bool> SerializerDelegate::IsHostObject(v8::Isolate*, v8::Local<v8::Object> o) {
+  if (!h.ok) return v8::Just(false);
+  v8::Local<v8::Value> p = o->GetPrototype();
+  if (p == h.plain || p == h.array || !p->IsObject()) return v8::Just(false);
+  if (p == h.blob || p == h.file) return v8::Just(true);
+  return v8::Just(inherits(o, h.blob));
+}
 v8::Maybe<bool> SerializerDelegate::WriteHostObject(v8::Isolate*, v8::Local<v8::Object> o) {
   if (!h.ok || !inherits(o, h.blob)) { ThrowDataCloneError(bind::str(iso, "an object that cannot be cloned")); return v8::Nothing<bool>(); }
   v8::Local<v8::Value> buf, type, name, lm;
