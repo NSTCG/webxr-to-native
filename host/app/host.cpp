@@ -295,6 +295,8 @@ void Host::onResume() {
 }
 void Host::onPause() {
   resumed_ = false; if (jsUp_) store_.flush(); if (phone_) touch::cancelAll();
+  // The app may be killed from here on: the code caches now, and on the disk before this returns.
+  saveCodeCaches("app paused"); if (codeCache_.enabled() && !codeCache_.drain(1500)) HOST_LOGW("code cache: writes still pending at the pause");
 #ifdef HOST_HAS_CAMERA
   if (jsUp_) cameraPause();  // Android wants a paused app's cameras closed; its tracks mute until the resume
 #endif
@@ -393,9 +395,6 @@ void Host::stats(const XrFrameInfo* f) {
     boot::mark(boot::kFirstXrFrame);
     HOST_LOGI("boot: %s; code cache: %s", boot::line().c_str(), codeCache_.enabled() ? codeCache_.statsLine().c_str() : "off");
   }
-  // The code caches some seconds into XR (into the page on a phone or without OpenXR), after this frame's submit.
-  if (jsUp_ && (f || phone_ || !xrInstance_))
-    codeCachePasses_.frame(svc_.codeCache, [this] { return loop_.now(); }, [this](size_t& b) { return engine_.saveCodeCacheStep(b) || modules_.saveCodeCacheStep(b); });
   if (now - statT_ >= 2000) {
     fpsNow_ = frames_ * 1000.0 / (now - statT_); jsAvg_ = jsMs_ / frames_;
     if (f) HOST_LOGI("xr %.1f fps  rate %.0f  state %d  tex %u  %dx%dx%d  wait %.2f  js %.2f  end %.2f ms/frame  timers %zu  [%s]  %s  [%s]", frames_ * 1000.0 / (now - statT_), xr_.refreshRate(), (int)xr_.state(), f->colorTexture, f->width, f->height, f->arraySize, waitMs_ / frames_, jsMs_ / frames_, endMs_ / frames_, loop_.timerCount(), xr_.profileLine().c_str(), xr_.perfLine().c_str(), gc_.statsLine().c_str());
@@ -470,9 +469,20 @@ void Host::xrTickPipelined() {
   stats(&f);
 }
 
+// The scripts compiled without a usable code cache, serialized all at once (js/code_cache.h): only called when no
+// frame is being watched, and only once the page has warmed up (its first frame drawn), so the functions it compiled
+// while booting are in them.
+void Host::saveCodeCaches(const char* why) {
+  if (!jsUp_ || !svc_.codeCache || (boot::at(boot::kFirstXrFrame) < 0 && boot::at(boot::kRaf) < 0)) return;
+  codeCachePasses_.saveAll(svc_.codeCache, [this] { return loop_.now(); }, [this](size_t& b) { return engine_.saveCodeCacheStep(b) || modules_.saveCodeCacheStep(b); }, why);
+}
+
 void Host::publishXrState() {
   if (!xrInstance_ || xr_.state() == lastState_) return;
+  const bool lostFocus = lastState_ == XR_SESSION_STATE_FOCUSED;
   lastState_ = xr_.state();
+  // Focus gone (the system menu over the session, the headset coming off): nobody watches this session's frames.
+  if (lostFocus) saveCodeCaches("the session lost focus");
   // A refresh-rate request made before the session is FOCUSED can be dropped by the runtime: ask again on focus.
   if (lastState_ == XR_SESSION_STATE_FOCUSED) { double want = config_.at("xr").n("preferredRate", 0); if (want > 0 && std::abs(xr_.refreshRate() - want) > 0.5) xr_.requestRefreshRate((float)want); }
   // Back from the permission dialog (or the room setup flow): ask for the room again once the permission is there.
@@ -624,6 +634,7 @@ void Host::updateVisibility() {
   hidden_ = !shown;
   engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { dom::setHidden(iso, ctx, hidden_); });
   if (hidden_) audio::RealtimeContext::pauseOutput(); else audio::RealtimeContext::resumeOutput();
+  if (hidden_) saveCodeCaches("the page is hidden");
   HOST_LOGI("page %s (session %s): audio output %s", hidden_ ? "hidden" : "shown", xrActive_ ? "active" : "none", hidden_ ? "paused" : "resumed");
 }
 

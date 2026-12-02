@@ -39,6 +39,9 @@ class CodeCache {
   Stats stats() const;
   std::string statsJson() const;  // {"hits":..,"misses":..,"rejected":..,"stored":..,"inKB":..,"outKB":..}
   std::string statsLine() const;  // "3 hits (4120 KB), 1 miss, 0 rejected"
+  // Waits up to timeoutMs for the queued writes to reach the disk (an app being paused may be killed next).
+  // False: some still pending.
+  bool drain(int timeoutMs);
 
  private:
   std::string path(const std::string& name) const;
@@ -46,18 +49,25 @@ class CodeCache {
   std::string dir_; uint64_t build_ = 0;
   std::atomic<int> hits_{0}, misses_{0}, rejected_{0}, stored_{0}; std::atomic<size_t> bytesIn_{0}, bytesOut_{0};
   struct Job { std::string name; uint64_t hash; uint64_t len; std::unique_ptr<v8::ScriptCompiler::CachedData> data; };
-  std::mutex mu_; std::condition_variable cv_; std::deque<Job> jobs_; std::set<std::string> claimed_; bool stop_ = false; std::thread thread_;
+  std::mutex mu_; std::condition_variable cv_, idle_; std::deque<Job> jobs_; std::set<std::string> claimed_; bool stop_ = false, writing_ = false; std::thread thread_;
 };
 
-// When the caches are made: the scripts compiled without a usable cache are serialized some time into the session,
-// once the page has warmed up (the functions it compiled while booting are then in them), ONE script per frame after
-// the frame's submit, so no single frame carries the whole job. Two passes: the second picks up the chunks a late
-// dynamic import() loaded. step() serializes one script and returns false when none is left.
+// When the caches are made: the scripts compiled without a usable cache are serialized once the page has warmed up
+// (the functions it compiled while booting are then in them). Serializing is the JS thread's: tens of ms for a
+// multi-MB bundle, a dropped frame or more on a headset. Two ways:
+//   - saveAll(): every script left, at once, at a moment when no frame is being watched: the Android host calls it
+//     when the immersive session loses focus (system menu, headset off), when the page is hidden, and when the app
+//     pauses. A session that never loses focus is saved when the app leaves.
+//   - frame(): the desktop hosts' timed passes, ONE script per frame after the frame's submit, at kFirst and again at
+//     kSecond frames (the chunks a late dynamic import() loaded).
+// step() serializes one script and returns false when none is left.
 struct CodeCachePasses {
   static constexpr int kFirst = 600, kSecond = 3600;  // frames: 10 s and 60 s at 60 Hz
   int frames = 0; bool active = false; int pass = 0, scripts = 0; double ms = 0, maxMs = 0; size_t bytes = 0;
   // Call once per frame, after the submit. now(): ms. step(bytes&): one script serialized (its size added); false: none left.
   template <class Now, class Step> void frame(CodeCache* cc, Now now, Step step);
+  // Serializes every script left now; `why` names the moment for the log.
+  template <class Now, class Step> void saveAll(CodeCache* cc, Now now, Step step, const char* why);
 };
 
 }  // namespace host
@@ -73,4 +83,10 @@ template <class Now, class Step> void host::CodeCachePasses::frame(CodeCache* cc
   active = false;
   if (scripts) HOST_LOGI("code cache: pass %d serialized %d script%s, %zu KB in %.1f ms (the longest %.1f ms, one per frame); written off the JS thread",
                          pass, scripts, scripts == 1 ? "" : "s", bytes / 1024, ms, maxMs);
+}
+template <class Now, class Step> void host::CodeCachePasses::saveAll(CodeCache* cc, Now now, Step step, const char* why) {
+  if (!cc || !cc->enabled()) return;
+  int n = 0; size_t b = 0; const double t = now();
+  while (step(b)) n++;
+  if (n) HOST_LOGI("code cache: %d script%s serialized, %zu KB in %.1f ms (%s); written off the JS thread", n, n == 1 ? "" : "s", b / 1024, now() - t, why);
 }

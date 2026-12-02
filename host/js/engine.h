@@ -57,8 +57,8 @@ class Engine {
 
   // Compile+run a classic script. Returns false and logs on exception.
   bool runScript(const std::string& source, const std::string& name, CodeCache* cache = nullptr);
-  // One of the scripts runScript compiled without a usable cache into the cache (call after warm-up, once per frame;
-  // CodeCachePasses). bytes: its size added. False: none left.
+  // One of the scripts runScript compiled without a usable cache into the cache (call after warm-up, when
+  // CodeCachePasses says). bytes: its size added. False: none left.
   bool saveCodeCacheStep(size_t& bytes);
   Rejections& rejections() { return rejections_; }
   // Run f inside isolate/handle/context scopes with a TryCatch; reports exceptions.

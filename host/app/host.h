@@ -76,7 +76,7 @@ class Host {
   Assets assets_; Http http_; LocalStorage store_;
   GcScheduler gc_; GcConfig gcCfg_;  // GC right after the frame submit (js/gc.h)
   Engine engine_; std::unique_ptr<Inspector> inspector_; Modules modules_;
-  CodeCache codeCache_; CodeCachePasses codeCachePasses_;  // host.json debug.codeCache (js/code_cache.h)
+  CodeCache codeCache_; CodeCachePasses codeCachePasses_;  // host.json debug.codeCache (js/code_cache.h); saved by saveCodeCaches
   HostServices svc_;
   Bridge bridge_;
   struct ShotReq { int eye; std::function<void(const std::string&)> reply; }; std::vector<ShotReq> shots_;
@@ -86,6 +86,7 @@ class Host {
   void xrTickPipelined();
   void dispatchReset(const XrFrameInfo& f);  // a recentre's `reset`, on its first frame (host.cpp)
   void firstXrFrameDone();
+  void saveCodeCaches(const char* why);  // CodeCachePasses::saveAll, at a moment no frame is watched
   static uint32_t opXrBegin(const uint32_t* c);
   static uint32_t opXrEnd(const uint32_t* c);
   double fpsNow_ = 0, jsAvg_ = 0, glBusy_ = 0; unsigned glCallsFrame_ = 0;

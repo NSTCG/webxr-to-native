@@ -416,7 +416,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `steam.appId`, `steam.lib` | | Steamworks (`__native.steam`, host/steam/steam_bind.cpp): the app id and the Steamworks SDK's Android `libsteam_api.so`, packed into the APK and opened at runtime against the device's Steam client (the Steam Frame's Android container provides `libsteamclient.so`) |
 | `debug.inspector`, `debug.port` | `true`, `9229` | the V8 inspector and the debug bridge (off in release builds) |
 | `debug.workers` | `false` | log every worker message |
-| `debug.codeCache` | `true` | V8 code caches for the page's and the workers' scripts, made after the first launch and reused on the next (keyed on the APK's version and install time) |
+| `debug.codeCache` | `true` | V8 code caches for the page's and the workers' scripts, saved during the first launch and reused on the next (keyed on the APK's version and install time). On Android they are saved when no frame is watched: the session losing focus, the page hidden, the app paused |
 | `mode` | `js` | `native-clear`: no page at all, only a cleared stereo frame (a bring-up test) |
 
 ## The headset's cameras

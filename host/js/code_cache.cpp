@@ -1,6 +1,7 @@
 #include "js/code_cache.h"
 #include "core/fs.h"
 #include "core/log.h"
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -57,12 +58,18 @@ bool CodeCache::store(const std::string& name, uint64_t sourceHash, size_t sourc
   return true;
 }
 
+bool CodeCache::drain(int timeoutMs) {
+  std::unique_lock<std::mutex> g(mu_);
+  return idle_.wait_for(g, std::chrono::milliseconds(timeoutMs), [&] { return jobs_.empty() && !writing_; });
+}
+
 bool CodeCache::has(const std::string& name) { std::lock_guard<std::mutex> g(mu_); return claimed_.count(name) != 0; }
 
 void CodeCache::writer() {
   for (;;) {
     Job j;
-    { std::unique_lock<std::mutex> g(mu_); cv_.wait(g, [&] { return stop_ || !jobs_.empty(); }); if (jobs_.empty()) return; j = std::move(jobs_.front()); jobs_.pop_front(); }
+    { std::unique_lock<std::mutex> g(mu_); writing_ = false; idle_.notify_all();
+      cv_.wait(g, [&] { return stop_ || !jobs_.empty(); }); if (jobs_.empty()) return; j = std::move(jobs_.front()); jobs_.pop_front(); writing_ = true; }
     const std::string p = path(j.name), tmp = p + ".tmp";
     bool ok;
     { std::ofstream f(fsPath(tmp), std::ios::binary | std::ios::trunc);

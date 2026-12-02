@@ -13,7 +13,7 @@ class Modules {
   v8::MaybeLocal<v8::Value> import(const std::string& url);
   static Modules* current();
   // Store the code cache of one asset module that had none (or a rejected one): after the page has warmed up, so the
-  // functions it compiled while booting are in it (HostServices::codeCache), one per frame (CodeCachePasses).
+  // functions it compiled while booting are in it (HostServices::codeCache), when CodeCachePasses says.
   // bytes: its size added. False: none left.
   bool saveCodeCacheStep(size_t& bytes);
   void reset() { entries_.clear(); }  // releases the module handles: before the isolate goes
