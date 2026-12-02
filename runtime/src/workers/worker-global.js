@@ -42,10 +42,10 @@ const scriptSource = (href) => {
 }
 g.importScripts = (...urls) => { for (const u of urls) { const href = new g.URL(String(u), g.__hostBaseURL).href; const src = scriptSource(href); if (src == null) throw new Error(`importScripts: ${href} not found`); (0, eval)(src) } }
 // Messaging. The host wraps payloads as {__msg,data,ports} or {__port,id,data,ports}. MessagePorts are workers/ports.js's,
-// with this worker's parent as a link and ids from this worker's own range.
+// with this worker's parent as a link (this side allocates its odd ids).
 const target = new ev.EventTarget()
-const P = makePorts(g, ((n.workerId ?? 0) + 1) * 1e6)
-const parent = { send: (m, b) => n.postMessage(m, b ?? []), inbound: new Map() }
+const P = makePorts(g)
+const parent = P.link((m, b) => n.postMessage(m, b ?? []), 'worker')
 const { MessagePort, MessageChannel } = P
 const transferPort = (p) => p._transfer(parent)
 g.MessagePort = MessagePort; g.MessageChannel = MessageChannel

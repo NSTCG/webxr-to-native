@@ -21,7 +21,7 @@ export function install(g, nested) {
     constructor(url, opts = {}) {
       super(); const raw = rawSpawn; rawSpawn = null
       this.onmessage = null; this.onerror = null; this.onmessageerror = null
-      this._link = { send: (m, b) => this._send(m, b), inbound: new Map() }  // this worker's MessagePorts by id
+      this._link = P.link((m, b) => this._send(m, b), 'parent')  // this worker's MessagePorts by id
       const href = new g.URL(String(url), nested ? nested.baseURL() : g.location.href).href; const isModule = opts.type === 'module'
       let src
       if (raw) src = raw.src

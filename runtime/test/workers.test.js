@@ -14,6 +14,9 @@ test('Worker wraps __native.worker and routes messages/ports', async () => {
   const ch = new g.MessageChannel(); w.postMessage('p', [ch.port2]); const pid = posted[1].msg.ports[0]; assert.ok(pid)
   const onPort = new Promise(r => ch.port1.onmessage = (e) => r(e.data)); hostCb(7, { __port: pid, data: 'via port', ports: [] }); assert.equal(await onPort, 'via port')
   ch.port1.postMessage('to worker'); assert.equal(JSON.stringify(posted[2].msg), JSON.stringify({ __port: pid, data: 'to worker', ports: [] }))
+  // a message for a port the worker sends, arriving before the message that announces the port, waits for it
+  hostCb(7, { __port: 41, data: 'ahead', ports: [] }); const ahead = new Promise(r => { w.onmessage = (e) => { e.ports[0].onmessage = (m) => r(m.data) } })
+  hostCb(7, { __msg: 1, data: 'port', ports: [41] }); assert.equal(await ahead, 'ahead')
   // a message port1 posted just before port2 was transferred follows port2 to the worker
   const ch2 = new g.MessageChannel(); ch2.port1.postMessage('early'); w.postMessage('p2', [ch2.port2]); const pid2 = posted[3].msg.ports[0]
   await new Promise(r => setTimeout(r, 5)); assert.equal(JSON.stringify(posted[4].msg), JSON.stringify({ __port: pid2, data: 'early', ports: [] }))
@@ -71,18 +74,28 @@ test('in a worker, new Worker spawns a nested worker through the worker natives'
   // port2 of this worker's channel handed to the nested worker, port1 kept: the id is in this worker's range, the nested
   // worker's messages on it arrive on port1, and what port1 posts goes to the nested worker
   vm.runInContext(`globalThis.ch = new MessageChannel(); w.postMessage('port', [ch.port2]); globalThis.onPort = new Promise(r => ch.port1.onmessage = (e) => r(e.data))`, ctx)
-  const pid = ctx.posted[1].msg.ports[0]; assert.ok(pid >= 4e6 && pid < 5e6, `port id ${pid}`)
+  const pid = ctx.posted[1].msg.ports[0]; assert.equal(pid % 2, 0, `port id ${pid}: even, this side of the link is the parent`)
   ctx.childMessage(9, { __port: pid, data: 'via port', ports: [] }); assert.equal(await ctx.onPort, 'via port')
   vm.runInContext(`ch.port1.postMessage('back')`, ctx); assert.equal(last(ctx.posted), JSON.stringify({ __port: pid, data: 'back', ports: [] }))
   // a port from the page handed on to the nested worker: this worker relays between the two, both ways
-  vm.runInContext(`onmessage = (e) => w.postMessage('fwd', [e.ports[0]])`, ctx); ctx.fromParent({ __msg: 1, data: 'take', ports: [17] })
-  const fwd = ctx.posted[ctx.posted.length - 1].msg.ports[0]; assert.ok(fwd >= 4e6 && fwd < 5e6, `relay id ${fwd}`)
-  ctx.childMessage(9, { __port: fwd, data: 'to page', ports: [] }); assert.equal(last(ctx.up), JSON.stringify({ __port: 17, data: 'to page', ports: [] }))
-  ctx.fromParent({ __port: 17, data: 'to nested', ports: [] }); assert.equal(last(ctx.posted), JSON.stringify({ __port: fwd, data: 'to nested', ports: [] }))
+  vm.runInContext(`onmessage = (e) => w.postMessage('fwd', [e.ports[0]])`, ctx); ctx.fromParent({ __msg: 1, data: 'take', ports: [18] })
+  const fwd = ctx.posted[ctx.posted.length - 1].msg.ports[0]; assert.equal(fwd % 2, 0, `relay id ${fwd}`)
+  ctx.childMessage(9, { __port: fwd, data: 'to page', ports: [] }); assert.equal(last(ctx.up), JSON.stringify({ __port: 18, data: 'to page', ports: [] }))
+  ctx.fromParent({ __port: 18, data: 'to nested', ports: [] }); assert.equal(last(ctx.posted), JSON.stringify({ __port: fwd, data: 'to nested', ports: [] }))
   // and a nested worker's port handed up to the page
-  vm.runInContext(`w.onmessage = (e) => postMessage('up', [e.ports[0]])`, ctx); ctx.childMessage(9, { __msg: 1, data: 'mine', ports: [9000001] })
-  const upId = ctx.up[ctx.up.length - 1].ports[0]; assert.ok(upId >= 4e6 && upId < 5e6, `relay id ${upId}`)
-  ctx.fromParent({ __port: upId, data: 'down', ports: [] }); assert.equal(last(ctx.posted), JSON.stringify({ __port: 9000001, data: 'down', ports: [] }))
-  ctx.childMessage(9, { __port: 9000001, data: 'up again', ports: [] }); assert.equal(last(ctx.up), JSON.stringify({ __port: upId, data: 'up again', ports: [] }))
+  vm.runInContext(`w.onmessage = (e) => postMessage('up', [e.ports[0]])`, ctx); ctx.childMessage(9, { __msg: 1, data: 'mine', ports: [7] })
+  const upId = ctx.up[ctx.up.length - 1].ports[0]; assert.equal(upId % 2, 1, `relay id ${upId}: odd, this side of the link to the page is the worker`)
+  ctx.fromParent({ __port: upId, data: 'down', ports: [] }); assert.equal(last(ctx.posted), JSON.stringify({ __port: 7, data: 'down', ports: [] }))
+  ctx.childMessage(9, { __port: 7, data: 'up again', ports: [] }); assert.equal(last(ctx.up), JSON.stringify({ __port: upId, data: 'up again', ports: [] }))
+  // the middle worker closing a port it handed on leaves the relay alone; a relayed message's ArrayBuffers are moved
+  vm.runInContext(`onmessage = (e) => { globalThis.fp = e.ports[0]; w.postMessage('fwd2', [fp]) }`, ctx); ctx.fromParent({ __msg: 1, data: 'take', ports: [20] })
+  const fwd2 = ctx.posted[ctx.posted.length - 1].msg.ports[0]; vm.runInContext(`fp.close()`, ctx)
+  ctx.childMessage(9, { __port: fwd2, data: 'still', ports: [] }); assert.equal(last(ctx.up), JSON.stringify({ __port: 20, data: 'still', ports: [] }))
+  const data = vm.runInContext('({ b: new ArrayBuffer(4), v: new Uint8Array(2) })', ctx), buf = data.b; ctx.fromParent({ __port: 20, data, ports: [] })
+  const relayed = ctx.posted[ctx.posted.length - 1]; assert.equal(relayed.msg.__port, fwd2); assert.equal(relayed.bufs.length, 2); assert.ok(relayed.bufs.includes(buf))
+  // a message for a port that arrives before the message announcing the port waits for it
+  ctx.fromParent({ __port: 22, data: 'ahead', ports: [] })
+  vm.runInContext(`globalThis.ahead = new Promise((r) => { onmessage = (e) => { e.ports[0].onmessage = (m) => r(m.data) } })`, ctx); ctx.fromParent({ __msg: 1, data: 'port', ports: [22] })
+  assert.equal(await ctx.ahead, 'ahead')
   vm.runInContext(`w.terminate()`, ctx); assert.deepEqual([...ctx.ended], [9])
 })
