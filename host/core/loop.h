@@ -2,6 +2,7 @@
 // The host thread's run loop: cross-thread task posting, timers, a monotonic
 // clock. The browser's "main thread" scheduler without the DOM. One instance,
 // owned by Host; everything JS-visible runs through it.
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -21,8 +22,9 @@ class Loop {
   // Loop-thread only.
   uint32_t setTimer(double delayMs, bool repeat, Task t);
   void clearTimer(uint32_t id);
-  // Runs every due task and timer once. Returns ms until the next timer (or -1 if none).
-  double runOnce();
+  // Runs every due task and timer once. Returns ms until the next timer (or -1 if none). With `stop`: once it is set,
+  // the rest of this pass is dropped unrun (a worker that terminate() or close() ends finishes no more of its turn).
+  double runOnce(const std::atomic<bool>* stop = nullptr);
   // ms until the nearest timer fires, -1 if none.
   double nextDeadline() const;
   bool hasPendingTasks();

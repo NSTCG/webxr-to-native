@@ -90,7 +90,7 @@ void wsOpen(const v8::FunctionCallbackInfo<v8::Value>& a) {
   std::string url = bind::string(a, 0), asHttp = url;
   if (asHttp.compare(0, 6, "wss://") == 0) asHttp = "https://" + asHttp.substr(6); else if (asHttp.compare(0, 5, "ws://") == 0) asHttp = "http://" + asHttp.substr(5);
   if (!g_svc->http->allowed(url) && !g_svc->http->allowed(asHttp)) {
-    HOST_LOGW("WebSocket %s blocked by network.allow", url.c_str());
+    HOST_LOGW("WebSocket %s blocked by network.allow", url.substr(0, url.find_first_of("?#")).c_str());  // no query: tokens ride there
     emit("ws-error", id, {str("blocked by network.allow")}); emit("ws-close", id);
     a.GetReturnValue().Set(id); return;
   }

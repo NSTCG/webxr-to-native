@@ -10,8 +10,7 @@
 //   scan(h, ns, lo, hi, reverse, limit, mode) -> [packed keys, values...]      mode 0 keys, 1 cloned values, 2 bytes
 //   ixPut(h, ns, key, pk) ixDelPk(h, ns, lo, hi) ixClear(h, ns) ixOther(h, ns, key, pk) ixCount(h, ns, lo, hi)
 //   ixScan(h, ns, lo, hi, cK, cP, reverse, limit, storeNs, mode) -> [packed keys, packed pks, values...]
-//   serialize(v) -> ArrayBuffer  deserialize(bytes) -> v    V8's structured clone; Blob and File as host objects
-//   setBlobHooks(Blob.prototype, File.prototype)  the classes whose objects are cloned as Blobs and Files
+//   serialize(v) -> ArrayBuffer  deserialize(bytes) -> v    V8's structured clone; Blob and File as host objects (js/clone.h)
 //   epoch() -> n                             bumped when a microtask checkpoint completes: the end of a task
 //   drain() -> bool                          runs the microtask checkpoint now (false inside one)
 //   usage() -> bytes   quota   features {indexedDB, cache}
@@ -23,6 +22,7 @@
 #include "js/bind.h"
 #include "js/engine.h"
 #include "js/v8compat.h"
+#include "js/clone.h"
 #include "storage/kv.h"
 #include <v8-value-serializer.h>
 #include <chrono>
@@ -102,86 +102,16 @@ Conn* conn(const FCI& a) {
 Bytes arg(const FCI& a, int i) { if (i >= a.Length()) return {}; bind::Bytes b = bind::bytes(a[i]); return Bytes{b.data, b.len}; }
 int64_t i64(const FCI& a, int i, int64_t d = 0) { return i < a.Length() && a[i]->IsNumber() ? (int64_t)a[i].As<v8::Number>()->Value() : d; }
 
-// ---- structured clone: V8's ValueSerializer, with the page's Blob and File as host objects ----
-// A Blob is the runtime's (runtime/src/fetch/index.js): its bytes in _buf (a Uint8Array) and type; a File adds name,
-// lastModified and webkitRelativePath. They are read and made here from those data properties and the two
-// prototypes setBlobHooks registered, without calling into JS: V8 runs ReadHostObject where JS must not run.
-v8::Local<v8::Private> hooksKey(v8::Isolate* iso) { return v8::Private::ForApi(iso, bind::str(iso, "webxr-host.storage.blobHooks")); }
-struct Hooks { v8::Local<v8::Object> blob, file; bool ok = false; };
-Hooks hooksOf(v8::Isolate* iso, v8::Local<v8::Context> ctx, v8::Local<v8::Value> data) {
-  Hooks h; v8::Local<v8::Value> v, b, f;
-  if (!data->IsObject() || !data.As<v8::Object>()->GetPrivate(ctx, hooksKey(iso)).ToLocal(&v) || !v->IsArray()) return h;
-  auto arr = v.As<v8::Array>();
-  if (!arr->Get(ctx, 0).ToLocal(&b) || !b->IsObject() || !arr->Get(ctx, 1).ToLocal(&f) || !f->IsObject()) return h;
-  h.blob = b.As<v8::Object>(); h.file = f.As<v8::Object>(); h.ok = true;
-  return h;
-}
-bool inherits(v8::Local<v8::Object> o, v8::Local<v8::Object> proto) {
-  v8::Local<v8::Value> p = o->GetPrototype();
-  for (int depth = 0; depth < 32 && p->IsObject(); ++depth) { if (p == proto) return true; p = p.As<v8::Object>()->GetPrototype(); }
-  return false;
-}
-constexpr uint32_t kBlobTag = 0x424c4201, kFileTag = 0x424c4202;  // "BLB" + version/kind
-
-struct SerDelegate : v8::ValueSerializer::Delegate {
-  v8::Isolate* iso; v8::Local<v8::Context> ctx; Hooks h; v8::ValueSerializer* ser = nullptr;
-  SerDelegate(v8::Isolate* i, v8::Local<v8::Context> c, Hooks hk) : iso(i), ctx(c), h(hk) {}
-  void ThrowDataCloneError(v8::Local<v8::String> m) override {
-    v8::Local<v8::Object> e = v8::Exception::Error(m).As<v8::Object>(); e->Set(ctx, bind::str(iso, "name"), bind::str(iso, "DataCloneError")).Check(); iso->ThrowException(e);
-  }
-  bool HasCustomHostObject(v8::Isolate*) override { return h.ok; }
-  v8::Maybe<bool> IsHostObject(v8::Isolate*, v8::Local<v8::Object> o) override { return v8::Just(inherits(o, h.blob)); }
-  v8::Maybe<bool> WriteHostObject(v8::Isolate*, v8::Local<v8::Object> o) override {
-    v8::Local<v8::Value> buf, type, name, lm;
-    if (!o->Get(ctx, bind::str(iso, "_buf")).ToLocal(&buf) || !o->Get(ctx, bind::str(iso, "type")).ToLocal(&type)) return v8::Nothing<bool>();
-    bind::Bytes b = bind::bytes(buf);
-    if (!b.ok) { ThrowDataCloneError(bind::str(iso, "a Blob without its bytes")); return v8::Nothing<bool>(); }
-    const bool file = inherits(o, h.file);
-    v8::String::Utf8Value t(iso, type);
-    ser->WriteUint32(file ? kFileTag : kBlobTag);
-    ser->WriteUint32((uint32_t)t.length()); ser->WriteRawBytes(*t, (size_t)t.length());
-    if (file) {
-      if (!o->Get(ctx, bind::str(iso, "name")).ToLocal(&name) || !o->Get(ctx, bind::str(iso, "lastModified")).ToLocal(&lm)) return v8::Nothing<bool>();
-      v8::String::Utf8Value nm(iso, name);
-      ser->WriteUint32((uint32_t)nm.length()); ser->WriteRawBytes(*nm, (size_t)nm.length());
-      ser->WriteDouble(lm->IsNumber() ? lm.As<v8::Number>()->Value() : 0);
-    }
-    ser->WriteUint64(b.len); ser->WriteRawBytes(b.data, b.len);
-    return v8::Just(true);
-  }
-};
-struct DesDelegate : v8::ValueDeserializer::Delegate {
-  v8::Isolate* iso; v8::Local<v8::Context> ctx; Hooks h; v8::ValueDeserializer* des = nullptr;
-  DesDelegate(v8::Isolate* i, v8::Local<v8::Context> c, Hooks hk) : iso(i), ctx(c), h(hk) {}
-  v8::MaybeLocal<v8::Object> ReadHostObject(v8::Isolate*) override {
-    uint32_t tag = 0, n = 0; const void* p = nullptr; double lm = 0;
-    auto bad = [&] { throwNamed(iso, "DataCloneError", "storage: an unreadable Blob in a stored value"); return v8::MaybeLocal<v8::Object>(); };
-    if (!h.ok || !des->ReadUint32(&tag) || (tag != kBlobTag && tag != kFileTag)) return bad();
-    if (!des->ReadUint32(&n) || !des->ReadRawBytes(n, &p)) return bad();
-    v8::Local<v8::Name> names[5] = {bind::str(iso, "_buf"), bind::str(iso, "type"), bind::str(iso, "name"), bind::str(iso, "lastModified"), bind::str(iso, "webkitRelativePath")};
-    v8::Local<v8::Value> values[5] = {v8::Undefined(iso), bind::str(iso, std::string((const char*)p, n)), v8::Undefined(iso), v8::Undefined(iso), bind::str(iso, "")};
-    if (tag == kFileTag) {
-      if (!des->ReadUint32(&n) || !des->ReadRawBytes(n, &p) ) return bad();
-      values[2] = bind::str(iso, std::string((const char*)p, n));
-      if (!des->ReadDouble(&lm)) return bad();
-      values[3] = v8::Number::New(iso, lm);
-    }
-    uint64_t len = 0;
-    if (!des->ReadUint64(&len) || !des->ReadRawBytes((size_t)len, &p)) return bad();
-    auto store = v8::ArrayBuffer::NewBackingStore(iso, (size_t)len); if (len) memcpy(store->Data(), p, (size_t)len);
-    values[0] = v8::Uint8Array::New(v8::ArrayBuffer::New(iso, std::move(store)), 0, (size_t)len);
-    return v8::Object::New(iso, tag == kFileTag ? h.file : h.blob, names, values, tag == kFileTag ? 5 : 2);
-  }
-};
+// ---- structured clone: V8's ValueSerializer, with the page's Blob and File as host objects (js/clone.h) ----
 // The clone's bytes, malloc'd by V8 (free them). False: an exception is pending.
-bool serializeTo(v8::Isolate* iso, v8::Local<v8::Context> ctx, const Hooks& h, v8::Local<v8::Value> v, std::pair<uint8_t*, size_t>& out) {
-  SerDelegate d(iso, ctx, h); v8::ValueSerializer ser(iso, &d); d.ser = &ser;
+bool serializeTo(v8::Isolate* iso, v8::Local<v8::Context> ctx, v8::Local<v8::Value> v, std::pair<uint8_t*, size_t>& out) {
+  clone::SerializerDelegate d(iso, ctx); v8::ValueSerializer ser(iso, &d); d.ser = &ser;
   ser.WriteHeader();
   bool ok = false; if (!ser.WriteValue(ctx, v).To(&ok) || !ok) return false;
   out = ser.Release(); return true;
 }
-v8::MaybeLocal<v8::Value> deserializeFrom(v8::Isolate* iso, v8::Local<v8::Context> ctx, const Hooks& h, Bytes b) {
-  DesDelegate d(iso, ctx, h); v8::ValueDeserializer des(iso, (const uint8_t*)b.p, b.n, &d); d.des = &des;
+v8::MaybeLocal<v8::Value> deserializeFrom(v8::Isolate* iso, v8::Local<v8::Context> ctx, Bytes b) {
+  clone::DeserializerDelegate d(iso, ctx); v8::ValueDeserializer des(iso, (const uint8_t*)b.p, b.n, &d); d.des = &des;
   bool hdr = false;
   if (!des.ReadHeader(ctx).To(&hdr) || !hdr) { throwNamed(iso, "UnknownError", "storage: a stored value is unreadable"); return {}; }
   return des.ReadValue(ctx);
@@ -252,7 +182,7 @@ void sGet(const FCI& a) {
   if (r < 0) return throwDb(iso, c->db);
   if (r == 0) return;  // undefined
   if (bind::boolean(a, 3)) a.GetReturnValue().Set(copyOut(iso, v));
-  else { v8::Local<v8::Value> out; if (deserializeFrom(iso, ctx, hooksOf(iso, ctx, host::callbackData(a)), v).ToLocal(&out)) a.GetReturnValue().Set(out); }
+  else { v8::Local<v8::Value> out; if (deserializeFrom(iso, ctx, v).ToLocal(&out)) a.GetReturnValue().Set(out); }
   c->db.release();
 }
 void sHas(const FCI& a) { Conn* c = conn(a); if (!c) return; const int r = c->db.has(i64(a, 1), arg(a, 2)); if (r < 0) return throwDb(a.GetIsolate(), c->db); a.GetReturnValue().Set(r == 1); }
@@ -260,11 +190,11 @@ void sPut(const FCI& a) { Conn* c = conn(a); if (!c) return; if (!c->db.put(i64(
 void sDel(const FCI& a) { Conn* c = conn(a); if (!c) return; const int64_t n = c->db.del(i64(a, 1), arg(a, 2), arg(a, 3)); if (n < 0) return throwDb(a.GetIsolate(), c->db); a.GetReturnValue().Set((double)n); }
 void sCount(const FCI& a) { Conn* c = conn(a); if (!c) return; const int64_t n = c->db.count(i64(a, 1), arg(a, 2), arg(a, 3)); if (n < 0) return throwDb(a.GetIsolate(), c->db); a.GetReturnValue().Set((double)n); }
 
-struct ScanCtx { v8::Isolate* iso; v8::Local<v8::Context> ctx; v8::Local<v8::Array> out; uint32_t n; int mode; bool pks; Hooks h; bool failed; };
+struct ScanCtx { v8::Isolate* iso; v8::Local<v8::Context> ctx; v8::Local<v8::Array> out; uint32_t n; int mode; bool pks; bool failed; };
 bool onRow(void* p, Bytes k, Bytes pk, Bytes v) {
   auto* s = (ScanCtx*)p;
   pack(t.packK, k); if (s->pks) pack(t.packP, pk);
-  if (s->mode == 1) { v8::Local<v8::Value> val; if (!deserializeFrom(s->iso, s->ctx, s->h, v).ToLocal(&val)) { s->failed = true; return false; } s->out->Set(s->ctx, s->n++, val).Check(); }
+  if (s->mode == 1) { v8::Local<v8::Value> val; if (!deserializeFrom(s->iso, s->ctx, v).ToLocal(&val)) { s->failed = true; return false; } s->out->Set(s->ctx, s->n++, val).Check(); }
   else if (s->mode == 2) s->out->Set(s->ctx, s->n++, copyOut(s->iso, v)).Check();
   return true;
 }
@@ -278,8 +208,7 @@ void finishScan(const FCI& a, ScanCtx& s, int64_t rows, Db& db) {
 void sScan(const FCI& a) {  // (h, ns, lo, hi, reverse, limit, mode)
   Conn* c = conn(a); if (!c) return;
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
-  ScanCtx s{iso, ctx, v8::Array::New(iso), 1, bind::i32(a, 6), false, {}, false};
-  if (s.mode == 1) s.h = hooksOf(iso, ctx, host::callbackData(a));
+  ScanCtx s{iso, ctx, v8::Array::New(iso), 1, bind::i32(a, 6), false, false};
   t.packK.clear();
   const int64_t rows = c->db.scan(i64(a, 1), arg(a, 2), arg(a, 3), bind::boolean(a, 4), i64(a, 5, -1), s.mode != 0, onRow, &s);
   finishScan(a, s, rows, c->db);
@@ -292,8 +221,7 @@ void sIxCount(const FCI& a) { Conn* c = conn(a); if (!c) return; const int64_t n
 void sIxScan(const FCI& a) {  // (h, ns, lo, hi, cK, cP, reverse, limit, storeNs, mode)
   Conn* c = conn(a); if (!c) return;
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
-  ScanCtx s{iso, ctx, v8::Array::New(iso), 2, bind::i32(a, 9), true, {}, false};
-  if (s.mode == 1) s.h = hooksOf(iso, ctx, host::callbackData(a));
+  ScanCtx s{iso, ctx, v8::Array::New(iso), 2, bind::i32(a, 9), true, false};
   t.packK.clear(); t.packP.clear();
   const int64_t rows = c->db.ixScan(i64(a, 1), arg(a, 2), arg(a, 3), arg(a, 4), arg(a, 5), bind::boolean(a, 6), i64(a, 7, -1), s.mode != 0 ? i64(a, 8, -1) : -1, onRow, &s);
   finishScan(a, s, rows, c->db);
@@ -302,20 +230,13 @@ void sIxScan(const FCI& a) {  // (h, ns, lo, hi, cK, cP, reverse, limit, storeNs
 void sSerialize(const FCI& a) {
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
   std::pair<uint8_t*, size_t> buf{nullptr, 0};
-  if (!serializeTo(iso, ctx, hooksOf(iso, ctx, host::callbackData(a)), a[0], buf)) return;
+  if (!serializeTo(iso, ctx, a[0], buf)) return;
   a.GetReturnValue().Set(copyOut(iso, Bytes{buf.first, buf.second})); free(buf.first);
 }
 void sDeserialize(const FCI& a) {
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
   Bytes b = arg(a, 0); if (!b.p && b.n == 0) return;
-  v8::Local<v8::Value> out; if (deserializeFrom(iso, ctx, hooksOf(iso, ctx, host::callbackData(a)), b).ToLocal(&out)) a.GetReturnValue().Set(out);
-}
-void sSetBlobHooks(const FCI& a) {
-  v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext();
-  if (!host::callbackData(a)->IsObject()) return;
-  if (!a[0]->IsObject() || !a[1]->IsObject()) return bind::throwType(iso, "setBlobHooks(Blob.prototype, File.prototype)");
-  v8::Local<v8::Array> arr = v8::Array::New(iso, 2); arr->Set(ctx, 0, a[0]).Check(); arr->Set(ctx, 1, a[1]).Check();
-  (void)host::callbackData(a).As<v8::Object>()->SetPrivate(ctx, hooksKey(iso), arr);
+  v8::Local<v8::Value> out; if (deserializeFrom(iso, ctx, b).ToLocal(&out)) a.GetReturnValue().Set(out);
 }
 void sEpoch(const FCI& a) { a.GetReturnValue().Set(t.epoch); }
 void sDrain(const FCI& a) {
@@ -355,9 +276,9 @@ void installStorage(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Ho
     {"open", sOpen}, {"close", sClose}, {"list", sList}, {"drop", sDrop}, {"begin", sBegin}, {"commit", sCommit}, {"rollback", sRollback},
     {"get", sGet}, {"has", sHas}, {"put", sPut}, {"del", sDel}, {"count", sCount}, {"scan", sScan},
     {"ixPut", sIxPut}, {"ixDelPk", sIxDelPk}, {"ixClear", sIxClear}, {"ixOther", sIxOther}, {"ixCount", sIxCount}, {"ixScan", sIxScan},
-    {"serialize", sSerialize}, {"deserialize", sDeserialize}, {"setBlobHooks", sSetBlobHooks}, {"epoch", sEpoch}, {"drain", sDrain}, {"usage", sUsage},
+    {"serialize", sSerialize}, {"deserialize", sDeserialize}, {"epoch", sEpoch}, {"drain", sDrain}, {"usage", sUsage},
   };
-  for (auto& [name, fn] : fns) bind::fn(ctx, s, name, fn, s);  // data: the object itself, which holds the Blob hooks
+  for (auto& [name, fn] : fns) bind::fn(ctx, s, name, fn);
   bind::setNum(ctx, s, "quota", (double)g_quota);
   v8::Local<v8::Object> f = bind::obj(ctx, s, "features");
   bind::setBool(ctx, f, "indexedDB", g_idb); bind::setBool(ctx, f, "cache", g_cache);

@@ -10,6 +10,8 @@ export function install(g) {
   const { EventTarget, Event, MessageEvent, DOMException } = g
   const HANDLERS = Symbol.for('webxr-host.handlers')  // dom-lite/events.js: on<event> handlers, called from here
   const objects = new Map()  // native id -> WebSocket | RTCPeerConnection | RTCDataChannel
+  // A socket's URL for the log: origin and path, never the query or fragment (a session token often rides in ?token=).
+  const logURL = (u) => { try { const p = new g.URL(u); return p.origin + p.pathname } catch { return '(unparsable URL)' } }
   const fire = (t, type, init) => { const e = init instanceof Event ? init : Object.assign(new Event(type), init); t.dispatchEvent(e) }
   const err = (name, msg) => new DOMException(msg, name)
   const toData = (data, binaryType) => typeof data === 'string' || binaryType === 'arraybuffer' ? data : new g.Blob([data])
@@ -40,10 +42,11 @@ export function install(g) {
     _event(kind, a) {
       if (kind === 'ws-open') { this.readyState = 1; fire(this, 'open') }
       else if (kind === 'ws-message') fire(this, 'message', new MessageEvent('message', { data: toData(a, this.binaryType), origin: new g.URL(this.url).origin }))
-      else if (kind === 'ws-error') { fire(this, 'error'); g.__native.log(2, `WebSocket ${this.url}: ${a}`) }
+      else if (kind === 'ws-error') { fire(this, 'error'); g.__native.log(2, `WebSocket ${logURL(this.url)}: ${a}`) }
       else if (kind === 'ws-close') {
         const wasOpen = this.readyState !== 0, c = this._closing ?? { code: wasOpen ? 1005 : 1006, reason: '' }
         this.readyState = 3; objects.delete(this._id)
+        g.__native.log(c.code === 1000 ? 1 : 2, `WebSocket closed ${logURL(this.url)} (${c.code})`)  // a server's kick shows in the log
         fire(this, 'close', Object.assign(new Event('close'), { code: c.code, reason: c.reason, wasClean: !!this._closing }))
       }
     }
@@ -134,11 +137,11 @@ export function install(g) {
     getSynchronizationSources() { return [] } getContributingSources() { return [] }
   }
   class RTCRtpTransceiver {
-    constructor(pc, direction) {
+    constructor(pc, direction, kind = 'audio') {
       this._pc = pc; this.mid = null; this._direction = direction; this.currentDirection = null; this.stopped = false
       this._xid = 0; this._fired = false; this._bps = 0
       this.sender = new RTCRtpSender(this)
-      this.receiver = new RTCRtpReceiver(g.__hostMedia ? g.__hostMedia.remoteTrack() : null)
+      this.receiver = new RTCRtpReceiver(kind === 'audio' && g.__hostMedia ? g.__hostMedia.remoteTrack() : null)
     }
     get direction() { return this._direction }
     set direction(d) { if (['sendrecv', 'sendonly', 'recvonly', 'inactive'].includes(d)) { this._direction = d; this._source() } }
@@ -282,6 +285,12 @@ export function install(g) {
       if (!MEDIA) throw err('NotSupportedError', 'RTCPeerConnection: no media on this host')
       this._live()
       const track = typeof trackOrKind === 'string' ? null : trackOrKind, kind = track ? track.kind : trackOrKind
+      // mediasoup-client adds a video transceiver while Device.load() probes what the browser can do. This host has no
+      // video: the transceiver comes back already stopped, so it negotiates nothing and the probe reads the audio m-line.
+      if (kind === 'video' && !track) {
+        const t = new RTCRtpTransceiver(this, 'stopped', 'video'); t.stopped = true; t.currentDirection = 'stopped'; this._xcvs.push(t)
+        return t
+      }
       if (kind !== 'audio') throw err('NotSupportedError', 'RTCPeerConnection: audio transceivers only on this host')
       const t = new RTCRtpTransceiver(this, init.direction ?? 'sendrecv'); this._xcvs.push(t)
       if (track) { t._used = true; t.sender.track = track }

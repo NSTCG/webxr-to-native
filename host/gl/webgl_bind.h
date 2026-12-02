@@ -329,4 +329,14 @@ uint32_t execQueued(const uint32_t* cmd);
 int generatedFastCount();  // entry points with a V8 fast-API C function
 
 }  // namespace wgl
+// A transform feedback draw with RASTERIZER_DISCARD runs against the default framebuffer instead of the bound one, the
+// bound one restored right after that draw: on Adreno a render pass holding transform feedback runs unbinned, and a
+// page that skins with the XR framebuffer bound (Wonderland) put its whole scene in that pass, so fixed foveation never
+// applied. Only drawArrays* can run during transform feedback in WebGL 2; begin, end and resume note whether one may be
+// active. The table names these (no "::": its glCall column reads a colon as a row kind).
+void wglBeginTransformFeedback(GLenum mode);
+void wglEndTransformFeedback();
+void wglResumeTransformFeedback();
+void wglDrawArrays(GLenum mode, GLint first, GLsizei count);
+void wglDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances);
 }  // namespace host

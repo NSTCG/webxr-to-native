@@ -34,8 +34,9 @@ development and experiments; the Quest is the main target, and the Steam Frame r
 
 ## What the page gets
 
-- **JavaScript**: V8 (Android: V8 14.9 with the JIT), ES modules, dynamic `import()`, `import.meta.url`, Workers,
-  WebAssembly (V8's, or WAMR's interpreter where V8 has none), `structuredClone`, timers, `requestAnimationFrame`.
+- **JavaScript**: V8 (Android: V8 14.9 with the JIT), ES modules, dynamic `import()`, `import.meta.url`, Workers
+  (workers can start their own; Blobs and Files go through `postMessage` and `structuredClone`), WebAssembly (V8's,
+  or WAMR's interpreter where V8 has none), `structuredClone`, timers, `requestAnimationFrame`.
   `Intl` with the device's locale and time zone (on Android opt-in with `js.intl`, which links a V8 with ICU).
 - **WebGL 2** over the device's GLES 3.2:
   - The extensions three.js and Wonderland probe, including `OVR_multiview2` and `WEBGL_multi_draw` (as
@@ -110,7 +111,8 @@ development and experiments; the Quest is the main target, and the Steam Frame r
   - `index.html`'s classic inline scripts, run before the entry as in a browser (opt-in: `web.inlineScripts`).
   - `navigator.userAgent` reads like Quest Browser's (Chrome for Android's in a phone build).
   - `navigator.horizon` exposes the Meta Platform SDK (entitlement, user, age category, leaderboards,
-    achievements, in-app purchases) when the app bundles it.
+    achievements, in-app purchases) in a Quest build whose `host.json` sets `app.metaAppId`. The SDK's loader
+    comes from Maven Central (`tools/setup.sh`) and goes into that APK only; no Java, no SDK download from Meta.
   - In-app purchases the way a Horizon Store PWA makes them in Quest Browser: the Digital Goods API
     (`getDigitalGoodsService('https://quest.meta.com/billing')`: `getDetails`, `listPurchases`, `consume`) and a
     `PaymentRequest` for the checkout, so a shop written for the PWA runs as it is. The same calls by SKU are
@@ -134,8 +136,8 @@ What it does not do:
 - No WebXR `camera-access` (Quest Browser has none either), and no camera pose or lens data: a page gets the
   cameras' pictures, not where they were taken from. No camera on the phone build or on a Quest 2 or Pro.
 - Purchases are the Horizon Store's add-ons (durables and consumables): no subscriptions, as in Quest Browser, and
-  nothing for Steam, whose purchases go through a game's own server. Without the Meta Platform SDK (the desktop
-  hosts, a phone build) `getDigitalGoodsService` is absent, as in a browser without the API.
+  nothing for Steam, whose purchases go through a game's own server. Without `app.metaAppId` (and on the desktop
+  hosts and a phone build) `getDigitalGoodsService` is absent, as in a browser without the API.
 - Anchors need the runtime's spatial anchors (`XR_FB_spatial_entity`): where a runtime lists none, an optional
   `anchors` is dropped and a required one refused. The Vision Pro host has none yet. The desktop hosts stand in
   fixed poses for them, saved between launches, so a game's anchor code can be tried at a desk.
@@ -226,7 +228,7 @@ is).
 
 ### In-app purchases
 
-With the Meta Platform SDK bundled and `app.metaAppId` set, a page buys add-ons as a Horizon Store PWA does:
+With `app.metaAppId` set, a page buys add-ons as a Horizon Store PWA does:
 
 ```js
 const service = await window.getDigitalGoodsService('https://quest.meta.com/billing')
@@ -361,8 +363,10 @@ leaves one off carries none of its native code or permissions, and its page does
 | `app.splash` | | an image the Quest shows instead of its loading void until the first frame |
 | `app.version` | the game's `package.json` version | the version name |
 | `app.orientation` | `landscape` | phones: `landscape`, `portrait` or `any` |
-| `app.metaAppId` | | the Meta Platform SDK app id (`navigator.horizon`) |
+| `app.metaAppId` | | the app's id in Meta's Developer Dashboard, as a string of digits (`"1234…"`: a JSON number that long loses digits): `navigator.horizon` (the Platform SDK's loader goes into the APK) |
+| `app.cloudBackup` | `false` | Android Auto Backup of the app's files (`localStorage`, IndexedDB, saves), which Meta Cloud Backup syncs |
 | `web.dist` | | the built web app |
+| `web.entry` | from `index.html` | the module the page starts from, for an `index.html` that loads it from a classic `<script src>` (the host does not run those) |
 | `web.origin` | `https://app.local` | the page's `location.origin`; relative URLs resolve against it |
 | `web.query` | | appended to `location.search` |
 | `web.remote` | `[]` | same-origin path prefixes (`"/api/"`) fetched from `web.origin` over the network instead of the packed files |

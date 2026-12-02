@@ -1,7 +1,8 @@
 // WP-09: Meta Platform SDK → __native.platform (entitlement, user, leaderboards, achievements, in-app purchases).
-// Compiled with the real SDK only when third_party/ovr_platform_sdk/Include/OVR_Platform.h exists
-// (CMake defines HOST_HAS_OVR_PLATFORM); otherwise installPlatform installs nothing and
-// navigator.horizon stays absent, which is the web providers' cue.
+// The SDK's C API through the loader in the APK (platform/ovr_api.h: Maven Central's Android Platform SDK, put in by
+// tools/pack.mjs when host.json sets app.metaAppId), opened at run time. Without an app id, without the loader (a
+// phone build, the desktop hosts) installPlatform installs nothing and navigator.horizon stays absent, which is the
+// web providers' cue.
 #include "js/natives.h"
 #include "js/bind.h"
 #include "js/engine.h"
@@ -10,12 +11,34 @@
 #include <string>
 #include <vector>
 
-#ifdef HOST_HAS_OVR_PLATFORM
-#include <OVR_Platform.h>
-#include <android_native_app_glue.h>
+#ifdef __ANDROID__
+#include "platform/ovr_api.h"
+#include <dlfcn.h>
 #include <jni.h>
 
 namespace host {
+namespace ovr {
+bool load() {
+  static int state = -1;  // -1 not tried, 0 failed, 1 loaded
+  if (state >= 0) return state == 1;
+  state = 0;
+  void* lib = dlopen("libovrplatformloader.so", RTLD_NOW | RTLD_LOCAL);
+  if (!lib) { HOST_LOGW("Meta Platform SDK: %s", dlerror()); return false; }
+  const char* missing = nullptr;
+#define HOST_OVR_RESOLVE(ret, name, params) name = reinterpret_cast<ret(*) params>(dlsym(lib, #name)); if (!name && !missing) missing = #name;
+  HOST_OVR_FUNCTIONS(HOST_OVR_RESOLVE)
+#undef HOST_OVR_RESOLVE
+  if (missing) {
+    HOST_LOGE("Meta Platform SDK: libovrplatformloader.so has no %s", missing);
+#define HOST_OVR_RESET(ret, name, params) name = nullptr;
+    HOST_OVR_FUNCTIONS(HOST_OVR_RESET)
+#undef HOST_OVR_RESET
+    return false;
+  }
+  state = 1; return true;
+}
+}  // namespace ovr
+using namespace ovr;
 namespace {
 HostServices* g_svc = nullptr;
 bool g_inited = false;
@@ -125,7 +148,11 @@ void settle(v8::Isolate* iso, v8::Local<v8::Context> ctx, Pending& p, ovrMessage
 }  // namespace
 
 void installPlatform(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostServices& svc) {
-  g_svc = &svc; v8::Local<v8::Object> p = bind::obj(ctx, native, "platform");
+  g_svc = &svc;
+  const Json& id = svc.config->at("app").at("metaAppId");
+  if (svc.formFactor == "phone" || id.type != Json::String || id.str.empty()) { HOST_LOGI("no app.metaAppId (a string): navigator.horizon absent"); return; }
+  if (!ovr::load()) { HOST_LOGW("Meta Platform SDK loader missing from the APK: navigator.horizon absent"); return; }
+  v8::Local<v8::Object> p = bind::obj(ctx, native, "platform");
   bind::fn(ctx, p, "init", pInit); bind::fn(ctx, p, "entitled", pEntitled); bind::fn(ctx, p, "user", pUser); bind::fn(ctx, p, "ageCategory", pAge);
   bind::fn(ctx, p, "lbWrite", pLbWrite); bind::fn(ctx, p, "lbRead", pLbRead);
   bind::fn(ctx, p, "achUnlock", pAchUnlock); bind::fn(ctx, p, "achAdd", pAchAdd); bind::fn(ctx, p, "achBits", pAchBits); bind::fn(ctx, p, "achAll", pAchAll);

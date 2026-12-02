@@ -43,8 +43,15 @@ export class Blob {
   get [Symbol.toStringTag]() { return 'Blob' }
 }
 export class File extends Blob { constructor(parts, name, opts = {}) { super(parts, opts); this.name = String(name); this.lastModified = opts.lastModified ?? Date.now(); this.webkitRelativePath = '' } }
-export function createObjectURL(obj) { const u = `blob:${globalThis.location?.origin ?? 'https://app.local'}/${crypto.randomUUID?.() ?? Math.random().toString(36).slice(2)}`; objectURLs.set(u, obj); return u }
-export function revokeObjectURL(u) { objectURLs.delete(u) }
+// A script's blob URL is also kept by the host (host/js/worker.cpp blobPut), so a worker of any realm can start from it:
+// in a browser a page's blob URL works in its workers too. Scripts only: a JavaScript type, or no type and at most 1 MB.
+const sharedBlob = (obj) => typeof obj?._bytes === 'function' && (/(java|ecma)script/i.test(obj.type) || (obj.type === '' && obj.size <= 1 << 20))
+export function createObjectURL(obj) {
+  const u = `blob:${globalThis.location?.origin ?? 'https://app.local'}/${crypto.randomUUID?.() ?? Math.random().toString(36).slice(2)}`; objectURLs.set(u, obj)
+  if (sharedBlob(obj)) globalThis.__native?.worker?.blobPut?.(u, obj._bytes())
+  return u
+}
+export function revokeObjectURL(u) { if (objectURLs.has(u) && sharedBlob(objectURLs.get(u))) globalThis.__native?.worker?.blobDel?.(u); objectURLs.delete(u) }
 export function lookupObjectURL(u) { return objectURLs.get(String(u).split('#')[0]) }
 
 // A minimal ReadableStream: one-shot pull of enqueued chunks; enough for Response.body and WebAssembly.instantiateStreaming.
@@ -247,6 +254,8 @@ export function installFetch(g) {
   }
   Object.assign(g, { URL, URLSearchParams, Headers, Request, Response, Blob, File, FormData, ReadableStream, WritableStream, TransformStream, TextEncoder, TextDecoder, XMLHttpRequest, XMLHttpRequestEventTarget, XMLHttpRequestUpload, FileReader })
   g.__hostCreateObjectURL = createObjectURL; g.__hostRevokeObjectURL = revokeObjectURL; g.__hostLookupObjectURL = lookupObjectURL; setObjectURLHooks(createObjectURL, revokeObjectURL)
+  // The native structured clone (structuredClone, worker messages, IndexedDB: host/js/clone.h) carries these as Blobs and Files.
+  g.__native.blobHooks?.(Blob.prototype, File.prototype)
   // WebAssembly.instantiateStreaming / compileStreaming over our Response
   // V8 only exposes the streaming variants when the embedder wires a streaming callback; ours read the whole Response.
   if (g.WebAssembly) {

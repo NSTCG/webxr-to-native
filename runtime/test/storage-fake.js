@@ -103,7 +103,7 @@ export function fakeStorage({ indexedDB = true, cache = true, quota = 1 << 30, f
       return [pack(rows.map(e => e.k)), pack(rows.map(e => e.p)), ...vals]
     },
     serialize, deserialize,
-    setBlobHooks(blob, file) { hooks = { blob, file } },
+    blobHooks(blob, file) { hooks = { blob, file } },  // the host has it as __native.blobHooks (js/clone.h): sandboxes pass it on
     epoch() { if (!armed) { armed = true; setImmediate(() => { armed = false; epoch++ }) } return epoch },
     bump() { epoch++ },
     drain() { return false },

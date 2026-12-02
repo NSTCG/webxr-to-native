@@ -485,13 +485,13 @@ static void f_drawArrays(const Args& a) {
   GLint p2; if (!wgl::argI32(a, 2, p2)) return;
   if (glq::active() && !glq::onGLThread()) { glq::put(96u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2); return; }
   ++wgl::drawCalls;
-  glDrawArrays(p0, p1, p2);
+  wglDrawArrays(p0, p1, p2);
 }
 #if HOST_FAST_API
 static void ff_drawArrays(v8::Local<v8::Object>, uint32_t p0, int32_t p1, int32_t p2) {
   if (glq::active() && !glq::onGLThread()) { glq::put(96u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2); return; }
   ++wgl::drawCalls;
-  glDrawArrays(p0, p1, p2);
+  wglDrawArrays(p0, p1, p2);
 }
 static const v8::CFunction cf_drawArrays = v8::CFunction::Make(ff_drawArrays);
 #endif
@@ -2062,13 +2062,13 @@ static void f_drawArraysInstanced(const Args& a) {
   GLint p3; if (!wgl::argI32(a, 3, p3)) return;
   if (glq::active() && !glq::onGLThread()) { glq::put(180u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3); return; }
   ++wgl::drawCalls;
-  glDrawArraysInstanced(p0, p1, p2, p3);
+  wglDrawArraysInstanced(p0, p1, p2, p3);
 }
 #if HOST_FAST_API
 static void ff_drawArraysInstanced(v8::Local<v8::Object>, uint32_t p0, int32_t p1, int32_t p2, int32_t p3) {
   if (glq::active() && !glq::onGLThread()) { glq::put(180u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3); return; }
   ++wgl::drawCalls;
-  glDrawArraysInstanced(p0, p1, p2, p3);
+  wglDrawArraysInstanced(p0, p1, p2, p3);
 }
 static const v8::CFunction cf_drawArraysInstanced = v8::CFunction::Make(ff_drawArraysInstanced);
 #endif
@@ -2360,24 +2360,24 @@ static const v8::CFunction cf_bindTransformFeedback = v8::CFunction::Make(ff_bin
 static void f_beginTransformFeedback(const Args& a) {
   GLenum p0; if (!wgl::argU32(a, 0, p0)) return;
   if (glq::active() && !glq::onGLThread()) { glq::put(196u, (uint32_t)p0); return; }
-  glBeginTransformFeedback(p0);
+  wglBeginTransformFeedback(p0);
 }
 #if HOST_FAST_API
 static void ff_beginTransformFeedback(v8::Local<v8::Object>, uint32_t p0) {
   if (glq::active() && !glq::onGLThread()) { glq::put(196u, (uint32_t)p0); return; }
-  glBeginTransformFeedback(p0);
+  wglBeginTransformFeedback(p0);
 }
 static const v8::CFunction cf_beginTransformFeedback = v8::CFunction::Make(ff_beginTransformFeedback);
 #endif
 
 static void f_endTransformFeedback(const Args& a) {
   if (glq::active() && !glq::onGLThread()) { glq::put(197u); return; }
-  glEndTransformFeedback();
+  wglEndTransformFeedback();
 }
 #if HOST_FAST_API
 static void ff_endTransformFeedback(v8::Local<v8::Object>) {
   if (glq::active() && !glq::onGLThread()) { glq::put(197u); return; }
-  glEndTransformFeedback();
+  wglEndTransformFeedback();
 }
 static const v8::CFunction cf_endTransformFeedback = v8::CFunction::Make(ff_endTransformFeedback);
 #endif
@@ -2396,12 +2396,12 @@ static const v8::CFunction cf_pauseTransformFeedback = v8::CFunction::Make(ff_pa
 
 static void f_resumeTransformFeedback(const Args& a) {
   if (glq::active() && !glq::onGLThread()) { glq::put(199u); return; }
-  glResumeTransformFeedback();
+  wglResumeTransformFeedback();
 }
 #if HOST_FAST_API
 static void ff_resumeTransformFeedback(v8::Local<v8::Object>) {
   if (glq::active() && !glq::onGLThread()) { glq::put(199u); return; }
-  glResumeTransformFeedback();
+  wglResumeTransformFeedback();
 }
 static const v8::CFunction cf_resumeTransformFeedback = v8::CFunction::Make(ff_resumeTransformFeedback);
 #endif
@@ -2918,7 +2918,7 @@ uint32_t execQueued(const uint32_t* c) {
     case 93: glDetachShader(c[1], c[2]); return 3;  // detachShader
     case 94: glDisable(c[1]); return 2;  // disable
     case 95: glDisableVertexAttribArray(c[1]); return 2;  // disableVertexAttribArray
-    case 96: ++wgl::drawCalls; glDrawArrays(c[1], (GLint)c[2], (GLint)c[3]); return 4;  // drawArrays
+    case 96: ++wgl::drawCalls; wglDrawArrays(c[1], (GLint)c[2], (GLint)c[3]); return 4;  // drawArrays
     case 97: ++wgl::drawCalls; glDrawElements(c[1], (GLint)c[2], c[3], (const void*)(uintptr_t)c[4]); return 5;  // drawElements
     case 98: glEnable(c[1]); return 2;  // enable
     case 99: glEnableVertexAttribArray(c[1]); return 2;  // enableVertexAttribArray
@@ -3002,7 +3002,7 @@ uint32_t execQueued(const uint32_t* c) {
     case 177: glVertexAttribI4uiv(c[1], (const GLuint*)(c + 2)); return 6;  // vertexAttribI4uiv
     case 178: glVertexAttribIPointer(c[1], (GLint)c[2], c[3], (GLint)c[4], (const void*)(uintptr_t)c[5]); return 6;  // vertexAttribIPointer
     case 179: glVertexAttribDivisor(c[1], c[2]); return 3;  // vertexAttribDivisor
-    case 180: ++wgl::drawCalls; glDrawArraysInstanced(c[1], (GLint)c[2], (GLint)c[3], (GLint)c[4]); return 5;  // drawArraysInstanced
+    case 180: ++wgl::drawCalls; wglDrawArraysInstanced(c[1], (GLint)c[2], (GLint)c[3], (GLint)c[4]); return 5;  // drawArraysInstanced
     case 181: ++wgl::drawCalls; glDrawElementsInstanced(c[1], (GLint)c[2], c[3], (const void*)(uintptr_t)c[4], (GLint)c[5]); return 6;  // drawElementsInstanced
     case 182: ++wgl::drawCalls; glDrawRangeElements(c[1], c[2], c[3], (GLint)c[4], c[5], (const void*)(uintptr_t)c[6]); return 7;  // drawRangeElements
     case 183: ++wgl::drawCalls; glClearBufferfv(c[1], (GLint)c[2], (const GLfloat*)(c + 3)); return 7;  // clearBufferfv
@@ -3018,10 +3018,10 @@ uint32_t execQueued(const uint32_t* c) {
     case 193: glSamplerParameterf(c[1], c[2], f[3]); return 4;  // samplerParameterf
     case 194: { GLuint name = c[1]; glDeleteTransformFeedbacks(1, &name); return 2; }  // deleteTransformFeedback
     case 195: glBindTransformFeedback(c[1], c[2]); return 3;  // bindTransformFeedback
-    case 196: glBeginTransformFeedback(c[1]); return 2;  // beginTransformFeedback
-    case 197: glEndTransformFeedback(); return 1;  // endTransformFeedback
+    case 196: wglBeginTransformFeedback(c[1]); return 2;  // beginTransformFeedback
+    case 197: wglEndTransformFeedback(); return 1;  // endTransformFeedback
     case 198: glPauseTransformFeedback(); return 1;  // pauseTransformFeedback
-    case 199: glResumeTransformFeedback(); return 1;  // resumeTransformFeedback
+    case 199: wglResumeTransformFeedback(); return 1;  // resumeTransformFeedback
     case 200: glBindBufferBase(c[1], c[2], c[3]); return 4;  // bindBufferBase
     case 201: glBindBufferRange(c[1], c[2], c[3], (GLintptr)c[4], (GLintptr)c[5]); return 6;  // bindBufferRange
     case 202: glUniformBlockBinding(c[1], c[2], c[3]); return 4;  // uniformBlockBinding

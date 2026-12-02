@@ -40,12 +40,12 @@ double Loop::nextDeadline() const {
   return best;
 }
 
-double Loop::runOnce() {
+double Loop::runOnce(const std::atomic<bool>* stop) {
   // Run this pass's tasks off a LOCAL vector: a task that pumps the loop again (the bridge awaiting a
   // promise) re-enters runOnce, and iterating a member that the nested call swaps re-ran the same task
   // recursively (459 workers spawned by one eval, then a stack overflow).
   std::vector<Task> run; { std::lock_guard<std::mutex> g(mu_); run.swap(posted_); }
-  for (auto& t : run) t();
+  for (auto& t : run) { if (stop && *stop) return nextDeadline(); t(); }
   // Timers: snapshot the due ones so a callback that adds timers does not run them this pass.
   const double n = now();
   std::vector<uint32_t> due;
@@ -54,6 +54,7 @@ double Loop::runOnce() {
   std::sort(due.begin(), due.end(), [&](uint32_t a, uint32_t b) {
     double da = 0, db = 0; for (auto& t : timers_) { if (t.id == a) da = t.due; if (t.id == b) db = t.due; } return da < db; });
   for (uint32_t id : due) {
+    if (stop && *stop) break;
     size_t i = 0; for (; i < timers_.size(); ++i) if (timers_[i].id == id) break;
     if (i == timers_.size() || timers_[i].dead) continue;
     Task fn = timers_[i].fn;  // copy: the callback may clear or reallocate timers_

@@ -10,8 +10,8 @@ import { installCaches } from './cache.js'
 export function install(g) {
   const N = g.__native, S = N?.storage
   if (!S?.features) return
-  // Blobs and Files in stored values (localforage stores Blobs): the native clone keeps them (storage_bind.cpp).
-  if (g.Blob) S.setBlobHooks(g.Blob.prototype, g.File?.prototype ?? Object.create(null))
+  // Blobs and Files in stored values (localforage stores Blobs) are kept by the native clone, which knows the classes
+  // the fetch module registered (host/js/clone.h).
   if (S.features.indexedDB) installIndexedDB(g, S)
   if (S.features.cache) installCaches(g, S)
   // navigator.storage with what the files hold (the files of this origin under the app's data directory) and the

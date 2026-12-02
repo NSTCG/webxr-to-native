@@ -84,6 +84,26 @@ void syncRemove(uint32_t h) {
 
 }  // namespace wgl
 
+// A draw with transform feedback active and RASTERIZER_DISCARD on runs with framebuffer 0 bound for that draw alone
+// (webgl_bind.h). Nothing the page can see changes: its binding is back before the next call, so getParameter,
+// framebuffer calls between draws, disabling discard or binding another framebuffer all meet the page's own state.
+// g_tfBegun only spares every other draw the GL queries: set by begin and resume, cleared by end.
+static bool g_tfBegun = false;
+void wglBeginTransformFeedback(GLenum mode) { glBeginTransformFeedback(mode); g_tfBegun = true; }
+void wglEndTransformFeedback() { glEndTransformFeedback(); g_tfBegun = false; }
+void wglResumeTransformFeedback() { glResumeTransformFeedback(); g_tfBegun = true; }
+static GLint discardedDrawFb() {
+  if (!g_tfBegun || !glIsEnabled(GL_RASTERIZER_DISCARD)) return 0;
+  GLint active = 0, paused = 0; glGetIntegerv(GL_TRANSFORM_FEEDBACK_ACTIVE, &active); glGetIntegerv(GL_TRANSFORM_FEEDBACK_PAUSED, &paused);
+  if (!active || paused) return 0;
+  GLint fb = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
+  if (fb) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+  return fb;
+}
+static void restoreDrawFb(GLint fb) { if (fb) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fb); }
+void wglDrawArrays(GLenum mode, GLint first, GLsizei count) { GLint fb = discardedDrawFb(); glDrawArrays(mode, first, count); restoreDrawFb(fb); }
+void wglDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instances) { GLint fb = discardedDrawFb(); glDrawArraysInstanced(mode, first, count, instances); restoreDrawFb(fb); }
+
 namespace {
 using wgl::Args; using wgl::View;
 
@@ -936,9 +956,9 @@ inline void endDrawId(GLint loc) { if (loc == kDrawIdAttrib && g_mdi.attrib >= 0
 // 3 elements instanced (counts, offsets, instances).
 void runMultiDraw(int variant, GLenum mode, GLenum type, GLint n, GLint loc, const GLint* l0, const GLint* l1, const GLint* l2) {
   for (GLint i = 0; i < n; i++) {
-    if (variant == 0) { if (l1[i] <= 0) continue; setDrawId(loc, i); glDrawArrays(mode, l0[i], l1[i]); }
+    if (variant == 0) { if (l1[i] <= 0) continue; setDrawId(loc, i); wglDrawArrays(mode, l0[i], l1[i]); }
     else if (variant == 1) { if (l0[i] <= 0) continue; setDrawId(loc, i); glDrawElements(mode, l0[i], type, (const void*)(intptr_t)l1[i]); }
-    else if (variant == 2) { if (l1[i] <= 0 || l2[i] <= 0) continue; setDrawId(loc, i); glDrawArraysInstanced(mode, l0[i], l1[i], l2[i]); }
+    else if (variant == 2) { if (l1[i] <= 0 || l2[i] <= 0) continue; setDrawId(loc, i); wglDrawArraysInstanced(mode, l0[i], l1[i], l2[i]); }
     else { if (l0[i] <= 0 || l2[i] <= 0) continue; setDrawId(loc, i); glDrawElementsInstanced(mode, l0[i], type, (const void*)(intptr_t)l1[i], l2[i]); }
   }
   endDrawId(loc);
@@ -969,7 +989,7 @@ void f_multiDrawArraysWEBGL(const Args& a) {
     for (GLint i = 0; i < drawcount; i++) {
       if (counts.p[i] <= 0) continue;
       setDrawId(loc, i);
-      glDrawArrays(mode, firsts.p[i], counts.p[i]);
+      wglDrawArrays(mode, firsts.p[i], counts.p[i]);
     }
     endDrawId(loc);
   });
@@ -1000,7 +1020,7 @@ void f_multiDrawArraysInstancedWEBGL(const Args& a) {
     for (GLint i = 0; i < drawcount; i++) {
       if (counts.p[i] <= 0 || inst.p[i] <= 0) continue;
       setDrawId(loc, i);
-      glDrawArraysInstanced(mode, firsts.p[i], counts.p[i], inst.p[i]);
+      wglDrawArraysInstanced(mode, firsts.p[i], counts.p[i], inst.p[i]);
     }
     endDrawId(loc);
   });

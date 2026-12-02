@@ -42,6 +42,28 @@ if (cfg.media?.camera === true && phone) console.warn('pack: camera capture (hos
 // The room's shared space (the WebXR `shared` reference space): host.json xr.sharedSpaces; its manifest permissions
 // (android/app/src/sharedspaces) only then. The host reads the same key to ask the runtime for the extensions.
 const sharedSpaces = cfg.xr?.sharedSpaces === true && !phone
+// navigator.horizon (the Meta Platform SDK): a Quest APK whose host.json names its app (app.metaAppId) carries the
+// SDK's loader, Maven Central's libovrplatformloader.so (tools/setup.sh), which the host opens at run time.
+// A string of digits: a JSON number past 2^53 is rounded by every parser on the way, and Platform init then fails.
+if (app.metaAppId != null && (typeof app.metaAppId !== 'string' || !/^[0-9]+$/.test(app.metaAppId))) { console.error(`app.metaAppId must be a string of digits ("${app.metaAppId}"), as the Developer Dashboard shows it`); process.exit(2) }
+const metaPlatform = !phone && app.metaAppId != null
+const metaLoader = join(root, 'third_party/ovr_platform_android/lib/arm64-v8a/libovrplatformloader.so')
+// app.cloudBackup: Android Auto Backup of the app's files (localStorage, IndexedDB, the game's saves), which Meta
+// Cloud Backup syncs between a person's headsets. Off by default: a store build opts in.
+const cloudBackup = app.cloudBackup === true && !phone
+// What a backup holds (written for every Android build, the manifest names it): localStorage and the origin's IndexedDB
+// databases (host/storage: storage/<origin dir>/idb/), nothing else. The Cache API store re-downloads, and a game that
+// precaches its assets would otherwise go over the backup quota (100 MB on Meta's Cloud Backup), and then no backup
+// is made at all. Spatial anchors (xr-anchors.txt) and the code cache belong to one headset.
+function writeBackupRules() {
+  let origin = String(cfg.web?.origin ?? 'https://app.local').replace(/\/+$/, '')
+  for (const p of ['https://', 'http://']) if (origin.startsWith(p)) { origin = p.slice(0, -3) + '_' + origin.slice(p.length); break }
+  const dir = origin.replace(/[^A-Za-z0-9._-]/g, '_') || 'default'  // host/storage/storage_bind.cpp originDirName
+  const rules = `    <include domain="file" path="localStorage.json"/>\n    <include domain="file" path="storage/${dir}/idb/"/>\n`
+  const xml = join(root, 'android/app/build/host-res/xml'); mkdirSync(xml, { recursive: true })
+  writeFileSync(join(xml, 'host_backup_rules.xml'), `<?xml version="1.0" encoding="utf-8"?>\n<!-- Android 11 and lower. Written by tools/pack.mjs. -->\n<full-backup-content>\n${rules}</full-backup-content>\n`)
+  writeFileSync(join(xml, 'host_data_extraction_rules.xml'), `<?xml version="1.0" encoding="utf-8"?>\n<!-- Android 12 and later. Written by tools/pack.mjs. -->\n<data-extraction-rules>\n  <cloud-backup>\n${rules.replace(/^    /gm, '      ')}  </cloud-backup>\n  <device-transfer>\n${rules.replace(/^    /gm, '      ')}  </device-transfer>\n</data-extraction-rules>\n`)
+}
 // Intl (WP-24): js.intl links V8 with ICU (third_party/v8-intl) in place of the stock Android V8, which has none.
 const intl = opt('--stage') ? cfg.js?.intl === true : ensureV8Intl(cfg)
 // Video elements: VP9/VP8 through libvpx (host.json video.elements); native decoding and <video> playback. The APK
@@ -56,6 +78,7 @@ const orientation = { landscape: 'userLandscape', portrait: 'userPortrait', any:
 
 // env from tools/env.sh (the Android toolchain): not for --stage, which also runs where there is no bash (Windows)
 const stageOnly = opt('--stage')
+if (metaPlatform && !stageOnly && !existsSync(metaLoader)) { console.error(`app.metaAppId: ${metaLoader} missing (run tools/setup.sh)`); process.exit(2) }
 const env = { ...process.env }
 if (!stageOnly) for (const kv of execFileSync('bash', ['-c', 'source "$1" && env -0', '_', join(root, 'tools/env.sh')], { encoding: 'utf8' }).split('\0')) {
   const i = kv.indexOf('='); if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1)
@@ -103,8 +126,11 @@ if (webDist) {
   const excluded = (rel, isDir) => exclude.some(({ re, dir, anyDepth }) => (!dir || isDir) && (re.test(rel) || (anyDepth && re.test(rel.slice(rel.lastIndexOf('/') + 1)))))
   cpSync(dist, join(assets, 'www'), { recursive: true, filter: (src) => { const rel = src.slice(dist.length + 1).split(sep).join('/'); return rel === '' || !excluded(rel, statSync(src).isDirectory()) } })
   const html = readFileSync(join(dist, 'index.html'), 'utf8')
-  const entry = html.match(/<script[^>]+type="module"[^>]+src="([^"]+)"/)?.[1] ?? html.match(/__bootLoad\(["']([^"']+)["']\)/)?.[1]
-  if (!entry) { console.error('index.html has no module entry'); process.exit(2) }
+  // web.entry names the module for a page whose index.html starts it from a classic <script src> (one that adds the
+  // module's script element): the host does not run index.html's own <script src> elements.
+  const entry = cfg.web.entry ?? html.match(/<script[^>]+type="module"[^>]+src="([^"]+)"/)?.[1] ?? html.match(/__bootLoad\(["']([^"']+)["']\)/)?.[1]
+  if (!entry) { console.error('index.html has no module entry (host.json web.entry names one)'); process.exit(2) }
+  if (cfg.web.entry && !existsSync(join(dist, entry.replace(/^\.?\//, '')))) { console.error(`web.entry: ${entry} not found in ${dist}`); process.exit(2) }
   const elements = pageElements(html)
   // web.inlineScripts: true runs index.html's classic inline scripts before the entry (runtime/src/boot.js); the
   // manifest carries their text. Off, a page's inline startup code is skipped, as it always was.
@@ -152,7 +178,7 @@ writeFileSync(join(assets, 'host.json'), JSON.stringify(manifest, null, 2))
 // 2a. the licences of the third-party code this build contains (tools/notices.mjs, licenses/): every app built
 // from the toolkit carries them. --host names the desktop or Apple host a stage is for (the builders pass it).
 const noticeHost = stageOnly ? (opt('--host') ?? 'desktop') : (phone ? 'phone' : 'quest')
-const platformSdk = !stageOnly && !phone && existsSync(join(root, 'third_party/ovr_platform_sdk/Include/OVR_Platform.h'))
+const platformSdk = !stageOnly && metaPlatform
 writeFileSync(join(assets, 'THIRD_PARTY_NOTICES.txt'), notices(root, noticeHost, { webrtc, webrtcMedia: microphone, svg, storage, intl, video, platformSdk }))
 let bytes = 0; const walk = d => { for (const e of readdirSync(d, { withFileTypes: true })) e.isDirectory() ? walk(join(d, e.name)) : bytes += statSync(join(d, e.name)).size }; walk(assets)
 console.log(`assets: ${(bytes / 1e6).toFixed(1)} MB`)
@@ -164,7 +190,14 @@ if (app.splash) {
   const splash = resolve(cfgDir, app.splash)
   if (!existsSync(splash)) { console.error(`app.splash not found: ${splash}`); process.exit(2) }
   try { execFileSync('magick', [splash, '-colorspace', 'sRGB', '-resize', '2048x2048>', '-strip', `PNG32:${join(assets, 'vr_splash.png')}`]) }
-  catch (e) { if (!stageOnly || !/\.png$/i.test(splash)) throw e; cpSync(splash, join(assets, 'vr_splash.png')) }  // no ImageMagick (a Windows stage): the PNG as it is
+  catch (e) {  // no ImageMagick (Windows): a PNG that already fits goes in as it is. Any other magick failure stands.
+    if (e.code !== 'ENOENT') throw e
+    const head = readFileSync(splash).subarray(0, 24)  // signature, then IHDR: width at byte 16, height at 20
+    const png = head.length === 24 && head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) && head.toString('latin1', 12, 16) === 'IHDR'
+    if (!png || head.readUInt32BE(16) > 2048 || head.readUInt32BE(20) > 2048) { console.error(`app.splash: ImageMagick (magick) is not installed, and ${splash} is not a PNG of at most 2048x2048 px to use as it is`); process.exit(2) }
+    console.warn(`app.splash: no ImageMagick; ${splash} goes in unconverted (colour space and metadata as they are)`)
+    cpSync(splash, join(assets, 'vr_splash.png'))
+  }
   osSplash = true
   console.log(`os splash: ${splash}`)
 }
@@ -194,13 +227,14 @@ if (cfg.steam?.lib) {
 }
 
 // 3. gradle
+writeBackupRules()
 const task = release ? 'assembleRelease' : 'assembleDebug'
 const versionCode = app.versionCode ?? Math.floor(Date.now() / 60000) % 2000000000
-const gradleArgs = [task, `-Phost.package=${pkg}`, `-Phost.appName=${name}`, `-Phost.versionCode=${versionCode}`, `-Phost.versionName=${appVersion(cfg, cfgPath)}`, `-Phost.osSplash=${osSplash}`, `-Phost.formFactor=${phone ? 'phone' : 'quest'}`, `-Phost.orientation=${orientation}`, `-Phost.webrtc=${webrtc}`, `-Phost.canvasText=${canvasText}`, `-Phost.svg=${svg}`, `-Phost.microphone=${microphone}`, `-Phost.camera=${camera}`, `-Phost.sharedSpaces=${sharedSpaces}`, `-Phost.intl=${intl}`, `-Phost.storage=${storage}`, `-Phost.video=${video}`, '--console=plain', '-q']
+const gradleArgs = [task, `-Phost.package=${pkg}`, `-Phost.appName=${name}`, `-Phost.versionCode=${versionCode}`, `-Phost.versionName=${appVersion(cfg, cfgPath)}`, `-Phost.osSplash=${osSplash}`, `-Phost.formFactor=${phone ? 'phone' : 'quest'}`, `-Phost.orientation=${orientation}`, `-Phost.webrtc=${webrtc}`, `-Phost.canvasText=${canvasText}`, `-Phost.svg=${svg}`, `-Phost.microphone=${microphone}`, `-Phost.camera=${camera}`, `-Phost.sharedSpaces=${sharedSpaces}`, `-Phost.intl=${intl}`, `-Phost.storage=${storage}`, `-Phost.video=${video}`, `-Phost.metaPlatform=${metaPlatform}`, `-Phost.cloudBackup=${cloudBackup}`, '--console=plain', '-q']
 const gradleBat = join(root, 'android/gradlew.bat')
 const gradle = process.platform === 'win32' && existsSync(gradleBat) ? gradleBat : existsSync(join(root, 'android/gradlew')) ? join(root, 'android/gradlew') : join(env.ANDROID_HOME ? dirname(dirname(env.ANDROID_HOME)) : root, 'sdk/gradle-8.9/bin/gradle')
 if (!existsSync(join(root, 'android/local.properties'))) writeFileSync(join(root, 'android/local.properties'), `sdk.dir=${(env.ANDROID_HOME ?? '').replace(/\\/g, '/')}\n`)
-console.log(`gradle ${task} package=${pkg}${phone ? ' (phone)' : ''}${webrtc ? ' +webrtc' : ''}${canvasText ? ' +canvasText' : ''}${svg ? ' +svg' : ''}${microphone ? ' +microphone' : ''}${camera ? ' +camera' : ''}${sharedSpaces ? ' +sharedSpaces' : ''}${intl ? ' +intl' : ''}${storage ? ' +storage' : ''}${video ? ' +video' : ''}`)
+console.log(`gradle ${task} package=${pkg}${phone ? ' (phone)' : ''}${webrtc ? ' +webrtc' : ''}${canvasText ? ' +canvasText' : ''}${svg ? ' +svg' : ''}${microphone ? ' +microphone' : ''}${camera ? ' +camera' : ''}${sharedSpaces ? ' +sharedSpaces' : ''}${intl ? ' +intl' : ''}${storage ? ' +storage' : ''}${video ? ' +video' : ''}${metaPlatform ? ' +metaPlatform' : ''}${cloudBackup ? ' +cloudBackup' : ''}`)
 // gradlew.bat is the Windows entry. cmd splits on spaces, so quote those args (the app name).
 const gradleCmd = process.platform === 'win32' ? gradleArgs.map(a => /[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a) : gradleArgs
 const r = spawnSync(gradle, gradleCmd, { cwd: join(root, 'android'), env, stdio: 'inherit', shell: process.platform === 'win32' })
