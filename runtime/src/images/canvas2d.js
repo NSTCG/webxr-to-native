@@ -1,11 +1,14 @@
 // HTMLCanvasElement / OffscreenCanvas over a CPU RGBA8 buffer (`__rgba`), and
 // Canvas 2D for what uikit, the MSDF generator, three's texture resizing and a
-// canvas-texture UI draw: the full affine transform (rotated icons and text),
+// canvas-texture UI draw. The pixel loops (solid rects, nearest blits, glyph
+// coverage, solid path fills) run in __native.img when the host provides them
+// (host/img/raster.cpp); the same JavaScript remains the path otherwise. The
+// API stays here: the full affine transform (rotated icons and text),
 // CSS colours, paths with dashes and joins, rounded rects, gradients, clips,
 // the composite operators (tints) and shadows; path fills and strokes are
 // antialiased (clip masks are not). getContext('webgl2'|'webgl') on the FIRST
 // canvas hands out the host's one GL context through g.__hostCreateWebGLContext (WP-04).
-import { base64Encode, blit, compositePixel, COMPOSITE_MODES, domError, encodePngBytes, flipRows, isUnbounded, parseColor } from './pixels.js'
+import { base64Encode, blit, compositePixel, COMPOSITE_MODES, domError, encodePngBytes, flipRows, isUnbounded, parseColor, shiftRect } from './pixels.js'
 
 const DEFAULT_W = 300, DEFAULT_H = 150
 
@@ -63,8 +66,24 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
   let orderBuf = new Int32Array(256), activeBuf = new Int32Array(256)   // edge offsets by top, and the ones a scanline crosses
   let touchBuf = new Int32Array(64)   // the cov/dif columns a pixel row's crossings wrote (scanFill)
   const gradPx = new Float64Array(4)   // a gradient colour at one pixel
+  let gradLut = new Float64Array(4 * 1024)   // r, g, b, a per column (or row) of a gradient-filled rect
   // Text scratch (__native.img.textMeasure / textRaster): metrics, a glyph-run coverage mask and its box.
+  // Path scratch for __native.img.fillSolid: packed x,y pairs, (start, count) per subpath, and clip rects.
   const textMetrics = new Float64Array(7), textBox = new Int32Array(5), emBox = new Float64Array(2)
+  let pathXY = new Float64Array(256), pathSubs = new Int32Array(64), clipXY = new Int32Array(32)
+  function packPath(path) {
+    let n = 0, ns = 0
+    for (let s = 0; s < path.length; s++) {
+      const sub = path[s]
+      if (sub.length < 2) continue
+      if (pathXY.length < (n + sub.length) * 2) pathXY = new Float64Array(Math.max((n + sub.length) * 2, pathXY.length * 2))
+      if (pathSubs.length < (ns + 1) * 2) pathSubs = new Int32Array(Math.max((ns + 1) * 2, pathSubs.length * 2))
+      pathSubs[ns * 2] = n; pathSubs[ns * 2 + 1] = sub.length
+      for (let i = 0; i < sub.length; i++, n++) { pathXY[n * 2] = sub[i][0]; pathXY[n * 2 + 1] = sub[i][1] }
+      ns++
+    }
+    return ns ? { n, ns } : null
+  }
   let textAlpha = new Uint8Array(64 * 1024)
   let textRgba = new Uint8Array(0)   // colour emoji (textBox[4]): RGBA, straight alpha, grown when text has any
   let boldA = new Uint8Array(0), boldT = new Uint8Array(0), boldRgba = new Uint8Array(0)
@@ -725,7 +744,7 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
   const STATE = ['__fill', '__fillRgba', '__fillGrad', '__filter', '__stroke', '__strokeRgba', '__strokeGrad', '__alpha', '__font', '__opMode', '__clip',
     'textAlign', 'textBaseline', 'direction', 'letterSpacing', 'wordSpacing', 'fontKerning', 'imageSmoothingEnabled', 'imageSmoothingQuality',
     'lineWidth', 'lineCap', 'lineJoin', 'miterLimit', '__dash', 'lineDashOffset', 'shadowBlur', 'shadowColor', 'shadowOffsetX', 'shadowOffsetY',
-    '__a', '__b', '__c', '__d', '__e', '__f']
+    '__a', '__b', '__c', '__d', '__e', '__f', '__viewportFade']
 
   class CanvasRenderingContext2D {
     constructor(canvas) {
@@ -755,6 +774,31 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
       // The transform, as CSS names it: device x = a x + c y + e, y = b x + d y + f.
       this.__a = 1; this.__b = 0; this.__c = 0; this.__d = 1; this.__e = 0; this.__f = 0
       this.__depth = 0
+      // A 1D keep table in viewport space: drawImage multiplies source alpha by it (carousel edge fade).
+      this.__viewportFade = null
+    }
+
+    // keep bytes along the fade axis, plus the device origin of index 0. Null keep means no fade.
+    __fadeArgs() {
+      const f = this.__viewportFade
+      if (!f) return null
+      const n = Math.max(0, Math.round(f.vertical ? f.h * this.__d : f.w * this.__a))
+      const origin = Math.round(f.vertical ? this.__f + f.y * this.__d : this.__e + f.x * this.__a)
+      if (f.keep && f.__n === n && f.__o === origin && f.__sf === f.startFade && f.__ef === f.endFade) return f
+      const keep = new Uint8Array(n)
+      const start = f.startFade, end = f.endFade
+      for (let i = 0; i < n; i++) {
+        const t = n ? (i + 0.5) / n : 0
+        let k = 1
+        if (start > 0 && t < start) k = t / start
+        else if (end < 1 && t > end) k = (1 - t) / (1 - end)
+        keep[i] = Math.round(k * 255)
+      }
+      f.keep = keep
+      f.alongX = !f.vertical
+      f.origin = origin
+      f.__n = n; f.__o = origin; f.__sf = start; f.__ef = end
+      return f
     }
 
     get fillStyle() { return this.__fill }
@@ -972,7 +1016,9 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
       // canvas inside a clip of just the dirty rectangles, and everything outside it has to survive.
       if (k === 2) { scanFill(this.__quad(x, y, w, h), false, cw, this.canvas.__h, (py, xa, xb) => this.__clipSpans(py, xa, xb, (a, b) => { buf.fill(0, (py * cw + a) * 4, (py * cw + b) * 4) }), false, this.__clipBox()); return }
       const r = this.__r
+      const nimg = g.__native && g.__native.img
       this.__forClipRect(r[0], r[1], r[2], r[3], (x0, y0, x1, y1) => {
+        if (nimg && nimg.clearRect && nimg.clearRect(buf, cw, x0, y0, x1, y1)) return
         for (let py = y0; py < y1; py++) buf.fill(0, (py * cw + x0) * 4, (py * cw + x1) * 4)
       })
     }
@@ -990,6 +1036,8 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
       const c = this.__fillRgba, a = c[3] * this.__alpha, mode = this.__mode()
       if (a <= 0 && mode !== 1) return
       const cw = this.canvas.__w
+      const nimg = g.__native && g.__native.img
+      if (nimg && nimg.fillRect && (mode === 0 || mode === 1 || mode === 2) && nimg.fillRect(buf, cw, x0, y0, x1, y1, c[0], c[1], c[2], a, mode)) return
       if (mode === 0 && a >= 255) {
         const first = (y0 * cw + x0) * 4, end = (y0 * cw + x1) * 4
         blendSpan(buf, first, end, c[0], c[1], c[2], 255)
@@ -1021,6 +1069,27 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
         out.data.set(buf.subarray(from, from + span), ((y - sy) * sw + (x0 - sx)) * 4)
       }
       return out
+    }
+    // Move the pixels of the axis-aligned rectangle by (dx, dy) inside it (a carousel scroll of last frame).
+    // Device pixels after the current transform; overlapping, so drawImage of the same canvas cannot do this.
+    // Returns the device box and pixel delta, or null when nothing moved.
+    __shiftRect(x, y, w, h, dx, dy) {
+      const buf = this.canvas.__rgba; if (!buf) return null
+      const x0 = Math.round(this.__e + x * this.__a), y0 = Math.round(this.__f + y * this.__d)
+      const x1 = Math.round(this.__e + (x + w) * this.__a), y1 = Math.round(this.__f + (y + h) * this.__d)
+      const pdx = Math.round(dx * this.__a), pdy = Math.round(dy * this.__d)
+      let rx = Math.min(x0, x1), ry = Math.min(y0, y1), rw = Math.abs(x1 - x0), rh = Math.abs(y1 - y0)
+      const cw = this.canvas.__w, ch = this.canvas.__h
+      if (rx < 0) { rw += rx; rx = 0 }
+      if (ry < 0) { rh += ry; ry = 0 }
+      if (rx + rw > cw) rw = cw - rx
+      if (ry + rh > ch) rh = ch - ry
+      if (!(rw > 0) || !(rh > 0) || (!pdx && !pdy) || Math.abs(pdx) >= rw || Math.abs(pdy) >= rh) return null
+      const nimg = g.__native && g.__native.img
+      if (!(nimg && nimg.shiftRect && nimg.shiftRect(buf, cw, ch, rx, ry, rw, rh, pdx, pdy))) {
+        if (!shiftRect(buf, cw, ch, rx, ry, rw, rh, pdx, pdy)) return null
+      }
+      return { x: rx, y: ry, w: rw, h: rh, dx: pdx, dy: pdy }
     }
     // A straight copy, as the spec has it: no alpha, no transform, no blending.
     putImageData(image, dx, dy, dirtyX, dirtyY, dirtyW, dirtyH) {
@@ -1088,9 +1157,19 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
         const ddx = E + dx * A, ddy = F + dy * D, ddw = dw * A, ddh = dh * D
         const draw = () => {
           const buf = this.__target(), mode = this.__mode(), clip = this.__clip
+          const nimg = g.__native && g.__native.img
           const one = (region) => {
+            const fade = this.__fadeArgs()
+            if (!flt && !bottomUp && nimg && nimg.blit && (mode === 0 || mode === 1)) {
+              const mask = region && !Array.isArray(region) ? region : null
+              const box = mask ? mask.box : region
+              const boxed = !!box
+              if (nimg.blit(buf, cw, ch, pixels, sw0, sh0, sx, sy, sw, sh, ddx, ddy, ddw, ddh, alpha, mode, boxed, boxed ? box[0] : 0, boxed ? box[1] : 0, boxed ? box[2] : 0, boxed ? box[3] : 0,
+                mask ? mask.bits : null, mask ? mask.x : 0, mask ? mask.y : 0, mask ? mask.w : 0, mask ? mask.h : 0,
+                fade ? fade.keep : null, fade ? (fade.alongX ? 1 : 0) : 0, fade ? fade.origin : 0)) return
+            }
             if (flt || bottomUp) blitEx(buf, cw, ch, pixels, sw0, sh0, sx, sy, sw, sh, ddx, ddy, ddw, ddh, alpha, flt, bottomUp, region, mode)
-            else blit(buf, cw, ch, pixels, sw0, sh0, sx, sy, sw, sh, ddx, ddy, ddw, ddh, alpha, region, mode)
+            else blit(buf, cw, ch, pixels, sw0, sh0, sx, sy, sw, sh, ddx, ddy, ddw, ddh, alpha, region, mode, fade ? fade.keep : null, fade ? fade.alongX : false, fade ? fade.origin : 0)
           }
           if (!clip) one(null)
           else if (clip.kind === 'rects') { for (const r of clip.rects) one(r) }
@@ -1196,6 +1275,17 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
         const draw = () => {
           const buf = this.__target(), mode = this.__mode()
           if (grad && !this.__inverse()) return
+          const nimg = textNative
+          if (!grad && (mode === 0 || mode === 1) && nimg && nimg.compositeMask && (!this.__clip || this.__clip.kind === 'rects')) {
+            const scale = c[3] * alpha
+            const paint = (ax, ay, bx1, by1) => {
+              const ix0 = Math.max(x0, ax), iy0 = Math.max(y0, ay), ix1 = Math.min(x1, bx1), iy1 = Math.min(y1, by1)
+              if (ix1 > ix0 && iy1 > iy0) nimg.compositeMask(buf, cw, cover, w, bx, by, ix0, iy0, ix1, iy1, c[0], c[1], c[2], scale, mode)
+            }
+            if (!this.__clip) paint(x0, y0, x1, y1)
+            else this.__forClipRect(x0, y0, x1, y1, paint)
+            return
+          }
           for (let py = y0; py < y1; py++) {
             for (let px = x0, ai = (py - by) * w + (x0 - bx), di = (py * cw + x0) * 4; px < x1; px++, ai++, di += 4) {
               const cov = cover[ai]; if (cov === 0 || !this.__covers(px, py)) continue
@@ -1262,6 +1352,21 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
       if (solid && this.__idle(solid[3] * this.__alpha)) return
       const draw = () => {
         const buf = this.__target(), cw = this.canvas.__w, ch = this.canvas.__h, alpha = this.__alpha, mode = this.__mode()
+        const nimg = g.__native && g.__native.img, clip = this.__clip
+        if (solid && nimg && nimg.fillSolid && (mode === 0 || mode === 1 || mode === 2) && (!clip || clip.kind === 'rects')) {
+          const packed = packPath(path)
+          if (!packed) return
+          if (clip && !clip.rects.length) return
+          const box = this.__clipBox()
+          let nclips = 0
+          if (clip) {
+            const rs = clip.rects
+            if (clipXY.length < rs.length * 4) clipXY = new Int32Array(rs.length * 4)
+            for (let i = 0; i < rs.length; i++) { const rc = rs[i]; clipXY[i * 4] = rc[0]; clipXY[i * 4 + 1] = rc[1]; clipXY[i * 4 + 2] = rc[2]; clipXY[i * 4 + 3] = rc[3] }
+            nclips = rs.length
+          }
+          if (nimg.fillSolid(buf, cw, ch, pathXY, pathSubs, packed.n, packed.ns, evenodd, mode !== 1, solid[0], solid[1], solid[2], solid[3] * alpha, mode, box[0], box[1], box[2], box[3], nclips ? clipXY : null, nclips)) return
+        }
         let row = 0, cover = 1
         const span = (a, b) => {
           if (solid) { if (mode === 0 && b - a < 8) blendShort(buf, (row * cw + a) * 4, (row * cw + b) * 4, solid[0], solid[1], solid[2], solid[3] * alpha * cover); else paintSpan(buf, (row * cw + a) * 4, (row * cw + b) * 4, solid[0], solid[1], solid[2], solid[3] * alpha * cover, mode) }
@@ -1398,9 +1503,10 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
       if (x1 <= x0 || y1 <= y0) return rectsClip([])
       const w = x1 - x0, h = y1 - y0, bits = new Uint8Array(w * h)
       const box = [x0, y0, x1, y1]
-      scanFill(path, evenodd, cw, ch, (py, xa, xb) => {   // spans already inside the box
-        const row = (py - y0) * w
-        for (let x = xa; x < xb; x++) if (this.__covers(x, py)) bits[row + x - x0] = 1
+      // Spans already inside the box, cut by the old clip a span at a time (not a pixel at a time).
+      scanFill(path, evenodd, cw, ch, (py, xa, xb) => {
+        const row = (py - y0) * w - x0
+        this.__clipSpans(py, xa, xb, (a, b) => bits.fill(1, row + a, row + b))
       }, false, box)
       return { kind: 'mask', x: x0, y: y0, w, h, bits, box }
     }
@@ -1486,6 +1592,23 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
         const ldx = p[2] - p[0], ldy = p[3] - p[1], d = ldx * ldx + ldy * ldy
         if (grad.__kind === 'linear' && d > 0) {
           const step = (i0 * ldx + i1 * ldy) / d
+          // A rect whose t does not change down it (or across it) is one colour per column (or row): the native
+          // pixel loops fill it from that colour table in one call.
+          const nimg = g.__native && g.__native.img
+          if (nimg && nimg.fillRectLut && (mode === 0 || mode === 1 || mode === 2) && (x1 - x0) * (y1 - y0) >= 64) {
+            const stepY = (i2 * ldx + i3 * ldy) / d
+            const perColumn = Math.abs(stepY) * (y1 - y0) < 1e-6, perRow = !perColumn && Math.abs(step) * (x1 - x0) < 1e-6
+            if (perColumn || perRow) {
+              const n = perColumn ? x1 - x0 : y1 - y0
+              if (gradLut.length < n * 4) gradLut = new Float64Array(Math.max(n * 4, gradLut.length * 2))
+              for (let k = 0; k < n; k++) {
+                const X = perColumn ? x0 + k + 0.5 : x0 + 0.5, Y = perColumn ? y0 + 0.5 : y0 + k + 0.5
+                const i = index(((i0 * X + i2 * Y + i4 - p[0]) * ldx + (i1 * X + i3 * Y + i5 - p[1]) * ldy) / d)
+                gradLut[k * 4] = table[i]; gradLut[k * 4 + 1] = table[i + 1]; gradLut[k * 4 + 2] = table[i + 2]; gradLut[k * 4 + 3] = table[i + 3] * alpha
+              }
+              if (nimg.fillRectLut(buf, cw, x0, y0, x1, y1, gradLut, n, perColumn, mode)) return
+            }
+          }
           for (let py = y0; py < y1; py++) {
             const X = x0 + 0.5, Y = py + 0.5, row = py * cw * 4
             let t = ((i0 * X + i2 * Y + i4 - p[0]) * ldx + (i1 * X + i3 * Y + i5 - p[1]) * ldy) / d

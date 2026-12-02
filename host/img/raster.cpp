@@ -1,0 +1,436 @@
+#include "img/raster.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace host::img {
+namespace {
+
+// Math.round for a non-negative value: half goes toward +infinity.
+int jsRound(double x) { return (int)std::floor(x + 0.5); }
+
+// A Uint8Array store truncates toward zero.
+uint8_t u8(double v) { return (uint8_t)v; }
+
+// blendPixel in canvas2d.js, inlined the same way blendSpan does.
+void blendPixel(uint8_t* dst, int di, double r, double g, double b, double a) {
+  if (a <= 0) return;
+  if (a >= 255) { dst[di] = u8(r); dst[di + 1] = u8(g); dst[di + 2] = u8(b); dst[di + 3] = 255; return; }
+  const int da = dst[di + 3];
+  if (da == 0) { dst[di] = u8(r); dst[di + 1] = u8(g); dst[di + 2] = u8(b); dst[di + 3] = u8(a); return; }
+  const double sa = a / 255.0, ia = 1.0 - sa, k = (da / 255.0) * ia, oa = sa + k;
+  dst[di] = (uint8_t)jsRound((r * sa + dst[di] * k) / oa);
+  dst[di + 1] = (uint8_t)jsRound((g * sa + dst[di + 1] * k) / oa);
+  dst[di + 2] = (uint8_t)jsRound((b * sa + dst[di + 2] * k) / oa);
+  dst[di + 3] = (uint8_t)jsRound(oa * 255.0);
+}
+
+void paintSpan(uint8_t* buf, int i, int end, double r, double g, double b, double a, int mode) {
+  if (mode == 0) {
+    if (a <= 0) return;
+    if (a >= 255) {
+      for (; i < end; i += 4) { buf[i] = u8(r); buf[i + 1] = u8(g); buf[i + 2] = u8(b); buf[i + 3] = 255; }
+      return;
+    }
+    const double sa = a / 255.0, ia = 1.0 - sa, rs = r * sa, gs = g * sa, bs = b * sa;
+    for (; i < end; i += 4) {
+      const int da = buf[i + 3];
+      if (da == 0) { buf[i] = u8(r); buf[i + 1] = u8(g); buf[i + 2] = u8(b); buf[i + 3] = u8(a); continue; }
+      const double k = (da / 255.0) * ia, oa = sa + k;
+      buf[i] = (uint8_t)jsRound((rs + buf[i] * k) / oa);
+      buf[i + 1] = (uint8_t)jsRound((gs + buf[i + 1] * k) / oa);
+      buf[i + 2] = (uint8_t)jsRound((bs + buf[i + 2] * k) / oa);
+      buf[i + 3] = (uint8_t)jsRound(oa * 255.0);
+    }
+    return;
+  }
+  if (mode == 1) {
+    const int aa = a >= 255 ? 255 : a <= 0 ? 0 : jsRound(a);
+    const uint8_t R = u8(r), G = u8(g), B = u8(b), A = (uint8_t)aa;
+    for (; i < end; i += 4) { buf[i] = R; buf[i + 1] = G; buf[i + 2] = B; buf[i + 3] = A; }
+    return;
+  }
+  if (a <= 0) return;
+  if (a >= 255) { for (; i < end; i += 4) buf[i + 3] = 0; return; }
+  const double k = 1.0 - a / 255.0;
+  for (; i < end; i += 4) buf[i + 3] = (uint8_t)jsRound(buf[i + 3] * k);
+}
+
+bool rectFits(size_t dstBytes, int dstW, int x0, int y0, int x1, int y1) {
+  if (dstW <= 0 || x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0 || x1 > dstW) return false;
+  const size_t last = (size_t)(y1 - 1) * (size_t)dstW + (size_t)x1;
+  return last * 4 <= dstBytes;
+}
+
+void clipSpan(int y, int x0, int x1, const int* clips, int nClips, double r, double g, double b, double a, int mode, uint8_t* dst, int dstW) {
+  if (nClips <= 0) { paintSpan(dst, (y * dstW + x0) * 4, (y * dstW + x1) * 4, r, g, b, a, mode); return; }
+  for (int i = 0; i < nClips; i++) {
+    const int* c = clips + i * 4;
+    if (y < c[1] || y >= c[3]) continue;
+    const int a0 = std::max(x0, c[0]), b0 = std::min(x1, c[2]);
+    if (b0 > a0) paintSpan(dst, (y * dstW + a0) * 4, (y * dstW + b0) * 4, r, g, b, a, mode);
+  }
+}
+
+// Scratch for fillSolid, grown to the largest path seen on this thread. A worker isolate paints on its own thread.
+struct FillScratch {
+  std::vector<double> edges, xs, ws;
+  std::vector<int> order, active;
+  std::vector<float> cov, dif;
+};
+FillScratch& scratch() { thread_local FillScratch s; return s; }
+
+void sift(int* order, const double* edges, int i, int end) {
+  for (;;) {
+    int c = 2 * i + 1;
+    if (c >= end) return;
+    if (c + 1 < end && edges[order[c + 1] + 1] > edges[order[c] + 1]) c++;
+    if (edges[order[c] + 1] <= edges[order[i] + 1]) return;
+    std::swap(order[i], order[c]);
+    i = c;
+  }
+}
+
+int fadeKeepAt(const uint8_t* fade, size_t n, int alongX, int origin, int px, int py) {
+  if (!fade || n == 0) return 255;
+  const int i = alongX ? px - origin : py - origin;
+  if (i < 0 || (size_t)i >= n) return 255;
+  return fade[i];
+}
+
+void blitOpaqueRun(uint8_t* d, const uint8_t* s, int spanW, int mode) {
+  if (mode == 1) { memcpy(d, s, (size_t)spanW * 4); return; }
+  int x = 0;
+  while (x < spanW) {
+    const int a = s[x * 4 + 3];
+    if (a == 255) {
+      int x2 = x + 1;
+      while (x2 < spanW && s[x2 * 4 + 3] == 255) x2++;
+      memcpy(d + x * 4, s + x * 4, (size_t)(x2 - x) * 4);
+      x = x2;
+    } else if (a == 0) {
+      x++;
+    } else {
+      blendPixel(d, x * 4, s[x * 4], s[x * 4 + 1], s[x * 4 + 2], a);
+      x++;
+    }
+  }
+}
+
+}  // namespace
+
+bool fillRect(uint8_t* dst, size_t dstBytes, int dstW, int x0, int y0, int x1, int y1,
+              double r, double g, double b, double a, int mode) {
+  if (!dst || (mode != 0 && mode != 1 && mode != 2) || !rectFits(dstBytes, dstW, x0, y0, x1, y1)) return false;
+  if (mode == 0 && a <= 0) return true;
+  if (mode == 0 && a >= 255) {
+    paintSpan(dst, (y0 * dstW + x0) * 4, (y0 * dstW + x1) * 4, r, g, b, 255, 0);
+    const int rowBytes = (x1 - x0) * 4;
+    const uint8_t* first = dst + (y0 * dstW + x0) * 4;
+    for (int y = y0 + 1; y < y1; y++) memcpy(dst + (y * dstW + x0) * 4, first, (size_t)rowBytes);
+    return true;
+  }
+  for (int y = y0; y < y1; y++) paintSpan(dst, (y * dstW + x0) * 4, (y * dstW + x1) * 4, r, g, b, a, mode);
+  return true;
+}
+
+bool clearRect(uint8_t* dst, size_t dstBytes, int dstW, int x0, int y0, int x1, int y1) {
+  if (!dst || !rectFits(dstBytes, dstW, x0, y0, x1, y1)) return false;
+  if (x0 == 0 && x1 == dstW) { memset(dst + (size_t)y0 * dstW * 4, 0, (size_t)(y1 - y0) * dstW * 4); return true; }
+  const int n = (x1 - x0) * 4;
+  for (int y = y0; y < y1; y++) memset(dst + ((size_t)y * dstW + x0) * 4, 0, (size_t)n);
+  return true;
+}
+
+bool blit(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
+          const uint8_t* src, size_t srcBytes, int srcW, int srcH,
+          double sx, double sy, double sw, double sh, double dx, double dy, double dw, double dh,
+          double alpha, int mode, bool useClip, int clipX0, int clipY0, int clipX1, int clipY1,
+          const uint8_t* mask, size_t maskBytes, int maskX, int maskY, int maskW, int maskH,
+          const uint8_t* fadeKeep, size_t fadeBytes, int fadeAlongX, int fadeOrigin) {
+  if (!dst || !src || (mode != 0 && mode != 1)) return false;
+  if (mask && (maskW <= 0 || maskH <= 0 || (size_t)maskW * (size_t)maskH > maskBytes)) return false;
+  if (fadeKeep && fadeBytes == 0) fadeKeep = nullptr;
+  if (!(sw > 0) || !(sh > 0) || dw == 0 || dh == 0 || (!(alpha > 0) && mode != 1)) return true;
+  if ((size_t)dstW * dstH * 4 > dstBytes || (size_t)srcW * srcH * 4 > srcBytes || dstW <= 0 || srcW <= 0) return false;
+  bool mirrorX = false, mirrorY = false;
+  if (dw < 0) { dx += dw; dw = -dw; mirrorX = true; }
+  if (dh < 0) { dy += dh; dh = -dh; mirrorY = true; }
+  int x0 = std::max(0, (int)std::floor(dx)), x1 = std::min(dstW, (int)std::ceil(dx + dw));
+  int y0 = std::max(0, (int)std::floor(dy)), y1 = std::min(dstH, (int)std::ceil(dy + dh));
+  if (useClip) { x0 = std::max(x0, clipX0); y0 = std::max(y0, clipY0); x1 = std::min(x1, clipX1); y1 = std::min(y1, clipY1); }
+  if (mask) { x0 = std::max(x0, maskX); y0 = std::max(y0, maskY); x1 = std::min(x1, maskX + maskW); y1 = std::min(y1, maskY + maskH); }
+  if (x1 <= x0 || y1 <= y0) return true;
+  if (!mask && !mirrorX && !mirrorY && alpha >= 1 && (mode == 0 || mode == 1) && dw == sw && dh == sh && sx == (int)sx && sy == (int)sy && dx == (int)dx && dy == (int)dy) {
+    const int spanW = x1 - x0, sox = (int)sx + (x0 - (int)dx), soy = (int)sy + (y0 - (int)dy), rows = y1 - y0;
+    if (sox >= 0 && soy >= 0 && sox + spanW <= srcW && soy + rows <= srcH) {
+      for (int row = 0; row < rows; row++) {
+        const uint8_t* s = src + ((size_t)(soy + row) * srcW + sox) * 4;
+        uint8_t* d = dst + ((size_t)(y0 + row) * dstW + x0) * 4;
+        const int py = y0 + row;
+        if (!fadeKeep || !fadeAlongX) {
+          const int keep = fadeKeepAt(fadeKeep, fadeBytes, fadeAlongX, fadeOrigin, x0, py);
+          if (keep == 255) { blitOpaqueRun(d, s, spanW, mode); continue; }
+          if (keep == 0) {
+            if (mode == 1) memset(d, 0, (size_t)spanW * 4);
+            continue;
+          }
+          for (int x = 0; x < spanW; x++) {
+            const double sa = s[x * 4 + 3] * (keep / 255.0);
+            if (mode == 0) blendPixel(d, x * 4, s[x * 4], s[x * 4 + 1], s[x * 4 + 2], sa);
+            else {
+              const int aa = sa >= 255 ? 255 : sa <= 0 ? 0 : jsRound(sa);
+              uint8_t* p = d + x * 4;
+              p[0] = s[x * 4]; p[1] = s[x * 4 + 1]; p[2] = s[x * 4 + 2]; p[3] = (uint8_t)aa;
+            }
+          }
+          continue;
+        }
+        for (int x = 0; x < spanW; ) {
+          const int keep = fadeKeepAt(fadeKeep, fadeBytes, 1, fadeOrigin, x0 + x, py);
+          if (keep == 255) {
+            int x2 = x + 1;
+            while (x2 < spanW && fadeKeepAt(fadeKeep, fadeBytes, 1, fadeOrigin, x0 + x2, py) == 255) x2++;
+            blitOpaqueRun(d + x * 4, s + x * 4, x2 - x, mode);
+            x = x2;
+          } else if (keep == 0) {
+            if (mode == 1) { d[x * 4] = d[x * 4 + 1] = d[x * 4 + 2] = d[x * 4 + 3] = 0; }
+            x++;
+          } else {
+            const double sa = s[x * 4 + 3] * (keep / 255.0);
+            if (mode == 0) blendPixel(d, x * 4, s[x * 4], s[x * 4 + 1], s[x * 4 + 2], sa);
+            else {
+              const int aa = sa >= 255 ? 255 : sa <= 0 ? 0 : jsRound(sa);
+              uint8_t* p = d + x * 4;
+              p[0] = s[x * 4]; p[1] = s[x * 4 + 1]; p[2] = s[x * 4 + 2]; p[3] = (uint8_t)aa;
+            }
+            x++;
+          }
+        }
+      }
+      return true;
+    }
+  }
+  for (int py = y0; py < y1; py++) {
+    double v = (py + 0.5 - dy) / dh;
+    if (v < 0 || v >= 1) continue;
+    if (mirrorY) v = 1 - v;
+    const int syy = (int)std::floor(sy + v * sh);
+    if (syy < 0 || syy >= srcH) continue;
+    const uint8_t* mrow = mask ? mask + (size_t)(py - maskY) * maskW - maskX : nullptr;
+    const int rowKeep = fadeKeep && !fadeAlongX ? fadeKeepAt(fadeKeep, fadeBytes, 0, fadeOrigin, x0, py) : 255;
+    if (!fadeAlongX && rowKeep == 0 && mode == 0) continue;
+    for (int px = x0; px < x1; px++) {
+      if (mrow && !mrow[px]) continue;
+      double u = (px + 0.5 - dx) / dw;
+      if (u < 0 || u >= 1) continue;
+      if (mirrorX) u = 1 - u;
+      const int sxx = (int)std::floor(sx + u * sw);
+      if (sxx < 0 || sxx >= srcW) continue;
+      const int keep = fadeAlongX ? fadeKeepAt(fadeKeep, fadeBytes, 1, fadeOrigin, px, py) : rowKeep;
+      if (keep == 0 && mode == 0) continue;
+      const int si = (syy * srcW + sxx) * 4;
+      double sa = alpha >= 1 ? src[si + 3] : src[si + 3] * alpha;
+      if (keep != 255) sa = sa * keep / 255.0;
+      if (mode == 0) blendPixel(dst, (py * dstW + px) * 4, src[si], src[si + 1], src[si + 2], sa);
+      else {
+        const int aa = sa >= 255 ? 255 : sa <= 0 ? 0 : jsRound(sa);
+        uint8_t* d = dst + (py * dstW + px) * 4;
+        d[0] = src[si]; d[1] = src[si + 1]; d[2] = src[si + 2]; d[3] = (uint8_t)aa;
+      }
+    }
+  }
+  return true;
+}
+
+bool fillRectLut(uint8_t* dst, size_t dstBytes, int dstW, int x0, int y0, int x1, int y1,
+                 const double* lut, size_t lutEntries, bool perColumn, int mode) {
+  if (!dst || !lut || (mode != 0 && mode != 1 && mode != 2) || !rectFits(dstBytes, dstW, x0, y0, x1, y1)) return false;
+  if (lutEntries < (size_t)(perColumn ? x1 - x0 : y1 - y0)) return false;
+  for (int y = y0; y < y1; y++) {
+    if (!perColumn) {
+      const double* c = lut + (size_t)(y - y0) * 4;
+      double a = c[3] > 254.999 ? 255 : c[3];
+      if (a > 0 || mode == 1) paintSpan(dst, (y * dstW + x0) * 4, (y * dstW + x1) * 4, c[0], c[1], c[2], a, mode);
+      continue;
+    }
+    for (int x = x0; x < x1; x++) {
+      const double* c = lut + (size_t)(x - x0) * 4;
+      double a = c[3] > 254.999 ? 255 : c[3];
+      if (a <= 0 && mode != 1) continue;
+      const int i = (y * dstW + x) * 4;
+      if (mode == 0) blendPixel(dst, i, c[0], c[1], c[2], a);
+      else paintSpan(dst, i, i + 4, c[0], c[1], c[2], a, mode);
+    }
+  }
+  return true;
+}
+
+bool compositeMask(uint8_t* dst, size_t dstBytes, int dstW,
+                   const uint8_t* cover, size_t coverBytes, int coverW,
+                   int bx, int by, int x0, int y0, int x1, int y1,
+                   double r, double g, double b, double scale, int mode) {
+  if (!dst || !cover || (mode != 0 && mode != 1) || coverW <= 0) return false;
+  if (x1 <= x0 || y1 <= y0) return true;
+  if (!rectFits(dstBytes, dstW, x0, y0, x1, y1)) return false;
+  const int need = ((y1 - 1 - by) * coverW + (x1 - 1 - bx) + 1);
+  if (x0 < bx || y0 < by || need < 0 || (size_t)need > coverBytes) return false;
+  for (int py = y0; py < y1; py++) {
+    const int row = (py - by) * coverW + (x0 - bx);
+    for (int px = x0, ai = row; px < x1; px++, ai++) {
+      const int cov = cover[ai];
+      if (cov == 0) continue;
+      const double a = scale * cov / 255.0;
+      if (mode == 0) blendPixel(dst, (py * dstW + px) * 4, r, g, b, a);
+      else {
+        const int aa = a >= 255 ? 255 : a <= 0 ? 0 : jsRound(a);
+        uint8_t* d = dst + (py * dstW + px) * 4;
+        d[0] = u8(r); d[1] = u8(g); d[2] = u8(b); d[3] = (uint8_t)aa;
+      }
+    }
+  }
+  return true;
+}
+
+bool fillSolid(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
+               const double* xy, int nPoints, const int* subs, int nSubs,
+               bool evenodd, bool aa, double r, double g, double b, double a, int mode,
+               int boxX0, int boxY0, int boxX1, int boxY1, const int* clips, int nClips) {
+  if (!dst || (mode != 0 && mode != 1 && mode != 2) || dstW <= 0 || dstH <= 0) return false;
+  if ((size_t)dstW * dstH * 4 > dstBytes) return false;
+  if (nPoints < 0 || nSubs < 0 || (nPoints > 0 && !xy) || (nSubs > 0 && !subs)) return false;
+  int total = 0;
+  for (int s = 0; s < nSubs; s++) total += subs[s * 2 + 1];
+  if (!total) return true;
+  FillScratch& sc = scratch();
+  if ((int)sc.edges.size() < total * 5) sc.edges.resize((size_t)std::max(total * 5, (int)sc.edges.size() * 2));
+  double* edges = sc.edges.data();
+  int ne = 0;
+  double minY = 1e300, maxY = -1e300, minX = 1e300, maxX = -1e300;
+  for (int s = 0; s < nSubs; s++) {
+    const int start = subs[s * 2], n = subs[s * 2 + 1];
+    if (n < 2 || start < 0 || start + n > nPoints) return false;
+    for (int i = 0; i < n; i++) {
+      const double ax = xy[(start + i) * 2], ay = xy[(start + i) * 2 + 1];
+      const int j = i + 1 < n ? i + 1 : 0;
+      const double bx = xy[(start + j) * 2], by = xy[(start + j) * 2 + 1];
+      if (ay == by) continue;
+      const int o = ne * 5;
+      if (ay < by) { edges[o] = ax; edges[o + 1] = ay; edges[o + 2] = bx; edges[o + 3] = by; edges[o + 4] = 1; }
+      else { edges[o] = bx; edges[o + 1] = by; edges[o + 2] = ax; edges[o + 3] = ay; edges[o + 4] = -1; }
+      ne++;
+      minY = std::min(minY, std::min(ay, by)); maxY = std::max(maxY, std::max(ay, by));
+      minX = std::min(minX, std::min(ax, bx)); maxX = std::max(maxX, std::max(ax, bx));
+    }
+  }
+  if (!ne) return true;
+  int y0 = std::max(0, (int)std::floor(minY)), y1 = std::min(dstH, (int)std::ceil(maxY));
+  int bx0 = std::max(0, (int)std::floor(minX)), bx1 = std::min(dstW, (int)std::ceil(maxX));
+  y0 = std::max(y0, boxY0); y1 = std::min(y1, boxY1); bx0 = std::max(bx0, boxX0); bx1 = std::min(bx1, boxX1);
+  if (!(y1 > y0) || !(bx1 > bx0)) return true;
+  if ((int)sc.xs.size() < ne) { const int n = std::max(ne, (int)sc.xs.size() * 2); sc.xs.resize(n); sc.ws.resize(n); }
+  if ((int)sc.order.size() < ne) { const int n = std::max(ne, (int)sc.order.size() * 2); sc.order.resize(n); sc.active.resize(n); }
+  double* xs = sc.xs.data(); double* ws = sc.ws.data();
+  int* order = sc.order.data(); int* active = sc.active.data();
+  for (int i = 0; i < ne; i++) order[i] = i * 5;
+  for (int i = (ne >> 1) - 1; i >= 0; i--) sift(order, edges, i, ne);
+  for (int end = ne - 1; end > 0; end--) { std::swap(order[0], order[end]); sift(order, edges, 0, end); }
+  int next = 0, na = 0;
+  const int bw = bx1 - bx0;
+  const int lines = aa ? 4 : 1;
+  const double weight = 1.0 / lines;
+  if (aa) {
+    if ((int)sc.cov.size() < bw + 2) { const int n = std::max(bw + 2, (int)sc.cov.size() * 2); sc.cov.assign(n, 0); sc.dif.assign(n, 0); }
+  }
+  float* cov = sc.cov.data(); float* dif = sc.dif.data();
+  for (int py = y0; py < y1; py++) {
+    if (aa) { std::fill(cov, cov + bw + 1, 0.f); std::fill(dif, dif + bw + 1, 0.f); }
+    int lo = bw, hi = 0;
+    for (int line = 0; line < lines; line++) {
+      const double sy = py + (line + 0.5) * weight;
+      while (next < ne && edges[order[next] + 1] <= sy) active[na++] = order[next++];
+      int nx = 0, live = 0;
+      for (int k = 0; k < na; k++) {
+        const int o = active[k];
+        const double ey1 = edges[o + 3];
+        if (sy >= ey1) continue;
+        active[live++] = o;
+        const double ex0 = edges[o], ey0 = edges[o + 1];
+        const double x = ex0 + (sy - ey0) * (edges[o + 2] - ex0) / (ey1 - ey0), w = edges[o + 4];
+        int j = nx - 1;
+        while (j >= 0 && xs[j] > x) { xs[j + 1] = xs[j]; ws[j + 1] = ws[j]; j--; }
+        xs[j + 1] = x; ws[j + 1] = w; nx++;
+      }
+      na = live;
+      int wind = 0;
+      for (int i = 0; i < nx - 1; i++) {
+        wind += evenodd ? 1 : (int)ws[i];
+        if (!(evenodd ? (wind & 1) == 1 : wind != 0)) continue;
+        if (!aa) {
+          const int xa = std::max(bx0, jsRound(xs[i])), xb = std::min(bx1, jsRound(xs[i + 1]));
+          if (xb > xa) clipSpan(py, xa, xb, clips, nClips, r, g, b, a, mode, dst, dstW);
+          continue;
+        }
+        const double xa = std::max((double)bx0, xs[i]) - bx0, xb = std::min((double)bx1, xs[i + 1]) - bx0;
+        if (!(xb > xa)) continue;
+        const int ia = (int)std::floor(xa), ib = (int)std::floor(xb);
+        if (ia < lo) lo = ia;
+        if (ib >= hi) hi = ib < bw ? ib + 1 : bw;
+        // Float32Array reads promote to float64, so the add is double and the store rounds back.
+        if (ia == ib) cov[ia] = (float)((double)cov[ia] + (xb - xa) * weight);
+        else {
+          cov[ia] = (float)((double)cov[ia] + (ia + 1 - xa) * weight);
+          dif[ia + 1] = (float)((double)dif[ia + 1] + weight);
+          dif[ib] = (float)((double)dif[ib] - weight);
+          cov[ib] = (float)((double)cov[ib] + (xb - ib) * weight);
+        }
+      }
+    }
+    if (!aa || hi <= lo) continue;
+    double acc = 0;
+    for (int x = lo; x < hi;) {
+      acc += (double)dif[x];
+      const double c = (double)cov[x] + acc;
+      cov[x] = 0; dif[x] = 0;
+      if (c < 0.004) { x++; continue; }
+      if (c <= 0.996) { clipSpan(py, bx0 + x, bx0 + x + 1, clips, nClips, r, g, b, a * c, mode, dst, dstW); x++; continue; }
+      int e = x + 1;
+      for (; e < hi; e++) { const double nxt = acc + (double)dif[e]; if ((double)cov[e] + nxt <= 0.996) break; acc = nxt; cov[e] = 0; dif[e] = 0; }
+      clipSpan(py, bx0 + x, bx0 + e, clips, nClips, r, g, b, a, mode, dst, dstW);
+      x = e;
+    }
+  }
+  return true;
+}
+
+bool shiftRect(uint8_t* dst, size_t dstBytes, int dstW, int dstH, int x, int y, int w, int h, int dx, int dy) {
+  if (!dst || dstW <= 0 || dstH <= 0 || w <= 0 || h <= 0) return false;
+  if (x < 0 || y < 0 || x + w > dstW || y + h > dstH) return false;
+  if ((size_t)dstW * (size_t)dstH * 4 > dstBytes) return false;
+  if (dx == 0 && dy == 0) return true;
+  const int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+  if (adx >= w || ady >= h) return true;
+  const int srcX = x + (dx > 0 ? 0 : adx);
+  const int srcY = y + (dy > 0 ? 0 : ady);
+  const int dstX = x + (dx > 0 ? adx : 0);
+  const int dstY = y + (dy > 0 ? ady : 0);
+  const int cw = w - adx, ch = h - ady;
+  const size_t rowBytes = (size_t)cw * 4;
+  const size_t stride = (size_t)dstW * 4;
+  if (dy > 0) {
+    for (int row = ch - 1; row >= 0; --row) {
+      std::memmove(dst + (size_t)(dstY + row) * stride + (size_t)dstX * 4,
+                   dst + (size_t)(srcY + row) * stride + (size_t)srcX * 4, rowBytes);
+    }
+  } else {
+    for (int row = 0; row < ch; ++row) {
+      std::memmove(dst + (size_t)(dstY + row) * stride + (size_t)dstX * 4,
+                   dst + (size_t)(srcY + row) * stride + (size_t)srcX * 4, rowBytes);
+    }
+  }
+  return true;
+}
+
+}  // namespace host::img

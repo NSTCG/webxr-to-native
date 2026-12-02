@@ -143,7 +143,43 @@ function compositeOther(dst, di, r, g, b, a, mode) {
 // destination rect (dx, dy, dw, dh) of dst (dstW × dstH): nearest-neighbour,
 // source-over, globalAlpha applied. Negative dw/dh mirror the picture.
 // clip is a device rect [x0, y0, x1, y1] or a mask {kind:'mask', x, y, w, h, bits}; mode as compositePixel.
-export function blit(dst, dstW, dstH, src, srcW, srcH, sx, sy, sw, sh, dx, dy, dw, dh, alpha, clip, mode = 0) {
+function fadeKeepAt(fadeKeep, fadeAlongX, fadeOrigin, px, py) {
+  if (!fadeKeep) return 255
+  const i = fadeAlongX ? px - fadeOrigin : py - fadeOrigin
+  if (i < 0 || i >= fadeKeep.length) return 255
+  return fadeKeep[i]
+}
+
+// Move the pixels of (x, y, w, h) by (dx, dy) inside that rectangle. Overlap-safe (memmove).
+export function shiftRect(dst, dstW, dstH, x, y, w, h, dx, dy) {
+  if (!(dstW > 0) || !(dstH > 0) || !(w > 0) || !(h > 0)) return false
+  if (x < 0 || y < 0 || x + w > dstW || y + h > dstH) return false
+  if (dst.length < dstW * dstH * 4) return false
+  dx = dx | 0; dy = dy | 0
+  if (!dx && !dy) return true
+  const adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy
+  if (adx >= w || ady >= h) return true
+  const srcX = x + (dx > 0 ? 0 : adx)
+  const srcY = y + (dy > 0 ? 0 : ady)
+  const dstX = x + (dx > 0 ? adx : 0)
+  const dstY = y + (dy > 0 ? ady : 0)
+  const cw = w - adx, ch = h - ady
+  const rowBytes = cw * 4, stride = dstW * 4
+  if (dy > 0) {
+    for (let row = ch - 1; row >= 0; row--) {
+      const from = (srcY + row) * stride + srcX * 4
+      dst.copyWithin((dstY + row) * stride + dstX * 4, from, from + rowBytes)
+    }
+  } else {
+    for (let row = 0; row < ch; row++) {
+      const from = (srcY + row) * stride + srcX * 4
+      dst.copyWithin((dstY + row) * stride + dstX * 4, from, from + rowBytes)
+    }
+  }
+  return true
+}
+
+export function blit(dst, dstW, dstH, src, srcW, srcH, sx, sy, sw, sh, dx, dy, dw, dh, alpha, clip, mode = 0, fadeKeep = null, fadeAlongX = false, fadeOrigin = 0) {
   if (!(sw > 0) || !(sh > 0) || dw === 0 || dh === 0 || (!(alpha > 0) && mode !== 1)) return
   let mirrorX = false, mirrorY = false
   if (dw < 0) { dx += dw; dw = -dw; mirrorX = true }
@@ -153,9 +189,9 @@ export function blit(dst, dstW, dstH, src, srcW, srcH, sx, sy, sw, sh, dx, dy, d
   const mask = clip && clip.kind === 'mask' ? clip : null
   if (Array.isArray(clip)) { x0 = Math.max(x0, clip[0]); y0 = Math.max(y0, clip[1]); x1 = Math.min(x1, clip[2]); y1 = Math.min(y1, clip[3]) }
   if (x1 <= x0 || y1 <= y0) return
-  // An unscaled, unmirrored copy at whole pixels, nothing masked: each row copied as it is (what compositePixel's
-  // copy does pixel by pixel: the source bytes, its alpha included).
-  if (mode === 1 && alpha >= 1 && !mask && !mirrorX && !mirrorY && dw === sw && dh === sh &&
+  // An unscaled, unmirrored copy at whole pixels, nothing masked or faded: each row copied as it is (what
+  // compositePixel's copy does pixel by pixel: the source bytes, its alpha included).
+  if (mode === 1 && alpha >= 1 && !mask && !fadeKeep && !mirrorX && !mirrorY && dw === sw && dh === sh &&
       Number.isInteger(dx) && Number.isInteger(dy) && Number.isInteger(sx) && Number.isInteger(sy)) {
     const ox = sx - dx, oy = sy - dy
     const cx0 = Math.max(x0, -ox), cx1 = Math.min(x1, srcW - ox), cy0 = Math.max(y0, -oy), cy1 = Math.min(y1, srcH - oy)
@@ -173,6 +209,8 @@ export function blit(dst, dstW, dstH, src, srcW, srcH, sx, sy, sw, sh, dx, dy, d
     if (mirrorY) v = 1 - v
     const syy = Math.floor(sy + v * sh)
     if (syy < 0 || syy >= srcH) continue
+    const rowKeep = fadeKeep && !fadeAlongX ? fadeKeepAt(fadeKeep, false, fadeOrigin, x0, py) : 255
+    if (!fadeAlongX && rowKeep === 0 && mode === 0) continue
     for (let px = x0; px < x1; px++) {
       if (mask && (px < mask.x || py < mask.y || px >= mask.x + mask.w || py >= mask.y + mask.h || !mask.bits[(py - mask.y) * mask.w + (px - mask.x)])) continue
       let u = (px + 0.5 - dx) / dw
@@ -180,8 +218,11 @@ export function blit(dst, dstW, dstH, src, srcW, srcH, sx, sy, sw, sh, dx, dy, d
       if (mirrorX) u = 1 - u
       const sxx = Math.floor(sx + u * sw)
       if (sxx < 0 || sxx >= srcW) continue
+      const keep = fadeAlongX ? fadeKeepAt(fadeKeep, true, fadeOrigin, px, py) : rowKeep
+      if (keep === 0 && mode === 0) continue
       const si = (syy * srcW + sxx) * 4
-      const a = alpha >= 1 ? src[si + 3] : src[si + 3] * alpha
+      let a = alpha >= 1 ? src[si + 3] : src[si + 3] * alpha
+      if (keep !== 255) a = a * keep / 255
       compositePixel(dst, (py * dstW + px) * 4, src[si], src[si + 1], src[si + 2], a, mode)
     }
   }

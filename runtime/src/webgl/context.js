@@ -555,10 +555,13 @@ export class WebGL2RenderingContext {
   }
   // An image-source upload hands GL exactly the rect it asked for (pixels.js prepareImageUpload), so GL's own unpack
   // row length, skips and image height must not apply to it: zeroed around the call when the page set any of them.
-  _sourceUpload(call) {
-    const p = this._pixel
-    if (!(p.rowLength || p.skipPixels || p.skipRows || p.skipImages || p.imageHeight)) return call()
-    N.pixelStorei(GL.UNPACK_ROW_LENGTH, 0); N.pixelStorei(GL.UNPACK_SKIP_PIXELS, 0); N.pixelStorei(GL.UNPACK_SKIP_ROWS, 0)
+  // When `u` is a window of a persistent bitmap (u.unpackRowLength), GL reads that rectangle through ROW_LENGTH /
+  // SKIP_* instead, with no copy.
+  _sourceUpload(call, u) {
+    const p = this._pixel, win = u && u.unpackRowLength
+    if (!win && !(p.rowLength || p.skipPixels || p.skipRows || p.skipImages || p.imageHeight)) return call()
+    N.pixelStorei(GL.UNPACK_ROW_LENGTH, win ? u.unpackRowLength : 0); N.pixelStorei(GL.UNPACK_SKIP_PIXELS, win ? u.unpackSkipPixels | 0 : 0)
+    N.pixelStorei(GL.UNPACK_SKIP_ROWS, win ? u.unpackSkipRows | 0 : 0)
     N.pixelStorei(GL.UNPACK_SKIP_IMAGES, 0); N.pixelStorei(GL.UNPACK_IMAGE_HEIGHT, 0)
     try { return call() } finally {
       N.pixelStorei(GL.UNPACK_ROW_LENGTH, p.rowLength); N.pixelStorei(GL.UNPACK_SKIP_PIXELS, p.skipPixels); N.pixelStorei(GL.UNPACK_SKIP_ROWS, p.skipRows)
@@ -974,7 +977,7 @@ export class WebGL2RenderingContext {
     const u = prepareImageUpload(this._pixel, source, format, type, this._scratch, (m) => this._warn(m), sizeFromSource ? undefined : width | 0, sizeFromSource ? undefined : height | 0)
     if (!u) throw new TypeError('texImage2D: the image source carries no pixels')
     this._ensureCurrent()  // the source may have been another canvas's WebGL context (troika's SDF atlas): its readback switched the GL to it
-    this._sourceUpload(() => N.texImage2D(target, level, internalformat, u.width, u.height, border, u.format, u.type, u.data, 0))
+    this._sourceUpload(() => N.texImage2D(target, level, internalformat, u.width, u.height, border, u.format, u.type, u.data, 0), u)
     this._noteFormat(target, level, internalformat)
   }
   // texSubImage2D(target, level, xoffset, yoffset, format, type, source)
@@ -995,7 +998,7 @@ export class WebGL2RenderingContext {
     const u = prepareImageUpload(this._pixel, source, format, type, this._scratch, (m) => this._warn(m), sizeFromSource ? undefined : width | 0, sizeFromSource ? undefined : height | 0)
     if (!u) throw new TypeError('texSubImage2D: the image source carries no pixels')
     this._ensureCurrent()
-    this._sourceUpload(() => N.texSubImage2D(target, level, xo, yo, u.width, u.height, u.format, u.type, u.data, 0))
+    this._sourceUpload(() => N.texSubImage2D(target, level, xo, yo, u.width, u.height, u.format, u.type, u.data, 0), u)
   }
   texStorage2D(target, levels, internalformat, width, height) {
     this._ensureCurrent()
@@ -1011,8 +1014,8 @@ export class WebGL2RenderingContext {
   }
   // texImage3D(target, level, internalformat, width, height, depth, border, format, type, source | pixels | pboOffset | null[, srcOffset])
   // An image source is one slice: flipped / premultiplied as the unpack state asks and cut to w x h like a 2D sub-rect
-  // upload (pixels.js prepareImageUpload). Typed-array pixels go through as given (no flip: per-slice flipping is
-  // undefined for arrays, and three never asks).
+  // upload (pixels.js prepareImageUpload; Wonderland's atlas upload sets UNPACK_FLIP_Y_WEBGL). Typed-array pixels go
+  // through as given (no flip: per-slice flipping is undefined for arrays, and three never asks).
   texImage3D(target, level, internalformat, w, h, d, border, format, type, pixels, srcOffset) {
     this._ensureCurrent()
     if (isImageSource(pixels)) {
@@ -1020,17 +1023,25 @@ export class WebGL2RenderingContext {
       const u = prepareImageUpload(this._pixel, pixels, format, type, this._scratch, (m) => this._warn(m), w | 0, h | 0)
       if (!u) throw new TypeError('texImage3D: the image source carries no pixels')
       this._ensureCurrent()
-      return this._sourceUpload(() => N.texImage3D(target, level, internalformat, w, h, d, border, u.format, u.type, u.data, 0))
+      return this._sourceUpload(() => N.texImage3D(target, level, internalformat, w, h, d, border, u.format, u.type, u.data, 0), u)
     }
     N.texImage3D(target, level, internalformat, w, h, d, border, format, type, pixels == null ? null : pixels, srcOffset | 0)
   }
   texSubImage3D(target, level, xo, yo, zo, w, h, d, format, type, pixels, srcOffset) {
     this._ensureCurrent()
+    // A carousel scroll: GPU-copy the dest rectangle by (__scrollDx, __scrollDy) and skip the pixel upload.
+    // UNPACK_FLIP_Y stores canvas-top at high texture Y, so the canvas delta is negated in GL space.
+    // False: the copy did not land (no bound texture, incomplete atlas, …); fall through and upload the CPU bitmap.
+    if (isImageSource(pixels) && pixels.__scrollOnly && typeof N.scrollTexSubImage3D === 'function') {
+      const sdx = pixels.__scrollDx | 0
+      const sdy = this._pixel.flipY ? -(pixels.__scrollDy | 0) : (pixels.__scrollDy | 0)
+      if (N.scrollTexSubImage3D(target, level | 0, xo | 0, yo | 0, zo | 0, w | 0, h | 0, sdx, sdy)) return
+    }
     if (isImageSource(pixels)) {
       pixels = frameSource(pixels); if (pixels === null) return
       const u = prepareImageUpload(this._pixel, pixels, format, type, this._scratch, (m) => this._warn(m), w | 0, h | 0)
       if (!u) throw new TypeError('texSubImage3D: the image source carries no pixels')
-      return this._sourceUpload(() => N.texSubImage3D(target, level, xo, yo, zo, w, h, d, u.format, u.type, u.data, 0))
+      return this._sourceUpload(() => N.texSubImage3D(target, level, xo, yo, zo, w, h, d, u.format, u.type, u.data, 0), u)
     }
     N.texSubImage3D(target, level, xo, yo, zo, w, h, d, format, type, pixels == null ? null : pixels, srcOffset | 0)
   }

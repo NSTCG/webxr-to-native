@@ -9,7 +9,13 @@
 // numeric `width`, `height` and `__rgba` — a Uint8Array (or ArrayBuffer) of
 // width * height * 4 bytes, top-down (bottom-up when `__rgbaBottomUp` is true:
 // a secondary WebGL canvas's readback, GL's own row order), RGBA8, straight
-// alpha unless `__premultiplied` is true. An ImageData-shaped `data` (Uint8ClampedArray)
+// alpha unless `__premultiplied` is true. A window of a larger persistent
+// bitmap (the canvas's own `__rgba`, kept for the life of the canvas) is
+// `__rowStride` pixels per row and `__originX` / `__originY`: `width` ×
+// `height` is the rectangle to upload, not the bitmap. Nothing is read back
+// from the GPU; a straight RGBA8 window is the bitmap pointer plus
+// UNPACK_ROW_LENGTH / UNPACK_SKIP_*, and a flip or a format change copies
+// only that rectangle. An ImageData-shaped `data` (Uint8ClampedArray)
 // is accepted as a fallback. The rows are converted to the requested format
 // (RGBA / RGB / RG / RED / LUMINANCE / LUMINANCE_ALPHA / ALPHA, UNSIGNED_BYTE
 // only — any other type is uploaded as RGBA8 with the caller's internalformat
@@ -118,12 +124,25 @@ function sourcePixels(source) {
   return p
 }
 
+// A rectangle inside a larger top-down bitmap, or null when `source` is the whole tightly packed image.
+// The bitmap stays where it is; the upload reads this window and nothing else.
+function imageWindow(source, w, h) {
+  if (source.__rgbaBottomUp) return null
+  const ox = source.__originX | 0, oy = source.__originY | 0, stride = source.__rowStride | 0
+  if (!ox && !oy && !(stride > w)) return null
+  const row = stride > 0 ? stride : w
+  if (ox < 0 || oy < 0 || ox + w > row) return null
+  return { stride: row, ox, oy }
+}
+
 // An image-source upload. Returns { data, width, height, format, type } for the native call, or null when the source carries no pixels.
 // `rectW`/`rectH`, the size an explicit-size call asks for (texSubImage2D/3D with width and height, texImage2D/3D with
 // them), make it a WebGL 2 sub-rectangle upload: the rect at (UNPACK_SKIP_PIXELS, UNPACK_SKIP_ROWS) in the source's own
 // top-down rows, at the source's width (UNPACK_ROW_LENGTH and UNPACK_ALIGNMENT do not apply to a source), then flipped
 // when UNPACK_FLIP_Y asks, as a browser does. The data returned is exactly that rect, so the native call must not apply
-// GL's skip and row length again (context.js zeroes them around it). Rows or columns past the source are zero.
+// GL's skip and row length again (context.js zeroes them around it), unless the result carries unpackRowLength /
+// unpackSkipPixels / unpackSkipRows: then data is the whole bitmap a windowed source lives in, and GL reads the
+// rect through those. Rows or columns past the source are zero.
 // Wonderland uploads a canvas's dirty rectangle at its origin this way (Texture.updateSubImage with x = y = 0): the
 // whole canvas went to GL with the rect's size, every row read at the wrong stride.
 export function prepareImageUpload(state, source, format, type, scratch, warn, rectW, rectH) {
@@ -133,6 +152,9 @@ export function prepareImageUpload(state, source, format, type, scratch, warn, r
   const w = sub ? rectW | 0 : W, h = sub ? rectH | 0 : H
   const src = sourcePixels(source)
   if (!src) return null
+  const win = imageWindow(source, W, H)
+  if (win && H > 0 && W > 0 && ((win.oy + H - 1) * win.stride + win.ox + W) * 4 > src.byteLength) return null
+  const stride = win ? win.stride : W, ox = win ? win.ox : 0, oy = win ? win.oy : 0
   if (type !== GL.UNSIGNED_BYTE) {
     if (warn) warn('texImage2D: image source uploaded as RGBA/UNSIGNED_BYTE (asked for type 0x' + type.toString(16) + ')')
     format = GL.RGBA; type = GL.UNSIGNED_BYTE
@@ -144,7 +166,13 @@ export function prepareImageUpload(state, source, format, type, scratch, warn, r
   const bottomUp = !!source.__rgbaBottomUp
   // Rows already bottom-up are what flipY asks for: flip only when the two disagree (none for three's flipY=true).
   const flip = h > 1 && !!state.flipY !== bottomUp
-  if (!sub && format === GL.RGBA && !premul && !flip && ((w * 4) % state.alignment) === 0) {
+  // A window of a persistent bitmap (a canvas's dirty rect) is the bitmap itself, with GL skipping to the rectangle
+  // (context.js _sourceUpload sets ROW_LENGTH / SKIP_* from this): no second buffer, no readback.
+  if (win && format === GL.RGBA && !premul && !flip && ((stride * 4) % state.alignment) === 0 &&
+      sx >= 0 && sy >= 0 && sx + w <= W && sy + h <= H) {
+    return { data: src, width: w, height: h, format, type, unpackRowLength: stride, unpackSkipPixels: ox + sx, unpackSkipRows: oy + sy }
+  }
+  if (!sub && !win && format === GL.RGBA && !premul && !flip && ((w * 4) % state.alignment) === 0) {
     return { data: src.byteLength === w * h * 4 ? src : src.subarray(0, w * h * 4), width: w, height: h, format, type }
   }
   const rowBytes = alignUp(w * comps, state.alignment)
@@ -157,7 +185,7 @@ export function prepareImageUpload(state, source, format, type, scratch, warn, r
     let d = y * rowBytes
     if (row < 0 || row >= H || sx < 0 || n < w) out.fill(0, d, d + rowBytes)
     if (row < 0 || row >= H || sx < 0) continue
-    let s = (row * W + sx) * 4
+    let s = ((oy + row) * stride + ox + sx) * 4
     if (format === GL.RGBA) {
       if (!premul) { out.set(src.subarray(s, s + n * 4), d); continue }
       for (let x = 0; x < n; x++, s += 4, d += 4) {
