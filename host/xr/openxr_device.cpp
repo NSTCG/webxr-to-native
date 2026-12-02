@@ -410,7 +410,19 @@ bool OpenXrDevice::pollEvents() {
         else if (state_ == XR_SESSION_STATE_EXITING || state_ == XR_SESSION_STATE_LOSS_PENDING) return false;
         break; }
       case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING: HOST_LOGE("instance loss pending"); return false;
-      case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: refChanged_ = true; updateBounds(); break;
+      case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: {
+        // A recentre moves LOCAL (and usually STAGE with it): the page's local and local-floor follow LOCAL, so only
+        // a LOCAL change is a `reset` for the page, sent once that change applies. A STAGE change alone (the runtime
+        // announces one when the session starts, and on a boundary change) only updates the bounds.
+        auto* e = (XrEventDataReferenceSpaceChangePending*)&ev;
+        const bool local = e->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL, same = local && lastResetAt_ && e->changeTime <= lastResetAt_;
+        if (local && !same) {
+          const XrTime deadline = e->changeTime + 300000000;  // 300 ms in ns (referenceSpaceReset)
+          if (!refPending_ || deadline > refDeadline_) refDeadline_ = deadline;
+          refPending_ = true;
+        }
+        HOST_LOGI("reference space %d changes at %lld (pose valid %d)%s", (int)e->referenceSpaceType, (long long)e->changeTime, (int)e->poseValid, !local ? "" : same ? ", the recentre already reset" : ", reset pending");
+        updateBounds(); break; }
       case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB: { auto* e = (XrEventDataDisplayRefreshRateChangedFB*)&ev; rate_ = e->toDisplayRefreshRate; rateChanged_ = true; HOST_LOGI("refresh rate %.0f -> %.0f", e->fromDisplayRefreshRate, e->toDisplayRefreshRate); break; }
       case XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED: HOST_LOGI("interaction profile changed"); renderModels_.markDirty(); break;
       case XR_TYPE_EVENT_DATA_INTERACTION_RENDER_MODELS_CHANGED_EXT: renderModels_.markDirty(); break;

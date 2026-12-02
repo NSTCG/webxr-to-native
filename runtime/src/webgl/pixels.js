@@ -119,8 +119,18 @@ function sourcePixels(source) {
 }
 
 // An image-source upload. Returns { data, width, height, format, type } for the native call, or null when the source carries no pixels.
-export function prepareImageUpload(state, source, format, type, scratch, warn) {
-  const w = source.width | 0, h = source.height | 0
+// `rectW`/`rectH`, the size an explicit-size call asks for (texSubImage2D/3D with width and height, texImage2D/3D with
+// them), make it a WebGL 2 sub-rectangle upload: the rect at (UNPACK_SKIP_PIXELS, UNPACK_SKIP_ROWS) in the source's own
+// top-down rows, at the source's width (UNPACK_ROW_LENGTH and UNPACK_ALIGNMENT do not apply to a source), then flipped
+// when UNPACK_FLIP_Y asks, as a browser does. The data returned is exactly that rect, so the native call must not apply
+// GL's skip and row length again (context.js zeroes them around it). Rows or columns past the source are zero.
+// Wonderland uploads a canvas's dirty rectangle at its origin this way (Texture.updateSubImage with x = y = 0): the
+// whole canvas went to GL with the rect's size, every row read at the wrong stride.
+export function prepareImageUpload(state, source, format, type, scratch, warn, rectW, rectH) {
+  const W = source.width | 0, H = source.height | 0
+  const sub = rectW !== undefined && ((rectW | 0) !== W || (rectH | 0) !== H || (state.skipPixels | 0) !== 0 || (state.skipRows | 0) !== 0)
+  const sx = sub ? state.skipPixels | 0 : 0, sy = sub ? state.skipRows | 0 : 0
+  const w = sub ? rectW | 0 : W, h = sub ? rectH | 0 : H
   const src = sourcePixels(source)
   if (!src) return null
   if (type !== GL.UNSIGNED_BYTE) {
@@ -131,47 +141,53 @@ export function prepareImageUpload(state, source, format, type, scratch, warn) {
   if (comps === undefined || format === GL.RGBA_INTEGER || format === GL.RGB_INTEGER || format === GL.RG_INTEGER || format === GL.RED_INTEGER ||
       format === GL.DEPTH_COMPONENT || format === GL.DEPTH_STENCIL) { format = GL.RGBA; comps = 4 }
   const premul = state.premultiply && !source.__premultiplied
+  const bottomUp = !!source.__rgbaBottomUp
   // Rows already bottom-up are what flipY asks for: flip only when the two disagree (none for three's flipY=true).
-  const flip = h > 1 && !!state.flipY !== !!source.__rgbaBottomUp
-  if (format === GL.RGBA && !premul && !flip && ((w * 4) % state.alignment) === 0) {
+  const flip = h > 1 && !!state.flipY !== bottomUp
+  if (!sub && format === GL.RGBA && !premul && !flip && ((w * 4) % state.alignment) === 0) {
     return { data: src.byteLength === w * h * 4 ? src : src.subarray(0, w * h * 4), width: w, height: h, format, type }
   }
   const rowBytes = alignUp(w * comps, state.alignment)
   const total = rowBytes * h
   const out = scratch.get(total)
+  const n = Math.max(0, Math.min(w, W - sx))   // the pixels of each row that lie inside the source
   for (let y = 0; y < h; y++) {
-    let s = (flip ? h - 1 - y : y) * w * 4
+    const top = state.flipY ? sy + h - 1 - y : sy + y   // the source row, counted from its top
+    const row = bottomUp ? H - 1 - top : top              // where that row is stored
     let d = y * rowBytes
+    if (row < 0 || row >= H || sx < 0 || n < w) out.fill(0, d, d + rowBytes)
+    if (row < 0 || row >= H || sx < 0) continue
+    let s = (row * W + sx) * 4
     if (format === GL.RGBA) {
-      if (!premul) { out.set(src.subarray(s, s + w * 4), d); continue }
-      for (let x = 0; x < w; x++, s += 4, d += 4) {
+      if (!premul) { out.set(src.subarray(s, s + n * 4), d); continue }
+      for (let x = 0; x < n; x++, s += 4, d += 4) {
         const a = src[s + 3]
         if (a === 255) { out[d] = src[s]; out[d + 1] = src[s + 1]; out[d + 2] = src[s + 2] }
         else { out[d] = (src[s] * a + 127) / 255 | 0; out[d + 1] = (src[s + 1] * a + 127) / 255 | 0; out[d + 2] = (src[s + 2] * a + 127) / 255 | 0 }
         out[d + 3] = a
       }
     } else if (format === GL.RGB) {
-      for (let x = 0; x < w; x++, s += 4, d += 3) {
+      for (let x = 0; x < n; x++, s += 4, d += 3) {
         const a = premul ? src[s + 3] : 255
         if (a === 255) { out[d] = src[s]; out[d + 1] = src[s + 1]; out[d + 2] = src[s + 2] }
         else { out[d] = (src[s] * a + 127) / 255 | 0; out[d + 1] = (src[s + 1] * a + 127) / 255 | 0; out[d + 2] = (src[s + 2] * a + 127) / 255 | 0 }
       }
     } else if (format === GL.RG) {
-      for (let x = 0; x < w; x++, s += 4, d += 2) {
+      for (let x = 0; x < n; x++, s += 4, d += 2) {
         const a = premul ? src[s + 3] : 255
         out[d] = a === 255 ? src[s] : (src[s] * a + 127) / 255 | 0
         out[d + 1] = a === 255 ? src[s + 1] : (src[s + 1] * a + 127) / 255 | 0
       }
     } else if (format === GL.LUMINANCE_ALPHA) {
-      for (let x = 0; x < w; x++, s += 4, d += 2) {
+      for (let x = 0; x < n; x++, s += 4, d += 2) {
         const a = src[s + 3]
         out[d] = premul && a !== 255 ? (src[s] * a + 127) / 255 | 0 : src[s]
         out[d + 1] = a
       }
     } else if (format === GL.ALPHA) {
-      for (let x = 0; x < w; x++, s += 4, d += 1) out[d] = src[s + 3]
+      for (let x = 0; x < n; x++, s += 4, d += 1) out[d] = src[s + 3]
     } else {  // LUMINANCE, RED
-      for (let x = 0; x < w; x++, s += 4, d += 1) {
+      for (let x = 0; x < n; x++, s += 4, d += 1) {
         const a = premul ? src[s + 3] : 255
         out[d] = a === 255 ? src[s] : (src[s] * a + 127) / 255 | 0
       }

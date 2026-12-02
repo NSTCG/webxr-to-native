@@ -82,6 +82,7 @@ class Host {
   double heapMB();
   bool pipeline_ = false;  // gl.pipeline: XR frames recorded one ahead of the GL thread (xrTickPipelined)
   void xrTickPipelined();
+  void dispatchReset(const XrFrameInfo& f);  // a recentre's `reset`, on its first frame (host.cpp)
   static uint32_t opXrBegin(const uint32_t* c);
   static uint32_t opXrEnd(const uint32_t* c);
   double fpsNow_ = 0, jsAvg_ = 0, glBusy_ = 0; unsigned glCallsFrame_ = 0;

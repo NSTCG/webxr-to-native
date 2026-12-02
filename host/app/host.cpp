@@ -416,6 +416,14 @@ uint32_t Host::opXrEnd(const uint32_t* c) {  // [op, PipeEnd]
 // One pipelined XR frame on the host thread: wait, locate, the page's JS, then the GL thread's begin / end queued
 // around it. Nothing here waits for the GL thread (xrWaitFrame does: it returns once the previous frame has begun),
 // so the page's next frame overlaps the GL thread finishing this one.
+// The page's `reset` for a recentre, on the first frame whose poses are in the new origin (located above this call,
+// before the frame's callbacks run): see OpenXrDevice::referenceSpaceReset.
+void Host::dispatchReset(const XrFrameInfo& f) {
+  if (!xr_.referenceSpaceReset(f) || !jsUp_) return;  // called every frame: it follows the views for the jump
+  HOST_LOGI("reference space reset sent to the page at %lld (%s)", (long long)f.displayTime, xr_.lastResetByJump() ? "the views jumped" : "no jump within 300 ms");
+  engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchEvent(iso, ctx, "reset", 0, 0); });
+}
+
 void Host::xrTickPipelined() {
   XrFrameInfo f;
   const double tw = loop_.now();
@@ -425,6 +433,7 @@ void Host::xrTickPipelined() {
   f.colorTexture = f.shouldRender && xr_.swapchainWidth() > 0 ? wgl::kXrImage : 0; f.imageIndex = 0;
   glq::put(kOpXrBegin, f.shouldRender ? 1u : 0u);
   gc_.setInFrame(true);
+  dispatchReset(f);
   if (jsUp_) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
   const double t1 = loop_.now(); jsMs_ += t1 - t0;
   if (f.shouldRender && !shots_.empty()) captureShots(&g_glFrame);  // a sync: reads the GL thread's frame once it has run
@@ -457,7 +466,6 @@ void Host::publishXrState() {
 
 void Host::xrTick() {
   if (jsUp_ && xr_.refreshRateChanged()) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchEvent(iso, ctx, "rate", xr_.refreshRate(), 0); });
-  if (jsUp_ && xr_.referenceSpaceChanged()) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchEvent(iso, ctx, "reset", 0, 0); });
   { bool ok = false; if (jsUp_ && xr_.scene().captureFinished(ok)) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchEvent(iso, ctx, "scenecapture", ok ? 1 : 0, 0); }); }
   if (pipeline_) { xrTickPipelined(); return; }
   XrFrameInfo f;
@@ -473,6 +481,7 @@ void Host::xrTick() {
   gc_.setInFrame(true);  // pre-submit window: a GC pause from here to xrEndFrame's return delays the frame
   if (mode_ == "native-clear") { if (f.shouldRender) clear_.drawXr(f); }
   else if (jsUp_) {
+    dispatchReset(f);
     engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
   }
   const double t1 = loop_.now(); jsMs_ += t1 - t0;
