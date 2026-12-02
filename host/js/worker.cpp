@@ -50,7 +50,10 @@ v8::MaybeLocal<v8::Value> deserialize(v8::Isolate* iso, v8::Local<v8::Context> c
   return de.ReadValue(ctx);
 }
 
-struct WorkerCtx;
+struct WorkerCtx; struct Worker;
+// Whether a worker is still there, for work that finishes on another thread (a fetch on the http pool): it posts to
+// the worker's loop under `mu` only while `w` is set, and the worker clears `w` before it tears its loop down.
+struct Alive { std::mutex mu; Worker* w = nullptr; };
 struct Worker {
   int id; std::string source, url; bool isModule;
   int parent = 0;  // the worker that spawned this one; 0: the page
@@ -62,6 +65,8 @@ struct Worker {
   v8::Isolate* iso = nullptr;
   std::mutex isoMu; bool live = false;  // live: iso may take TerminateExecution from another thread
   WorkerCtx* wc = nullptr;  // this worker's JS side, while run() is running (its loop's tasks see it)
+  std::shared_ptr<Alive> alive = std::make_shared<Alive>();
+  std::atomic<bool> done{false};  // run() has returned: the thread joins at once (a worker that called close())
   Loop loop;
   void run();
   void kill() { stop = true; std::lock_guard<std::mutex> g(isoMu); if (live) iso->TerminateExecution(); }
@@ -80,6 +85,13 @@ std::vector<std::unique_ptr<Worker>> takeTree(int id, int parent, bool self) {
   else for (auto& [k, w] : g_workers) if (w->parent == id) ids.push_back(k);
   for (size_t i = 0; i < ids.size(); ++i) for (auto& [k, w] : g_workers) if (w->parent == ids[i]) ids.push_back(k);
   for (int k : ids) { auto it = g_workers.find(k); out.push_back(std::move(it->second)); g_workers.erase(it); }
+  return out;
+}
+// Takes the workers whose run() has returned (they called self.close(), or failed to start) out of the registry, so
+// they no longer count against kMaxWorkers; their threads have ended and join at once (endAll). Under g_mu.
+std::vector<std::unique_ptr<Worker>> takeFinishedLocked() {
+  std::vector<std::unique_ptr<Worker>> out;
+  for (auto it = g_workers.begin(); it != g_workers.end();) { if (it->second->done) { out.push_back(std::move(it->second)); it = g_workers.erase(it); } else ++it; }
   return out;
 }
 // Stops every worker in `ws`, then joins them children first and destroys them.
@@ -136,7 +148,10 @@ v8::MaybeLocal<v8::Module> workerResolve(v8::Local<v8::Context> ctx, v8::Local<v
 }
 
 // ---- worker-global natives (installed in the worker isolate) ----
-struct WorkerCtx { Worker* w; v8::Global<v8::Function> onmessage; v8::Global<v8::Context> ctx; v8::Global<v8::Function> childMessage, childError; };
+struct WorkerCtx {
+  Worker* w; v8::Global<v8::Function> onmessage; v8::Global<v8::Context> ctx; v8::Global<v8::Function> childMessage, childError;
+  std::map<uint32_t, v8::Global<v8::Function>> fetches; uint32_t nextFetch = 1;  // fetch callbacks, kept on this thread
+};
 
 // ---- what a worker sends up: to the page (parent 0) or onto the parent worker's loop ----
 void errorUp(Worker* w, std::string msg);
@@ -192,13 +207,22 @@ void wFetch(const v8::FunctionCallbackInfo<v8::Value>& a) {
   // Workers fetch over the host http pool; the reply hops back through the worker's loop.
   auto* wc = (WorkerCtx*)externalValue(host::callbackData(a)); v8::Isolate* iso = a.GetIsolate(); if (!a[4]->IsFunction()) return bind::throwType(iso, "fetch(method,url,headers,body,cb)");
   HttpRequest req; req.method = bind::string(a, 0); req.url = bind::string(a, 1); if (a[3]->IsString()) req.body = bind::string(a, 3); else { auto b = bind::bytes(a[3]); if (b.ok) req.body.assign((const char*)b.data, b.len); }
-  auto fn = std::make_shared<v8::Global<v8::Function>>(iso, a[4].As<v8::Function>()); Worker* w = wc->w;
-  g_svc->http->request(std::move(req), [iso, fn, wc, w](HttpResponse r) { auto rr = std::make_shared<HttpResponse>(std::move(r)); w->loop.post([iso, fn, wc, rr] {
-    v8::HandleScope hs(iso); v8::Local<v8::Context> c = wc->ctx.Get(iso); v8::Context::Scope cs(c); v8::TryCatch tc(iso);
-    auto store = v8::ArrayBuffer::NewBackingStore(iso, rr->body.size()); memcpy(store->Data(), rr->body.data(), rr->body.size());
-    v8::Local<v8::Array> hdrs = v8::Array::New(iso, (int)rr->headers.size()); for (size_t i = 0; i < rr->headers.size(); ++i) { auto p = v8::Array::New(iso, 2); p->Set(c, 0, bind::str(iso, rr->headers[i].first)).Check(); p->Set(c, 1, bind::str(iso, rr->headers[i].second)).Check(); hdrs->Set(c, (uint32_t)i, p).Check(); }
-    v8::Local<v8::Value> argv[5] = {v8::Number::New(iso, rr->status), bind::str(iso, rr->statusText), hdrs, v8::ArrayBuffer::New(iso, std::move(store)), rr->error.empty() ? v8::Local<v8::Value>(v8::Null(iso)) : v8::Local<v8::Value>(bind::str(iso, rr->error))};
-    (void)fn->Get(iso)->Call(c, c->Global(), 5, argv); if (tc.HasCaught() && !tc.HasTerminated()) errorUp(wc->w, Engine::toStdString(iso, tc.Exception())); iso->PerformMicrotaskCheckpoint(); }); });
+  // The reply hops to this worker's loop only if the worker is still there (Alive); the callback stays in this worker's
+  // table, so it is used and released on this thread, or dropped with the table before the isolate goes.
+  const uint32_t rid = wc->nextFetch++; wc->fetches.emplace(rid, v8::Global<v8::Function>(iso, a[4].As<v8::Function>()));
+  g_svc->http->request(std::move(req), [alive = wc->w->alive, rid](HttpResponse r) {
+    auto rr = std::make_shared<HttpResponse>(std::move(r));
+    std::lock_guard<std::mutex> g(alive->mu); Worker* w = alive->w; if (!w) return;
+    w->loop.post([w, rid, rr] {
+      WorkerCtx* wc = w->wc; if (!wc) return; auto it = wc->fetches.find(rid); if (it == wc->fetches.end()) return;
+      v8::Isolate* iso = w->iso; v8::HandleScope hs(iso); v8::Local<v8::Function> fn = it->second.Get(iso); wc->fetches.erase(it);
+      v8::Local<v8::Context> c = wc->ctx.Get(iso); v8::Context::Scope cs(c); v8::TryCatch tc(iso);
+      auto store = v8::ArrayBuffer::NewBackingStore(iso, rr->body.size()); memcpy(store->Data(), rr->body.data(), rr->body.size());
+      v8::Local<v8::Array> hdrs = v8::Array::New(iso, (int)rr->headers.size()); for (size_t i = 0; i < rr->headers.size(); ++i) { auto p = v8::Array::New(iso, 2); p->Set(c, 0, bind::str(iso, rr->headers[i].first)).Check(); p->Set(c, 1, bind::str(iso, rr->headers[i].second)).Check(); hdrs->Set(c, (uint32_t)i, p).Check(); }
+      v8::Local<v8::Value> argv[5] = {v8::Number::New(iso, rr->status), bind::str(iso, rr->statusText), hdrs, v8::ArrayBuffer::New(iso, std::move(store)), rr->error.empty() ? v8::Local<v8::Value>(v8::Null(iso)) : v8::Local<v8::Value>(bind::str(iso, rr->error))};
+      (void)fn->Call(c, c->Global(), 5, argv); if (tc.HasCaught() && !tc.HasTerminated()) errorUp(w, Engine::toStdString(iso, tc.Exception())); iso->PerformMicrotaskCheckpoint();
+    });
+  });
 }
 
 // __native.worker inside a worker: the page's five natives, for this worker's own children.
@@ -290,13 +314,15 @@ void Worker::run() {
       if (!more && !stop) { double wait = next < 0 ? 2 : std::min(next, 2.0); std::this_thread::sleep_for(std::chrono::microseconds((int)(wait * 1000))); }
     }
     { auto children = takeTree(id, 0, false); endAll(children); }  // a closed or terminated worker's workers end with it
+    { std::lock_guard<std::mutex> g(alive->mu); alive->w = nullptr; }  // a fetch that completes from now on posts nothing
     this->wc = nullptr;
     loop.clear();  // its timers' and tasks' callbacks hold handles into this isolate: dropped while it is still up
     uninstallWasmInterp();  // its wasm instances and modules (the isolate still up: their handles reset here)
-    wc.onmessage.Reset(); wc.childMessage.Reset(); wc.childError.Reset(); wc.ctx.Reset(); mods.mods.clear(); t_mods = nullptr;
+    wc.onmessage.Reset(); wc.childMessage.Reset(); wc.childError.Reset(); wc.fetches.clear(); wc.ctx.Reset(); mods.mods.clear(); t_mods = nullptr;
   }
   { std::lock_guard<std::mutex> g(isoMu); live = false; }
   iso->Dispose(); iso = nullptr;
+  done = true;
 }
 
 // ---- host-side __native.worker ----
@@ -314,10 +340,13 @@ void spawnFrom(const v8::FunctionCallbackInfo<v8::Value>& a, int parent) {
     }
     if (o->Get(ctx, bind::str(iso, "init")).ToLocal(&v) && !v->IsUndefined()) { if (!serialize(iso, ctx, v, v8::Undefined(iso), w->init)) return; w->hasInit = true; }
   }
+  std::vector<std::unique_ptr<Worker>> finished;
+  struct Reap { std::vector<std::unique_ptr<Worker>>& v; ~Reap() { endAll(v); } } reap{finished};  // joined after g_mu is released
   std::lock_guard<std::mutex> g(g_mu);
+  finished = takeFinishedLocked();
   if (g_workers.size() >= kMaxWorkers) { HOST_LOGE("worker spawn refused: %zu live workers", g_workers.size()); return bind::throwType(iso, "Worker: too many live workers"); }
   if (parent) { auto it = g_workers.find(parent); if (it == g_workers.end() || it->second->stop) return bind::throwType(iso, "Worker: the spawning worker is ending"); }
-  w->id = g_nextId++; Worker* raw = w.get(); int id = w->id; g_workers[id] = std::move(w);
+  w->id = g_nextId++; w->alive->w = w.get(); Worker* raw = w.get(); int id = w->id; g_workers[id] = std::move(w);
   raw->thread = std::thread([raw] { raw->run(); });
   a.GetReturnValue().Set(id);
   if (parent) HOST_LOGI("worker %d spawned by worker %d (%s, %zu bytes)", id, parent, raw->url.c_str(), raw->source.size());

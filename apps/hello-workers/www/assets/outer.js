@@ -24,6 +24,16 @@ const ops = {
     const c = structuredClone({ m: new Map([['k', 1]]), d: new Date(5), u: new Uint8Array([7]), b: new Blob(['blob'], { type: 'text/x-b' }) })
     return { value: { map: c.m instanceof Map && c.m.get('k') === 1, date: c.d instanceof Date && +c.d === 5, bytes: c.u instanceof Uint8Array && c.u[0] === 7, blob: c.b instanceof Blob && c.b.type === 'text/x-b' && (await c.b.text()) === 'blob' } }
   },
+  closers: async () => {  // one-shot workers that close themselves: more of them than the host's limit of live workers
+    const src = URL.createObjectURL(new Blob(['postMessage(1); close()'], { type: 'text/javascript' })); let n = 0
+    for (let i = 0; i < 70; i++) { const w = new Worker(src); await once(w); n++ }
+    return { value: n }
+  },
+  fetchTerminate: async () => {  // terminated with a fetch in flight: its reply must find no worker, not a freed one
+    const src = URL.createObjectURL(new Blob(["fetch('https://example.invalid/slow').catch(() => {}); postMessage('started')"], { type: 'text/javascript' }))
+    for (let i = 0; i < 10; i++) { const w = new Worker(src); await once(w); w.terminate() }
+    await sleep(1500); return { value: 'survived' }
+  },
   grandchild: async () => ({ value: await ask(new Worker('inner.js'), { op: 'nest', data: 'hi' }) }),
 }
 onmessage = async (e) => {

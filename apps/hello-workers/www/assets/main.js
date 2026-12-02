@@ -36,6 +36,10 @@ r = await ask('relay', null, [ch.port2]); const got = await relayed
 check("the page's MessagePort, handed on to a nested worker, reaches it", got === 'via port', show({ ...r, got }))
 r = await ask('clone'); const cv = r.value ?? {}
 check('structuredClone in a worker keeps Maps, Dates, typed arrays and Blobs', cv.map && cv.date && cv.bytes && cv.blob, show(r))
+r = await ask('closers')
+check('workers that close themselves leave the host room for more', r.value === 70, show(r))
+r = await ask('fetchTerminate')
+check('a worker terminated with a fetch in flight', r.value === 'survived', show(r))
 r = await ask('grandchild')
 check('a worker three deep', r.value === 'hi!!', show(r))
 // Feature probes: terminated while the worker prelude still runs. The host logs nothing for them (no "worker N:" error).
