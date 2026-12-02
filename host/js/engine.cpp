@@ -11,33 +11,94 @@ std::string Engine::snapshot_;
 v8::StartupData Engine::startup_;
 
 namespace {
-// Rejections without a handler, held until the microtask checkpoint ends: a handler attached in a later microtask
-// takes them back off (an async function returning a promise that rejected synchronously adopts it one microtask
-// later). What is left is reported, as a browser reports an unhandled rejection after the checkpoint. The main
-// isolate only (the one Engine::init sets the callbacks on), on its own thread.
-struct PendingRejection { v8::Global<v8::Promise> promise; v8::Global<v8::Value> value; };
-std::vector<PendingRejection> g_pendingRejections;
+thread_local Rejections* t_rejections = nullptr;  // the isolate on this thread (the page's on the host thread, one per worker thread)
+}  // namespace
 
-void reportRejections(v8::Isolate* iso, void* engine) {
-  if (g_pendingRejections.empty()) return;
-  std::vector<PendingRejection> list = std::move(g_pendingRejections);
-  g_pendingRejections.clear();
-  v8::HandleScope hs(iso);
-  // A checkpoint the host runs between tasks (Engine::pump) has no context entered: the page's, or ToString of the
-  // reason dereferences an empty one (V8 15.6 on the mac host crashed on hello-js's rejection on purpose).
-  v8::Local<v8::Context> ctx = iso->InContext() ? iso->GetCurrentContext() : ((Engine*)engine)->context();
-  v8::Context::Scope cs(ctx);
-  for (auto& r : list) {
-    v8::Local<v8::Value> v = r.value.Get(iso);
-    std::string text = v.IsEmpty() ? "?" : Engine::toStdString(iso, v);
-    if (!v.IsEmpty() && v->IsObject() && !ctx.IsEmpty()) {
-      auto s = v.As<v8::Object>()->Get(ctx, v8::String::NewFromUtf8Literal(iso, "stack"));
-      if (!s.IsEmpty() && s.ToLocalChecked()->IsString()) text = Engine::toStdString(iso, s.ToLocalChecked());
-    }
-    JS_LOG(ANDROID_LOG_ERROR, "Unhandled promise rejection: %s", text.c_str());
+void Rejections::attach(v8::Isolate* iso, v8::Local<v8::Context> ctx, const char* logPrefix) {
+  iso_ = iso; ctx_.Reset(iso, ctx); prefix_ = logPrefix; t_rejections = this;
+  iso->SetPromiseRejectCallback(onReject);
+  iso->AddMicrotasksCompletedCallback(onCheckpoint, this);
+}
+
+void Rejections::detach() {
+  if (!iso_) return;
+  iso_->RemoveMicrotasksCompletedCallback(onCheckpoint, this);
+  pending_.clear(); notify_.clear(); outstanding_.clear(); handled_.clear(); hook_.Reset(); ctx_.Reset(); post_ = nullptr;
+  if (t_rejections == this) t_rejections = nullptr;
+  iso_ = nullptr;
+}
+
+void Rejections::setHook(v8::Local<v8::Function> hook, std::function<void(std::function<void()>)> post) { hook_.Reset(iso_, hook); post_ = std::move(post); }
+
+// A rejection with no handler is held until the checkpoint ends: a handler attached in a later microtask takes it back
+// off (an async function returning a promise that rejected synchronously adopts it one microtask later).
+void Rejections::onReject(v8::PromiseRejectMessage m) {
+  Rejections* r = t_rejections; if (!r || !r->iso_) return;
+  v8::Isolate* iso = r->iso_; v8::HandleScope hs(iso);
+  v8::Local<v8::Promise> p = m.GetPromise();
+  if (m.GetEvent() == v8::kPromiseRejectWithNoHandler) {
+    v8::Local<v8::Value> v = m.GetValue();
+    r->pending_.push_back({v8::Global<v8::Promise>(iso, p), v8::Global<v8::Value>(iso, v.IsEmpty() ? v8::Undefined(iso).As<v8::Value>() : v)});
+  } else if (m.GetEvent() == v8::kPromiseHandlerAddedAfterReject) {
+    for (auto* list : {&r->pending_, &r->notify_})
+      for (size_t i = 0; i < list->size(); ++i) if ((*list)[i].promise == p) { list->erase(list->begin() + (long)i); return; }
+    for (size_t i = 0; i < r->outstanding_.size(); ++i)
+      if (r->outstanding_[i] == p) { r->outstanding_.erase(r->outstanding_.begin() + (long)i); r->handled_.emplace_back(iso, p); r->schedule(); return; }
   }
 }
-}  // namespace
+
+void Rejections::onCheckpoint(v8::Isolate*, void* self) {
+  auto* r = (Rejections*)self; if (r->pending_.empty()) return;
+  for (auto& e : r->pending_) r->notify_.push_back(std::move(e));
+  r->pending_.clear();
+  r->schedule();
+}
+
+void Rejections::schedule() {
+  if (posted_) return;
+  if (!post_) { flush(); return; }  // no hook yet: log at once, as before the runtime is up
+  posted_ = true; post_([this] { flush(); });
+}
+
+bool Rejections::call(const char* type, v8::Local<v8::Promise> p, v8::Local<v8::Value> reason) {
+  if (hook_.IsEmpty()) return false;
+  v8::Local<v8::Context> ctx = ctx_.Get(iso_); v8::TryCatch tc(iso_);
+  v8::Local<v8::Value> argv[3] = {v8::String::NewFromUtf8(iso_, type).ToLocalChecked(), p, reason}, ret;
+  if (!hook_.Get(iso_)->Call(ctx, ctx->Global(), 3, argv).ToLocal(&ret)) {
+    if (tc.HasCaught() && !tc.HasTerminated()) JS_LOG(ANDROID_LOG_ERROR, "%s%s listener: %s", prefix_, type, Engine::toStdString(iso_, tc.Exception()).c_str());
+    return false;
+  }
+  return ret->IsTrue();
+}
+
+void Rejections::log(v8::Local<v8::Context> ctx, v8::Local<v8::Value> v) {
+  std::string text = v.IsEmpty() ? "?" : Engine::toStdString(iso_, v);
+  if (!v.IsEmpty() && v->IsObject()) {
+    v8::TryCatch tc(iso_);
+    auto s = v.As<v8::Object>()->Get(ctx, v8::String::NewFromUtf8Literal(iso_, "stack"));
+    if (!s.IsEmpty() && s.ToLocalChecked()->IsString()) text = Engine::toStdString(iso_, s.ToLocalChecked());
+  }
+  JS_LOG(ANDROID_LOG_ERROR, "%sUnhandled promise rejection: %s", prefix_, text.c_str());
+}
+
+// HTML's "notify about rejected promises", as a task. A checkpoint the host runs between tasks (Engine::pump) has no
+// context entered, so this enters the isolate's own (V8 15.6 on the mac host crashed in ToString without one).
+void Rejections::flush() {
+  posted_ = false;
+  if (!iso_) return;
+  v8::HandleScope hs(iso_); v8::Local<v8::Context> ctx = ctx_.Get(iso_); v8::Context::Scope cs(ctx);
+  std::vector<Entry> list = std::move(notify_); notify_.clear();
+  for (auto& e : list) {
+    v8::Local<v8::Promise> p = e.promise.Get(iso_);
+    if (p->HasHandler()) continue;  // handled while the task waited
+    v8::Local<v8::Value> reason = e.reason.Get(iso_);
+    if (!call("unhandledrejection", p, reason)) log(ctx, reason);
+    if (!hook_.IsEmpty() && !p->HasHandler()) { outstanding_.emplace_back(iso_, p); outstanding_.back().SetWeak(); }  // a listener may have handled it
+  }
+  std::vector<v8::Global<v8::Promise>> handled = std::move(handled_); handled_.clear();
+  for (auto& h : handled) { v8::Local<v8::Promise> p = h.Get(iso_); call("rejectionhandled", p, p->Result()); }
+  for (size_t i = 0; i < outstanding_.size();) { if (outstanding_[i].IsEmpty()) { outstanding_[i] = std::move(outstanding_.back()); outstanding_.pop_back(); } else ++i; }
+}
 
 v8::Platform* Engine::platform() { return platform_.get(); }
 
@@ -91,29 +152,36 @@ bool Engine::create(const v8::ResourceConstraints* rc) {
     if (!st.IsEmpty()) for (int i = 0; i < st->GetFrameCount(); ++i) { auto f = st->GetFrame(iso, i); char b[512]; snprintf(b, sizeof b, "\n    at %s (%s:%d:%d)", f->GetFunctionName().IsEmpty() ? "<anon>" : Engine::toStdString(iso, f->GetFunctionName()).c_str(), f->GetScriptName().IsEmpty() ? "?" : Engine::toStdString(iso, f->GetScriptName()).c_str(), f->GetLineNumber(), f->GetColumn()); stack += b; }
     JS_LOG(ANDROID_LOG_ERROR, "Uncaught %s (%s:%d)%s", text.c_str(), file.c_str(), line, stack.c_str());
   }, v8::Isolate::kMessageError | v8::Isolate::kMessageWarning);
-  isolate_->SetPromiseRejectCallback([](v8::PromiseRejectMessage m) {
-    v8::Isolate* iso = v8::Isolate::GetCurrent(); v8::HandleScope hs(iso);
-    if (m.GetEvent() == v8::kPromiseRejectWithNoHandler) {
-      v8::Local<v8::Value> v = m.GetValue();
-      g_pendingRejections.push_back({v8::Global<v8::Promise>(iso, m.GetPromise()), v8::Global<v8::Value>(iso, v.IsEmpty() ? v8::Undefined(iso).As<v8::Value>() : v)});
-    } else if (m.GetEvent() == v8::kPromiseHandlerAddedAfterReject) {
-      v8::Local<v8::Promise> p = m.GetPromise();
-      for (size_t i = 0; i < g_pendingRejections.size(); ++i)
-        if (g_pendingRejections[i].promise == p) { g_pendingRejections.erase(g_pendingRejections.begin() + (long)i); break; }
-    }
-  });
-  isolate_->AddMicrotasksCompletedCallback(reportRejections, this);
+  // The page thread may not block: Atomics.wait throws there, as on a browser's main thread (workers may wait).
+  isolate_->SetAllowAtomicsWait(false);
+  isolate_->AddNearHeapLimitCallback(nearHeapLimit, this);
   v8::HandleScope hs(isolate_);
   v8::Local<v8::Context> ctx = v8::Context::New(isolate_);
   context_.Reset(isolate_, ctx);
+  rejections_.attach(isolate_, ctx, "");
   // --expose-gc-as (GcScheduler) installs the gc extension on every context; the host calls the C++ API, the page
   // must not see an extra global.
   { v8::Context::Scope cs(ctx); (void)ctx->Global()->Delete(ctx, v8::String::NewFromUtf8Literal(isolate_, GcScheduler::kGcGlobal)); }
   return true;
 }
 
+// The heap near its limit: raised once by a quarter, with the heap's numbers in the log, so a page that overshoots
+// briefly lives on (and says so); at the raised limit V8's out-of-memory abort follows.
+size_t Engine::nearHeapLimit(void* self, size_t current, size_t initial) {
+  auto* e = (Engine*)self; v8::HeapStatistics hs; e->isolate_->GetHeapStatistics(&hs);
+  if (!e->heapRaised_) {
+    e->heapRaised_ = true; const size_t raised = current + current / 4;
+    HOST_LOGE("JS heap near its limit: used %.1f MB of %.1f MB (limit %.1f MB, initial %.1f MB), external %.1f MB, malloced %.1f MB; raising the limit once to %.1f MB",
+              hs.used_heap_size() / 1048576.0, hs.total_heap_size() / 1048576.0, current / 1048576.0, initial / 1048576.0, hs.external_memory() / 1048576.0, hs.malloced_memory() / 1048576.0, raised / 1048576.0);
+    return raised;
+  }
+  HOST_LOGE("JS heap at its raised limit (%.1f MB, used %.1f MB): out of memory follows", current / 1048576.0, hs.used_heap_size() / 1048576.0);
+  return current;
+}
+
 void Engine::destroy() {
   if (!isolate_) return;
+  { v8::HandleScope hs(isolate_); rejections_.detach(); }
   context_.Reset();
   isolate_->Exit();
   isolate_->Dispose(); isolate_ = nullptr;
@@ -152,20 +220,22 @@ bool Engine::runScript(const std::string& source, const std::string& name, CodeC
       v8::ScriptCompiler::CachedData* cached = cache->load(name, source);
       v8::ScriptCompiler::Source s(src, origin, cached);
       if (!v8::ScriptCompiler::Compile(ctx, &s, cached ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&script)) return;
-      if (!cached || s.GetCachedData()->rejected) { cache_ = cache; uncached_.push_back({v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript()), name, CodeCache::hash(source)}); }
+      const bool rejected = cached && s.GetCachedData()->rejected;
+      cache->counted(cached, rejected);
+      if (rejected) HOST_LOGI("code cache: rejected for %s, compiling afresh", name.c_str());
+      if (!cached || rejected) { cache_ = cache; uncached_.push_back({v8::Global<v8::UnboundScript>(iso, script->GetUnboundScript()), name, CodeCache::hash(source), source.size()}); }
     } else if (!v8::Script::Compile(ctx, src, &origin).ToLocal(&script)) return;
     (void)script->Run(ctx);
   });
 }
 
-void Engine::saveCodeCache() {
-  if (!cache_) return;
+bool Engine::saveCodeCacheStep(size_t& bytes) {
+  if (!cache_ || uncached_.empty()) return false;
   v8::Isolate::Scope is(isolate_); v8::HandleScope hs(isolate_);
-  for (auto& u : uncached_) {
-    std::unique_ptr<v8::ScriptCompiler::CachedData> data(v8::ScriptCompiler::CreateCodeCache(u.script.Get(isolate_)));
-    if (data) { cache_->store(u.name, u.hash, *data); HOST_LOGI("code cache: %s, %d KB", u.name.c_str(), data->length / 1024); }
-  }
-  uncached_.clear();
+  Uncached u = std::move(uncached_.back()); uncached_.pop_back();
+  std::unique_ptr<v8::ScriptCompiler::CachedData> data(v8::ScriptCompiler::CreateCodeCache(u.script.Get(isolate_)));
+  if (data) { bytes += (size_t)data->length; HOST_LOGI("code cache: %s, %d KB", u.name.c_str(), data->length / 1024); cache_->store(u.name, u.hash, u.len, std::move(data)); }
+  return true;
 }
 
 void Engine::pump() {

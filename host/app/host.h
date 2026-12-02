@@ -17,6 +17,7 @@
 #include "js/modules.h"
 #include "js/natives.h"
 #include "js/bridge.h"
+#include "js/code_cache.h"
 #include <functional>
 #include <vector>
 
@@ -75,6 +76,7 @@ class Host {
   Assets assets_; Http http_; LocalStorage store_;
   GcScheduler gc_; GcConfig gcCfg_;  // GC right after the frame submit (js/gc.h)
   Engine engine_; std::unique_ptr<Inspector> inspector_; Modules modules_;
+  CodeCache codeCache_; CodeCachePasses codeCachePasses_;  // host.json debug.codeCache (js/code_cache.h)
   HostServices svc_;
   Bridge bridge_;
   struct ShotReq { int eye; std::function<void(const std::string&)> reply; }; std::vector<ShotReq> shots_;

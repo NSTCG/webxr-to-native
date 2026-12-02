@@ -81,23 +81,25 @@ v8::MaybeLocal<v8::Module> Modules::load(v8::Local<v8::Context> ctx, const std::
   v8::Local<v8::Module> m;
   if (!v8::ScriptCompiler::CompileModule(iso, &src, cached ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return {};
   const bool hit = cached && !src.GetCachedData()->rejected;
-  if (hit) HOST_LOGI("code cache: %s", url.c_str());
-  else if (cached) HOST_LOGI("code cache: rejected for %s, compiling afresh", url.c_str());
+  if (cache) cache->counted(cached, cached && !hit);
+  if (cached && !hit) HOST_LOGI("code cache: rejected for %s, compiling afresh", url.c_str());
   entries_.push_back({}); entries_.back().mod.Reset(iso, m); entries_.back().url = url;
   // Kept from before evaluation (V8 hands out a module's unbound script only then); serialized after warm-up.
-  if (cache && !hit) { entries_.back().uncached.Reset(iso, m->GetUnboundModuleScript()); entries_.back().sourceHash = CodeCache::hash(source); }
+  if (cache && !hit) { entries_.back().uncached.Reset(iso, m->GetUnboundModuleScript()); entries_.back().sourceHash = CodeCache::hash(source); entries_.back().sourceLen = source.size(); }
   return m;
 }
 
-void Modules::saveCodeCache() {
-  if (!svc_->codeCache || !svc_->codeCache->enabled()) return;
+bool Modules::saveCodeCacheStep(size_t& bytes) {
+  if (!svc_->codeCache || !svc_->codeCache->enabled()) return false;
   v8::Isolate* iso = engine_->isolate(); v8::HandleScope hs(iso);
   for (auto& e : entries_) {
     if (e.uncached.IsEmpty()) continue;
     std::unique_ptr<v8::ScriptCompiler::CachedData> data(v8::ScriptCompiler::CreateCodeCache(e.uncached.Get(iso)));
-    if (data) { svc_->codeCache->store(e.url, e.sourceHash, *data); HOST_LOGI("code cache: %s, %d KB", e.url.c_str(), data->length / 1024); }
     e.uncached.Reset();
+    if (data) { bytes += (size_t)data->length; HOST_LOGI("code cache: %s, %d KB", e.url.c_str(), data->length / 1024); svc_->codeCache->store(e.url, e.sourceHash, e.sourceLen, std::move(data)); }
+    return true;
   }
+  return false;
 }
 
 v8::MaybeLocal<v8::Value> Modules::import(const std::string& urlOrPath) {

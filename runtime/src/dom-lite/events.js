@@ -97,6 +97,16 @@ function invoke(t, ev, phase) {
   }
   if (phase !== 1 && !ev._stopNow) { const slots = t[HANDLERS], handler = slots ? slots[ev.type] : self['on' + ev.type]; if (typeof handler === 'function') { try { handler.call(self, ev) } catch (e) { reportError(e) } } }
 }
+// The host's rejection tracking (__native.onRejection, host/js/engine.cpp Rejections) calls this with
+// ('unhandledrejection' | 'rejectionhandled', promise, reason) in a task of its own; dispatch fires the event on the
+// global. Returns whether a listener prevented the default: the host then does not log the rejection.
+export function rejectionHook(dispatch) {
+  return (type, promise, reason) => {
+    const e = new PromiseRejectionEvent(type, { cancelable: type === 'unhandledrejection', promise, reason })
+    dispatch(e)
+    return e.defaultPrevented
+  }
+}
 export function reportError(e) {
   const g = globalThis
   try { if (g.window && g.window !== g) { } ; const ev = new ErrorEvent('error', { message: String(e?.message ?? e), error: e }); if (g.__hostWindowTarget) g.__hostWindowTarget.dispatchEvent(ev) } catch {}

@@ -1,5 +1,7 @@
 #include "app/host.h"
+#include "core/boot.h"
 #include "core/log.h"
+#include "android/package_info.h"
 #include "js/console.h"
 #include "xr/xr_frame_bridge.h"
 #include "android/permissions.h"
@@ -67,6 +69,7 @@ Host::~Host() {
 }
 
 bool Host::start() {
+  boot::mark(boot::kNative);
   assets_.init(assetMgr_ ? assetMgr_ : app_->activity->assetManager);
   std::string text; std::string err;
   config_ = assets_.read("host.json", text) ? Json::parse(text, &err) : Json();
@@ -154,7 +157,7 @@ bool Host::startJs() {
 #endif
   if (!Engine::initPlatform(std::move(snapshot), GcScheduler::v8Flags(gcCfg_))) return false;
   { v8::ResourceConstraints rc; GcScheduler::constrain(gcCfg_, rc); if (!engine_.create(gcCfg_.enabled ? &rc : nullptr)) return false; }
-  jsUp_ = true;
+  jsUp_ = true; boot::mark(boot::kV8);
   gc_.attach(engine_.isolate(), gcCfg_);
   // The XR instance is created at boot so navigator.xr can answer isSessionSupported honestly, and the session
   // exists before the first requestSession (Meta's runtime wants the session early for FOCUSED state).
@@ -167,6 +170,12 @@ bool Host::startJs() {
   svc_.appResumed = &resumed_;
   if (phone_) { svc_.formFactor = "phone"; svc_.pageInput = true; svc_.flatScaled = true; touch::configure(config_, assets_, /*touchScreen=*/true); }
   svc_.javaVm = app_->activity->vm; svc_.activity = app_->activity->clazz;
+  // Bytecode from the last launch (host.json debug.codeCache): the page's scripts skip their parse and compile. Keyed
+  // on this build (V8, its flags, the APK's versionCode and install time), so an update never takes a stale one.
+  if (config_.at("debug").bo("codeCache", true)) {
+    codeCache_.init(svc_.filesDir + "/code-cache", std::string(v8::V8::GetVersion()) + "|" + GcScheduler::v8Flags(gcCfg_) + "|" + packageBuild(svc_.javaVm, svc_.activity));
+    svc_.codeCache = &codeCache_;
+  }
   svc_.xrBegin = [this](const Json& o, Json& out) { return xrBegin(o, out); };
   svc_.xrEnd = [this] { xrEnd(); };
   svc_.requestExit = [this] { if (phone_) exit_ = true; else if (app_) ANativeActivity_finish(app_->activity); };  // a phone's host thread ends, then finishes the activity
@@ -200,13 +209,16 @@ bool Host::startJs() {
   bridge_.engine = &engine_;
   bridge_.loop = &loop_;  // eval of a promise replies from the loop when it settles
   bridge_.stats = [this] { char b[512]; snprintf(b, sizeof b, "{\"fps\":%.1f,\"jsMs\":%.2f,\"rate\":%.0f,\"xr\":%s,\"state\":%d,\"timers\":%zu,\"heapMB\":%.1f,\"foveation\":%d,\"perfCpu\":%d,\"perfGpu\":%d,\"gcPre\":%ld,\"gcPost\":%ld,\"glThread\":%s,\"glBusyMs\":%.2f}", fpsNow_, jsAvg_, xrInstance_ ? xr_.refreshRate() : 0.0, (xrInstance_ && xrActive_) ? "true" : "false", xrInstance_ ? (int)xr_.state() : 0, loop_.timerCount(), heapMB(), xrInstance_ ? xr_.foveationLevel() : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_CPU_EXT) : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_GPU_EXT) : -1, gc_.totalPre(), gc_.totalPost(), glq::active() ? "true" : "false", glBusy_); return std::string(b); };
+  // The boot timeline (core/boot.h) and the code caches' hits and misses, appended to the stats object.
+  bridge_.stats = [this, base = std::move(bridge_.stats)] { std::string j = base(); j.pop_back(); return j + ",\"boot\":" + boot::json() + ",\"codeCache\":" + (codeCache_.enabled() ? codeCache_.statsJson() : std::string("null")) + "}"; };
   bridge_.shot = [this](int eye, std::function<void(const std::string&)> reply) { shots_.push_back({eye, std::move(reply)}); };
   if (config_.at("debug").bo("inspector", true)) { inspector_ = std::make_unique<Inspector>(engine_, loop_); inspector_->bridge = [this](const std::string& req, std::function<void(const std::string&)> reply) { bridgeHandle(bridge_, req, std::move(reply)); }; inspector_->start((int)config_.at("debug").n("port", 9229), config_.at("app").s("name", "webxr-host"), false, "webxr_host_" + svc_.packageName + "_devtools_remote", svc_.packageName); }  // an abstract Unix socket, never TCP on the device (js/inspector.h)
   std::string prelude;
   if (!assets_.read("host-runtime.js", prelude)) { HOST_LOGE("assets/host-runtime.js missing (run npm run build:runtime)"); return false; }
   HOST_LOGI("prelude %zu bytes; entry %s", prelude.size(), config_.at("web").s("entry", "?").c_str());
-  if (!engine_.runScript(prelude, "host-runtime.js")) return false;
+  if (!engine_.runScript(prelude, "host-runtime.js", svc_.codeCache)) return false;
   engine_.pump();
+  boot::mark(boot::kPrelude);
   return true;
 }
 
@@ -377,6 +389,13 @@ void Host::captureShots(const XrFrameInfo* f) {
 
 void Host::stats(const XrFrameInfo* f) {
   const double now = loop_.now(); if (statT_ == 0) statT_ = now; frames_++;
+  if (f && f->shouldRender && boot::at(boot::kFirstXrFrame) < 0) {
+    boot::mark(boot::kFirstXrFrame);
+    HOST_LOGI("boot: %s; code cache: %s", boot::line().c_str(), codeCache_.enabled() ? codeCache_.statsLine().c_str() : "off");
+  }
+  // The code caches some seconds into XR (into the page on a phone or without OpenXR), after this frame's submit.
+  if (jsUp_ && (f || phone_ || !xrInstance_))
+    codeCachePasses_.frame(svc_.codeCache, [this] { return loop_.now(); }, [this](size_t& b) { return engine_.saveCodeCacheStep(b) || modules_.saveCodeCacheStep(b); });
   if (now - statT_ >= 2000) {
     fpsNow_ = frames_ * 1000.0 / (now - statT_); jsAvg_ = jsMs_ / frames_;
     if (f) HOST_LOGI("xr %.1f fps  rate %.0f  state %d  tex %u  %dx%dx%d  wait %.2f  js %.2f  end %.2f ms/frame  timers %zu  [%s]  %s  [%s]", frames_ * 1000.0 / (now - statT_), xr_.refreshRate(), (int)xr_.state(), f->colorTexture, f->width, f->height, f->arraySize, waitMs_ / frames_, jsMs_ / frames_, endMs_ / frames_, loop_.timerCount(), xr_.profileLine().c_str(), xr_.perfLine().c_str(), gc_.statsLine().c_str());

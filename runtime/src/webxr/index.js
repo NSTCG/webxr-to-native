@@ -269,6 +269,7 @@ export function install(g) {
   }))
   // IWER's offerSession and grantOfferedSession come through here too
   own('requestSession', (mode, init = {}) => {
+    native?.bootMark?.('requestSession')  // the boot timeline (host/core/boot.h): the first call counts
     if (mode !== 'immersive-vr' && mode !== 'immersive-ar') return Promise.reject(new DOMException('"' + mode + '" sessions are not supported', 'NotSupportedError'))
     if (!supported()) return Promise.reject(new DOMException('No XR device is available', 'NotSupportedError'))
     if (!modeOk(mode)) return Promise.reject(new DOMException('"' + mode + '" sessions are not supported on this device', 'NotSupportedError'))

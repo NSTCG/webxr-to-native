@@ -24,7 +24,7 @@ export function boot(g, before) {
       n.log(1, `boot: import ${url}`)
       g.document?.dispatchEvent?.(new g.Event('DOMContentLoaded'))
       return import(url)
-    }).then(() => { n.log(1, 'boot: entry evaluated'); g.dispatchEvent?.(new g.Event('load')) },
+    }).then(() => { n.bootMark?.('entry'); n.log(1, 'boot: entry evaluated'); g.dispatchEvent?.(new g.Event('load')) },
       (e) => { n.log(3, `boot: entry failed: ${e?.stack ?? e}`) })
   })
 }

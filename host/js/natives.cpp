@@ -1,4 +1,5 @@
 #include "js/natives.h"
+#include "core/boot.h"
 #include "core/log.h"
 #include "js/bind.h"
 #include "js/engine.h"
@@ -100,6 +101,14 @@ void nativeLog(const v8::FunctionCallbackInfo<v8::Value>& a) {
   JS_LOG(level >= 3 ? ANDROID_LOG_ERROR : level == 2 ? ANDROID_LOG_WARN : level == 1 ? ANDROID_LOG_INFO : ANDROID_LOG_DEBUG, "%s", s.c_str());
 }
 
+// The page's steps on the boot timeline (core/boot.h): "entry", "raf", "requestSession". The first of each counts.
+void nativeBootMark(const v8::FunctionCallbackInfo<v8::Value>& a) { boot::mark(bind::string(a, 0)); }
+// onRejection(hook(type, promise, reason) -> defaultPrevented): unhandledrejection / rejectionhandled (Rejections).
+void nativeOnRejection(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  if (!a[0]->IsFunction()) return bind::throwType(a.GetIsolate(), "onRejection(fn)");
+  g_svc->engine->rejections().setHook(a[0].As<v8::Function>(), [](std::function<void()> t) { g_svc->loop->post(std::move(t)); });
+}
+
 v8::Local<v8::Value> jsonToV8(v8::Isolate* iso, v8::Local<v8::Context> ctx, const Json& j) {
   switch (j.type) {
     case Json::Null: return v8::Null(iso); case Json::Bool: return v8::Boolean::New(iso, j.b); case Json::Number: return v8::Number::New(iso, j.num);
@@ -123,6 +132,7 @@ v8::Local<v8::Object> installNativeCore(v8::Local<v8::Context> ctx, HostServices
   v8::Local<v8::Object> store = bind::obj(ctx, n, "store");
   bind::fn(ctx, store, "get", storeGet); bind::fn(ctx, store, "set", storeSet); bind::fn(ctx, store, "remove", storeRemove); bind::fn(ctx, store, "clear", storeClear); bind::fn(ctx, store, "length", storeLength); bind::fn(ctx, store, "key", storeKey);
   bind::fn(ctx, n, "randomFill", nativeRandomFill); bind::fn(ctx, n, "log", nativeLog); clone::install(ctx, n);
+  bind::fn(ctx, n, "bootMark", nativeBootMark); bind::fn(ctx, n, "onRejection", nativeOnRejection);
   bind::set(ctx, n, "config", jsonToV8(iso, ctx, *svc.config));
   v8::Local<v8::Object> info = bind::obj(ctx, n, "info");
   bind::setStr(ctx, info, "version", "0.1.0"); bind::setStr(ctx, info, "systemName", svc.systemName); bind::setStr(ctx, info, "package", svc.packageName); bind::setStr(ctx, info, "filesDir", svc.filesDir);
