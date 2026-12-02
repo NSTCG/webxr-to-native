@@ -539,7 +539,7 @@ if(HOST_TESTS)
   add_executable(loop_test tests/loop_test.cpp core/loop.cpp)
   target_include_directories(loop_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   # WP-08: the audio graph's DSP, rendered offline on the Mac.
-  add_executable(audio_test tests/audio_test.cpp audio/graph.cpp audio/analyser.cpp audio/context.cpp audio/offline.cpp audio/decode.cpp audio/webm.cpp audio/mp3.cpp audio/aac.cpp)
+  add_executable(audio_test tests/audio_test.cpp audio/graph.cpp audio/analyser.cpp audio/context.cpp audio/offline.cpp audio/decode.cpp audio/resampler.cpp audio/webm.cpp audio/mp3.cpp audio/aac.cpp)
   target_include_directories(audio_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${TP}/stb ${TP}/dr_libs)
   find_package(Threads REQUIRED)
   target_link_libraries(audio_test Threads::Threads host_opus host_vorbis)

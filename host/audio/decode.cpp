@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include "audio/resampler.h"
 #include "audio/webm.h"
 #ifdef HOST_HAS_OPUS
 #include <opus_multistream.h>
@@ -16,20 +17,13 @@ namespace audio {
 
 namespace {
 
-// Linear resample of planar `src` (channels × n at `from` Hz) into a fresh buffer at `to` Hz.
+// Planar `src` (channels x n at `from` Hz) into a fresh buffer at `to` Hz, band-limited (audio/resampler.h).
 AudioBufferData* resample(AudioBufferData* src, double to) {
   if (to <= 0 || src->sampleRate == to || src->length == 0) return src;
-  double ratio = to / src->sampleRate;
-  uint32_t outLen = (uint32_t)std::max(1.0, std::floor((double)src->length * ratio + 0.5));
+  SincResampler rs(src->sampleRate, to);
+  const uint32_t outLen = rs.outLength(src->length);
   AudioBufferData* out = AudioBufferData::create(src->channels, outLen, to);
-  for (int c = 0; c < src->channels; c++) {
-    const float* s = src->ch(c); float* d = out->ch(c);
-    for (uint32_t i = 0; i < outLen; i++) {
-      double p = (double)i / ratio; uint32_t i0 = (uint32_t)p; double f = p - i0;
-      if (i0 >= src->length - 1) { d[i] = s[src->length - 1]; continue; }
-      d[i] = (float)(s[i0] + f * (s[i0 + 1] - s[i0]));
-    }
-  }
+  for (int c = 0; c < src->channels; c++) rs.process(src->ch(c), src->length, out->ch(c), outLen);
   src->unref();
   return out;
 }

@@ -2,7 +2,7 @@
 // decodeAudioData: RIFF WAV (PCM 8/16/24/32, float 32/64), Ogg with Vorbis
 // (libvorbisfile) or Opus (libopus, HOST_HAS_OPUS), WebM/Matroska with Opus or Vorbis
 // (audio/webm.h, libvorbis) and MP3 (dr_mp3, audio/mp3.cpp) → planar float, resampled
-// to the context rate. Every decoder refuses, before it allocates where the
+// to the context rate (a windowed sinc, audio/resampler.h). Every decoder refuses, before it allocates where the
 // header says enough: more than 32 channels, a rate outside 3000..768000 Hz
 // (AudioBuffer's range), a rate more than 64 times below the context's, more
 // than 1 GiB of samples decoded or resampled (decodeAudioData then rejects

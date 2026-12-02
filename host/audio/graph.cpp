@@ -1,6 +1,7 @@
 // WebAudio graph DSP (see graph.h). Formulas follow the Web Audio API spec:
 // AudioParam automation (§1.6), BiquadFilterNode coefficients (§1.9),
-// PannerNode equalpower + distance models (§1.27, §6), channel mixing (§4).
+// PannerNode equalpower + distance models (§1.27, §6), channel mixing (§4); PannerNode HRTF as a spherical head
+// (Brown & Duda, processHrtf).
 #include "audio/graph.h"
 #include "audio/analyser.h"
 #include <algorithm>
@@ -97,56 +98,137 @@ void AudioBufferData::unref() { if (refs.fetch_sub(1, std::memory_order_acq_rel)
 
 // ---- AudioParam --------------------------------------------------------------
 
-void AudioParam::reset(float def, float lo, float hi) {
+void AudioParam::reset(float def, float lo, float hi, Graph* g, double quantumSec) {
   base = defaultValue = def; minV = lo; maxV = hi; n = 0; hasInput = false; dropped = 0;
+  ev = nullptr; cap = 0; store = nullptr; graph = g; quantum = quantumSec;  // a freed node gave its store back (release)
   published.store(def, std::memory_order_relaxed);
+}
+void AudioParam::adopt(EventStore* s) {
+  if (!s) return;
+  int keep = std::min<int>(n, (int)s->cap);
+  if (keep) memcpy(s->ev, ev, (size_t)keep * sizeof(ParamEvent));
+  for (int i = keep; i < n; i++) dropCurve(ev[i]);
+  n = keep;
+  if (store) graph->post(Msg{Msg::ReleaseEvents, 0, store});
+  store = s; ev = s->ev; cap = s->cap;
+  publishCount();
+}
+void AudioParam::release() {
+  for (int i = 0; i < n; i++) dropCurve(ev[i]);
+  n = 0;
+  if (store) graph->post(Msg{Msg::ReleaseEvents, 0, store});
+  store = nullptr; ev = nullptr; cap = 0;
+}
+void AudioParam::dropCurve(ParamEvent& e) {
+  if (e.curve) { graph->post(Msg{Msg::ReleaseExt, 0, e.curve}); e.curve = nullptr; }
+}
+bool AudioParam::insideCurve(double t) const {
+  for (int i = 0; i < n; i++) if (ev[i].type == EvType::Curve && t >= ev[i].time && t < ev[i].time + ev[i].span) return true;
+  return false;
 }
 void AudioParam::setValueNow(float v, double now) { base = v; insert(EvType::SetValue, v, now, 0, now); }
 
 void AudioParam::insert(EvType type, float value, double time, float tc, double now) {
+  applied();
   if (time < now) time = now;
-  if ((type == EvType::LinearRamp || type == EvType::ExpRamp) && n == 0) {
-    // A ramp with nothing before it starts from the value held now (the spec's implicit SetValue).
-    insert(EvType::SetValue, base, now, 0, now);
-  }
   if (type == EvType::SetTarget && tc <= 0) { type = EvType::SetValue; tc = 0; }  // τ = 0 jumps to the target
-  if (n >= MAX_EVENTS) { dropped++; n = MAX_EVENTS - 1; }  // overwrite the last scheduled event
+  if (insideCurve(time)) { dropped++; return; }  // the runtime threw NotSupportedError already; defensive
+  const bool ramp = type == EvType::LinearRamp || type == EvType::ExpRamp;
+  // The same type at the same time: the new one replaces it.
+  for (int i = n - 1; i >= 0 && ev[i].time >= time; i--)
+    if (ev[i].time == time && ev[i].type == type) { ev[i].value = value; ev[i].timeConstant = tc; refreshStarts(i + 1); publishCount(); return; }
+  // A ramp ending within a quantum of the last event, a future ramp of the same type: replaces it (see graph.h).
+  if (ramp && n >= 2) {
+    ParamEvent& last = ev[n - 1];
+    if (last.type == type && last.time > now && std::fabs(last.time - time) < quantum && time > ev[n - 2].time) {
+      last.value = value; last.time = time; publishCount(); return;
+    }
+  }
+  if (ramp && n == 0) {
+    // A ramp with nothing before it starts from the value held now (the spec's implicit SetValue).
+    if (cap < 2) { dropped++; return; }
+    ev[0] = ParamEvent{EvType::SetValue, base, 0, base, now, 0, 0, nullptr}; n = 1;
+  }
+  if ((uint32_t)n >= cap) { dropped++; publishCount(); return; }  // full: the new event is refused, nothing overwritten
   int i = 0; while (i < n && ev[i].time <= time) i++;
   float sv = i == 0 ? (n ? ev[0].startValue : base) : segmentEnd(i - 1, time);
   if (i == 0 && n == 0) sv = base;
   memmove(&ev[i + 1], &ev[i], (size_t)(n - i) * sizeof(ParamEvent));
-  ev[i] = ParamEvent{type, value, tc, sv, time};
+  ev[i] = ParamEvent{type, value, tc, sv, time, 0, 0, nullptr};
   n++;
   refreshStarts(i + 1);
+  publishCount();
+}
+
+void AudioParam::insertCurve(Curve* c, double time, double duration, double now) {
+  applied();
+  if (time < now) time = now;
+  bool clash = !c || c->n < 2 || !(duration > 0) || insideCurve(time) || (uint32_t)n >= cap;
+  for (int i = 0; i < n && !clash; i++) if (ev[i].time > time && ev[i].time < time + duration) clash = true;
+  if (clash) { dropped++; if (c) graph->post(Msg{Msg::ReleaseExt, 0, c}); publishCount(); return; }
+  int i = 0; while (i < n && ev[i].time <= time) i++;
+  float sv = i == 0 ? (n ? ev[0].startValue : base) : segmentEnd(i - 1, time);
+  memmove(&ev[i + 1], &ev[i], (size_t)(n - i) * sizeof(ParamEvent));
+  ev[i] = ParamEvent{EvType::Curve, c->v[c->n - 1], 0, sv, time, duration, duration, c};
+  n++;
+  refreshStarts(i + 1);
+  publishCount();
 }
 
 void AudioParam::cancel(double t) {
+  applied();
   int i = 0; while (i < n && ev[i].time < t) i++;
+  for (int k = i; k < n; k++) dropCurve(ev[k]);
   n = i;
+  publishCount();
 }
 
 void AudioParam::cancelHold(double t) {
+  applied();
   if (n == 0) return;
   float v = valueAt(t);
   int e1 = -1, e2 = -1;
   for (int i = 0; i < n; i++) { if (ev[i].time <= t) e1 = i; else { e2 = i; break; } }
   bool e1Target = e1 >= 0 && ev[e1].type == EvType::SetTarget;
-  if (e2 >= 0 && (ev[e2].type == EvType::LinearRamp || ev[e2].type == EvType::ExpRamp)) {
-    ev[e2].time = t; ev[e2].value = v; n = e2 + 1;  // the ramp now ends here, at the value it had reached
-  } else {
-    n = e2 >= 0 ? e2 : n;
+  if (e1 >= 0 && ev[e1].type == EvType::Curve && t < ev[e1].time + ev[e1].span) {
+    ev[e1].span = t - ev[e1].time; ev[e1].value = v;  // the curve stops where it is (its values keep their spacing)
   }
-  if (e1Target) {
+  int keep;
+  if (e2 >= 0 && (ev[e2].type == EvType::LinearRamp || ev[e2].type == EvType::ExpRamp)) {
+    ev[e2].time = t; ev[e2].value = v; keep = e2 + 1;  // the ramp now ends here, at the value it had reached
+  } else {
+    keep = e2 >= 0 ? e2 : n;
+  }
+  for (int k = keep; k < n; k++) dropCurve(ev[k]);
+  n = keep;
+  if (e1Target && (uint32_t)n < cap) {
     // The spec's implicit SetValue(v(t), t): the approach stops where it is.
-    if (n >= MAX_EVENTS) n = MAX_EVENTS - 1;
-    ev[n] = ParamEvent{EvType::SetValue, v, 0, v, t}; n++;
+    ev[n] = ParamEvent{EvType::SetValue, v, 0, v, t, 0, 0, nullptr}; n++;
   }
   refreshStarts(1);
+  publishCount();
 }
 
 void AudioParam::prune(double now) {
-  while (n >= 2 && ev[1].time <= now) { memmove(&ev[0], &ev[1], (size_t)(n - 1) * sizeof(ParamEvent)); n--; }
+  int drop = 0;
+  while (n - drop >= 2 && ev[drop + 1].time <= now) drop++;
+  if (!drop) return;
+  for (int k = 0; k < drop; k++) dropCurve(ev[k]);
+  memmove(&ev[0], &ev[drop], (size_t)(n - drop) * sizeof(ParamEvent));
+  n -= drop;
+  publishCount();
 }
+
+namespace {
+// §1.6.3 setValueCurveAtTime: k = floor((N - 1) / D · (t - T)), interpolated between V[k] and V[k + 1].
+float curveAt(const ParamEvent& e, double t) {
+  const Curve* c = e.curve; const uint32_t N = c->n;
+  double x = (double)(N - 1) / e.curveDur * (t - e.time); if (x < 0) x = 0;
+  uint32_t k = (uint32_t)x;
+  if (k >= N - 1) return c->v[N - 1];
+  return c->v[k] + (c->v[k + 1] - c->v[k]) * (float)(x - k);
+}
+}  // namespace
 
 // Value of event i's own segment at time t >= ev[i].time, ignoring whatever follows.
 float AudioParam::segmentEnd(int i, double t) const {
@@ -155,6 +237,7 @@ float AudioParam::segmentEnd(int i, double t) const {
     double dt = t - e.time; if (dt < 0) dt = 0;
     return e.value + (e.startValue - e.value) * (float)std::exp(-dt / (double)e.timeConstant);
   }
+  if (e.type == EvType::Curve && e.curve && t < e.time + e.span) return curveAt(e, t);
   return e.value;
 }
 void AudioParam::refreshStarts(int from) {
@@ -167,10 +250,12 @@ float AudioParam::valueAt(double t) const {
   int i = -1; while (i + 1 < n && ev[i + 1].time <= t) i++;
   if (i < 0) return ev[0].startValue;
   const ParamEvent& cur = ev[i];
+  if (cur.type == EvType::Curve && t < cur.time + cur.span) return curveAt(cur, t);
   if (i + 1 < n && cur.type != EvType::SetTarget && (ev[i + 1].type == EvType::LinearRamp || ev[i + 1].type == EvType::ExpRamp)) {
     const ParamEvent& nx = ev[i + 1];
-    double span = nx.time - cur.time; if (span <= 0) return nx.value;
-    double x = (t - cur.time) / span; if (x > 1) x = 1;
+    const double from = cur.type == EvType::Curve ? cur.time + cur.span : cur.time;  // a curve's implicit SetValue at its end
+    double span = nx.time - from; if (span <= 0) return nx.value;
+    double x = (t - from) / span; if (x > 1) x = 1; if (x < 0) x = 0;
     float v0 = cur.value, v1 = nx.value;
     if (nx.type == EvType::LinearRamp) return v0 + (v1 - v0) * (float)x;
     if (v0 == 0 || (v0 < 0) != (v1 < 0)) return v0;  // §1.6.3: opposite signs or zero start hold V0
@@ -181,7 +266,7 @@ float AudioParam::valueAt(double t) const {
 
 void AudioParam::fill(float* out, int count, double t0, double dt, const float* input) {
   if (n == 0) { for (int i = 0; i < count; i++) out[i] = base; }
-  else if (n == 1 && ev[0].type != EvType::SetTarget && ev[0].time <= t0) { float v = ev[0].value; for (int i = 0; i < count; i++) out[i] = v; }
+  else if (n == 1 && ev[0].type != EvType::SetTarget && ev[0].type != EvType::Curve && ev[0].time <= t0) { float v = ev[0].value; for (int i = 0; i < count; i++) out[i] = v; }
   else { for (int i = 0; i < count; i++) out[i] = valueAt(t0 + i * dt); }
   if (hasInput && input) for (int i = 0; i < count; i++) out[i] += input[i];
   for (int i = 0; i < count; i++) out[i] = clampv(out[i]);
@@ -200,11 +285,17 @@ float AudioParam::k(double t0, const float* input) {
 Graph::Graph(double sampleRate, int outChannels, uint32_t chunkSize, uint32_t msgCapacityPow2)
     : rate_(sampleRate), outCh_(outChannels < 1 ? 1 : (outChannels > MAX_CH ? MAX_CH : outChannels)), chunkSize_(chunkSize), msgs_(msgCapacityPow2) {
   int n; const ParamDef* d = defs(Kind::Listener, &n);
-  for (int i = 0; i < n; i++) listener_[i].reset(d[i].def, d[i].lo, d[i].hi);
+  for (int i = 0; i < n; i++) listener_[i].reset(d[i].def, d[i].lo, d[i].hi, this, QUANTUM / rate_);
 }
 Graph::~Graph() {
+  // The host thread, nothing renders: what the nodes still hold is freed here, not posted.
+  auto dropParam = [](AudioParam& p) { for (int k = 0; k < p.n; k++) if (p.ev[k].curve) p.ev[k].curve->unref(); delete p.store; p.n = 0; p.store = nullptr; };
+  for (int p = 0; p < LISTENER_PARAMS; p++) dropParam(listener_[p]);
   for (uint32_t c = 0; c < nodeChunkCount_; c++) {
-    for (uint32_t i = 0; i < chunkSize_; i++) { Node& n = nodeChunks_[c][i]; if (n.buffer) n.buffer->unref(); if (n.ext) n.ext->unref(); }
+    for (uint32_t i = 0; i < chunkSize_; i++) {
+      Node& n = nodeChunks_[c][i]; if (n.buffer) n.buffer->unref(); if (n.ext) n.ext->unref();
+      if (n.used) for (int p = 0; p < MAX_PARAMS; p++) dropParam(n.params[p]);
+    }
     delete[] nodeChunks_[c];
   }
   for (uint32_t c = 0; c < edgeChunkCount_; c++) delete[] edgeChunks_[c];
@@ -268,6 +359,8 @@ void Graph::apply(const Command& c) {
     case Op::Stop: stop(c.a, c.t); break;
     case Op::SetBuffer: setBuffer(c.a, (AudioBufferData*)c.ptr); break;
     case Op::SetExt: setExt(c.a, (Shared*)c.ptr); break;
+    case Op::SetEvents: setEvents(c.a, c.param, (EventStore*)c.ptr); break;
+    case Op::ScheduleCurve: scheduleCurve(c.a, c.param, (Curve*)c.ptr, c.t, c.v); break;
   }
 }
 
@@ -289,7 +382,7 @@ void Graph::createNode(uint32_t slot, Kind kind) {
   for (int i = 0; i < count && i < MAX_PARAMS; i++) {
     float lo = d[i].lo, hi = d[i].hi;
     if (lo == -NYQ) lo = (float)(-rate_ / 2); if (hi == NYQ) hi = (float)(rate_ / 2);
-    n->params[i].reset(d[i].def, lo, hi);
+    n->params[i].reset(d[i].def, lo, hi, this, QUANTUM / rate_);
   }
 }
 
@@ -363,6 +456,12 @@ void Graph::setParam(uint32_t slot, int idx, float v) { if (AudioParam* p = para
 void Graph::schedule(uint32_t slot, int idx, EvType type, float v, double time, float tc) { if (AudioParam* p = param(slot, idx)) p->insert(type, v, time, tc, now()); }
 void Graph::cancel(uint32_t slot, int idx, double time) { if (AudioParam* p = param(slot, idx)) p->cancel(time); }
 void Graph::cancelHold(uint32_t slot, int idx, double time) { if (AudioParam* p = param(slot, idx)) p->cancelHold(time); }
+void Graph::scheduleCurve(uint32_t slot, int idx, Curve* c, double time, double duration) {
+  if (AudioParam* p = param(slot, idx)) p->insertCurve(c, time, duration, now()); else if (c) post(Msg{Msg::ReleaseExt, slot, c});
+}
+void Graph::setEvents(uint32_t slot, int idx, EventStore* s) {
+  if (AudioParam* p = param(slot, idx)) p->adopt(s); else if (s) post(Msg{Msg::ReleaseEvents, slot, s});  // the node went meanwhile
+}
 float Graph::paramValue(uint32_t slot, int idx) const { const AudioParam* p = param(slot, idx); return p ? p->published.load(std::memory_order_relaxed) : 0.0f; }
 float Graph::reduction(uint32_t slot) const { Node* n = node(slot); return n && n->used && n->kind == Kind::Compressor ? n->reduction.load(std::memory_order_relaxed) : 0.0f; }
 
@@ -404,6 +503,7 @@ void Graph::maybeFree(uint32_t slot) {
 void Graph::freeNode(uint32_t slot) {
   Node* n = node(slot); if (!n || !n->used) return;
   n->used = false;  // first, so a cascade cannot re-enter this node
+  { int count; defs(n->kind, &count); for (int p = 0; p < count && p < MAX_PARAMS; p++) n->params[p].release(); }
   while (n->inHead != NONE) unlinkEdge(n->inHead);
   while (n->outHead != NONE) { uint32_t to = edge(n->outHead)->to; unlinkEdge(n->outHead); maybeFree(to); }
   if (n->buffer) { post(Msg{Msg::ReleaseBuffer, slot, n->buffer}); n->buffer = nullptr; }
@@ -726,7 +826,8 @@ void Graph::processPanner(Node& n, int inCh) {
     case D_Exponential: { if (roll < 0) roll = 0; float d = std::max(dist, ref); dg = ref > 0 ? std::pow(d / ref, -roll) : 1.0f; break; }
     default: { if (roll < 0) roll = 0; float d = std::max(dist, ref); float den = ref + roll * (d - ref); dg = den > 0 ? ref / den : 1.0f; break; }
   }
-  // Equalpower (§6.2); 'HRTF' takes the same path.
+  if (n.panningModel == 1 && n.ext) { processHrtf(n, inCh, azimuth, dg); return; }
+  // Equalpower (§6.2); 'HRTF' before its state arrived too.
   if (azimuth < -90) azimuth = -180 - azimuth; else if (azimuth > 90) azimuth = 180 - azimuth;
   double x = inCh == 1 ? (azimuth + 90) / 180 : (azimuth <= 0 ? (azimuth + 90) / 90 : azimuth / 90);
   float gl = (float)std::cos(x * PI / 2), gr = (float)std::sin(x * PI / 2);
@@ -737,6 +838,47 @@ void Graph::processPanner(Node& n, int inCh) {
   } else {
     for (int i = 0; i < QUANTUM; i++) { float l = n.in[0][i] * dg, r = n.in[1][i] * dg; n.out[0][i] = l * gl; n.out[1][i] = r + l * gr; }
   }
+}
+
+// HRTF (graph.h HrtfState): the input down-mixed to mono, then per ear a fractional delay (Catmull-Rom over the
+// history, two samples of fixed latency so the read never passes the write) and the head-shadow filter
+//   H(s) = (1 + alpha s / (2 w0)) / (1 + s / (2 w0)),  w0 = c / a,  alpha(theta) = 1.05 + 0.95 cos(theta / 150° · 180°)
+// through the bilinear transform (unity at DC, alpha at high frequencies: +6 dB facing the source, about -11 dB
+// behind the head). theta is the angle between the source's azimuth and that ear's axis (±90°); the delay is
+// (a/c)(1 - cos theta) up to 90°, (a/c)(1 + theta - 90°) beyond it: 0.66 ms between the ears at ±90°. Delays and
+// filter gains glide linearly over each quantum to the new azimuth's. No allocation.
+void Graph::processHrtf(Node& n, int inCh, double azimuth, float gain) {
+  auto* h = static_cast<HrtfState*>(n.ext);
+  constexpr double kRadius = 0.0875, kSound = 343.0;
+  const double w0 = kSound / kRadius, K = rate_ / w0, inv = 1.0 / (1.0 + K), a1 = (1.0 - K) * inv;
+  float delayT[2], alphaT[2];
+  for (int e = 0; e < 2; e++) {  // e 0: left ear (axis at -90°), 1: right (+90°)
+    double th = std::fabs(azimuth - (e ? 90.0 : -90.0)); if (th > 180) th = 360 - th;
+    const double thr = th * PI / 180;
+    const double sec = thr < PI / 2 ? kRadius / kSound * (1 - std::cos(thr)) : kRadius / kSound * (1 + thr - PI / 2);
+    delayT[e] = (float)(sec * rate_) + 2.0f;
+    alphaT[e] = (float)(1.05 + 0.95 * std::cos(th / 150.0 * PI));
+  }
+  if (!h->primed) { for (int e = 0; e < 2; e++) { h->delay[e] = delayT[e]; h->alpha[e] = alphaT[e]; } h->primed = true; }
+  constexpr uint32_t mask = HrtfState::LINE - 1;
+  for (int i = 0; i < QUANTUM; i++) {
+    const float t = (float)(i + 1) / QUANTUM;
+    h->line[h->w & mask] = (inCh == 2 ? 0.5f * (n.in[0][i] + n.in[1][i]) : n.in[0][i]) * gain;
+    for (int e = 0; e < 2; e++) {
+      const float d = h->delay[e] + (delayT[e] - h->delay[e]) * t, al = h->alpha[e] + (alphaT[e] - h->alpha[e]) * t;
+      const float dc = std::ceil(d), f = dc - d;  // read at w - d = i0 + f, in integers (w wraps)
+      const uint32_t i0 = h->w - (uint32_t)dc;
+      const float xm = h->line[(i0 - 1) & mask], x0 = h->line[i0 & mask], xp = h->line[(i0 + 1) & mask], xq = h->line[(i0 + 2) & mask];
+      const float x = x0 + 0.5f * f * (xp - xm + f * (2.0f * xm - 5.0f * x0 + 4.0f * xp - xq + f * (3.0f * (x0 - xp) + xq - xm)));
+      const float b0 = (float)((1 + al * K) * inv), b1 = (float)((1 - al * K) * inv);
+      float y = b0 * x + b1 * h->x1[e] - (float)a1 * h->y1[e];
+      if (std::fabs(y) < 1e-25f) y = 0;
+      h->x1[e] = x; h->y1[e] = y;
+      n.out[e][i] = y;
+    }
+    h->w++;
+  }
+  for (int e = 0; e < 2; e++) { h->delay[e] = delayT[e]; h->alpha[e] = alphaT[e]; }
 }
 
 // AnalyserNode: its input passes through unchanged; the input down-mixed to mono (silence when nothing is

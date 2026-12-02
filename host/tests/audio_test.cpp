@@ -1,9 +1,11 @@
 // WP-08 DSP tests: graphs rendered offline on the Mac, asserted against the
 // Web Audio spec's formulas computed independently here.
 #include "audio/analyser.h"
+#include "audio/backoff.h"
 #include "audio/decode.h"
 #include "audio/live_ring.h"
 #include "audio/offline.h"
+#include "audio/resampler.h"
 #include "audio/webm.h"
 #ifdef HOST_HAS_OPUS
 #include <opus.h>
@@ -11,6 +13,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -93,6 +96,59 @@ static void testAutomation() {
   AudioBufferData* o2 = c2.renderNow();
   CHECK(std::fabs(o2->ch(0)[4000] - 0.5f) < 1e-6, "cancelScheduledValues: %.4f", o2->ch(0)[4000]);
   o2->unref();
+}
+
+// 2b. The timeline past 16 events (WP-28g): 300 steps all play, the store grows on the host thread; a value curve
+// per the spec's interpolation, a ramp after it starting from its end, cancelAndHoldAtTime inside one; three.js'
+// per-frame ramps on a context whose time stands still stay one event.
+static void testTimeline() {
+  const double R = 48000;
+  { // 300 setValueAtTime steps of 160 frames
+    OfflineContext c(1, 48000, R);
+    uint32_t src = constantBuffer(c, 1.0f), g = c.createNode(Kind::Gain);
+    c.connect(src, g); c.connect(g, 0); c.start(src, 0, 0, 0);
+    for (int k = 0; k < 300; k++) c.schedule(g, 0, EvType::SetValue, (float)(k % 7) * 0.1f, k * 160 / R, 0);
+    CHECK(c.eventCapacity(g, 0) >= 300, "store grown to %u for 300 events", c.eventCapacity(g, 0));
+    AudioBufferData* o = c.renderNow(); int bad = 0;
+    for (int k = 0; k < 300; k++) if (std::fabs(o->ch(0)[k * 160 + 80] - (float)(k % 7) * 0.1f) > 1e-6) bad++;
+    CHECK(bad == 0, "300 steps: %d wrong", bad);
+    o->unref();
+  }
+  { // setValueCurveAtTime([0, 1, 0.5], 0.1, 0.2), then a linear ramp to 0 at 0.5; a second curve cut at 0.75
+    OfflineContext c(1, 48000, R);
+    uint32_t src = constantBuffer(c, 1.0f), g = c.createNode(Kind::Gain);
+    c.connect(src, g); c.connect(g, 0); c.start(src, 0, 0, 0);
+    const float v[3] = {0, 1, 0.5f}, w[2] = {1, 0};
+    c.scheduleCurve(g, 0, v, 3, 0.1, 0.2);
+    c.schedule(g, 0, EvType::LinearRamp, 0.0f, 0.5, 0);
+    c.scheduleCurve(g, 0, w, 2, 0.6, 0.3);
+    c.cancelHold(g, 0, 0.75);
+    AudioBufferData* o = c.renderNow(); double maxErr = 0; int worst = 0;
+    for (uint32_t i = 0; i < 48000; i++) {
+      double t = i / R, e;
+      if (t < 0.1) e = 1;  // the default value until the curve starts
+      else if (t < 0.3) { double x = 2 / 0.2 * (t - 0.1); int k = (int)x; e = k >= 2 ? 0.5 : v[k] + (v[k + 1] - v[k]) * (x - k); }
+      else if (t < 0.5) e = 0.5 + (0 - 0.5) * (t - 0.3) / 0.2;
+      else if (t < 0.6) e = 0;
+      else if (t < 0.75) e = 1 - (t - 0.6) / 0.3;
+      else e = 1 - 0.15 / 0.3;
+      double err = std::fabs(o->ch(0)[i] - e); if (err > maxErr) { maxErr = err; worst = (int)i; }
+    }
+    CHECK(maxErr < 1e-4, "value curve: max error %.2e at %.4f s", maxErr, worst / R);
+    printf("value curves (spec interpolation, ramp after, cancelAndHold inside): max error %.2e\n", maxErr);
+    o->unref();
+  }
+  { // three.js on a suspended context: a ramp to currentTime + frameTime every frame while currentTime stays 0
+    OfflineContext c(1, 4800, R);
+    uint32_t src = constantBuffer(c, 1.0f), g = c.createNode(Kind::Gain);
+    c.connect(src, g); c.connect(g, 0); c.start(src, 0, 0, 0);
+    for (int f = 0; f < 20000; f++) c.schedule(g, 0, EvType::LinearRamp, (float)(f % 100) / 100.0f, 0.0111 + 0.0004 * std::sin(f * 1.3), 0);
+    c.schedule(g, 0, EvType::LinearRamp, 0.25f, 0.0111, 0);
+    CHECK(c.eventCapacity(g, 0) <= ContextBase::kInitialEvents, "20000 frames of ramps: store %u events", c.eventCapacity(g, 0));
+    AudioBufferData* o = c.renderNow();
+    CHECK(std::fabs(o->ch(0)[2000] - 0.25f) < 1e-6, "three.js ramps: lands on the last target, %f", o->ch(0)[2000]);
+    o->unref();
+  }
 }
 
 // 3. BufferSource: loop points, playbackRate resampling, buffer at another rate, ended.
@@ -186,6 +242,50 @@ static void testPanner() {
     c.setParam(LISTENER_SLOT, 0, 4); c.setParam(LISTENER_SLOT, 2, -1);
     o->unref(); c.renderQuantum(); c.renderQuantum();
     CHECK(c.graph().destOut(1)[64] > c.graph().destOut(0)[64] && c.graph().destOut(0)[64] > 0, "panner behind-right favours R: L %f R %f", c.graph().destOut(0)[64], c.graph().destOut(1)[64]);
+  }
+}
+
+// 4b. Panner 'HRTF' (Brown & Duda's spherical head): a click at ±90° reaches the far ear (a/c)(1 + pi/2) later,
+// 31.5 samples at 48 kHz, with less high-frequency energy; ahead, both ears are the same; a source jumping from one
+// side to the other glides (a constant input stays constant: the filter's DC gain is 1 at every angle).
+static void testHrtf() {
+  const double R = 48000, itd = 0.0875 / 343.0 * (1 + PI / 2) * R;
+  for (int side = -1; side <= 1; side += 2) {
+    OfflineContext c(2, 4096, R);
+    AudioBufferData* b = AudioBufferData::create(1, 4096, R); b->ch(0)[1024] = 1.0f;
+    uint32_t s = c.createNode(Kind::BufferSource); c.setBuffer(s, b); b->unref();
+    uint32_t p = c.createNode(Kind::Panner); c.setProp(p, P_PanningModel, 1); c.setParam(p, 0, (float)side);
+    c.connect(s, p); c.connect(p, 0); c.start(s, 0, 0, 0);
+    AudioBufferData* o = c.renderNow();
+    const float* L = o->ch(0); const float* Rr = o->ch(1);
+    int best = 0; double bestV = -1;  // the lag of R behind L that correlates best (positive: L leads)
+    for (int lag = -60; lag <= 60; lag++) { double v = 0; for (int i = 900; i < 1300; i++) v += (double)L[i] * Rr[i + lag]; if (v > bestV) { bestV = v; best = lag; } }
+    double eNear = 0, eFar = 0; for (int i = 1000; i < 1200; i++) { double l = L[i] * L[i], r = Rr[i] * Rr[i]; if (side > 0) { eNear += r; eFar += l; } else { eNear += l; eFar += r; } }
+    CHECK(std::abs(-side * best - itd) <= 1.5, "hrtf at %+d·90°: interaural lag %d samples (want %s%.1f)", side, best, side > 0 ? "-" : "+", itd);
+    CHECK(eNear > 2 * eFar, "hrtf at %+d·90°: near ear %.3f, far ear %.3f (head shadow)", side, eNear, eFar);
+    printf("hrtf at %+d·90°: interaural lag %d samples (Woodworth %.1f), near/far energy %.1f dB\n", side, best, side * -itd, 10 * std::log10(eNear / eFar));
+    o->unref();
+  }
+  { // ahead: no interaural difference
+    OfflineContext c(2, 2048, R);
+    AudioBufferData* b = AudioBufferData::create(1, 2048, R); for (int i = 0; i < 2048; i++) b->ch(0)[i] = (float)std::sin(i * 0.37) * 0.5f;
+    uint32_t src = c.createNode(Kind::BufferSource); c.setBuffer(src, b); b->unref();
+    uint32_t p = c.createNode(Kind::Panner); c.setProp(p, P_PanningModel, 1); c.setParam(p, 2, -2);
+    c.connect(src, p); c.connect(p, 0); c.start(src, 0, 0, 0);
+    AudioBufferData* o = c.renderNow(); double d = 0; for (int i = 0; i < 2048; i++) d = std::max(d, (double)std::fabs(o->ch(0)[i] - o->ch(1)[i]));
+    CHECK(d < 1e-6, "hrtf ahead: L and R differ by %.2e", d);
+    o->unref();
+  }
+  { // jumping from +90° to -90° every quantum, a constant input: no glitch
+    OfflineContext c(2, 4096, R);
+    uint32_t s = constantBuffer(c, 0.5f, 4096), p = c.createNode(Kind::Panner); c.setProp(p, P_PanningModel, 1); c.setParam(p, 0, 1);
+    c.connect(s, p); c.connect(p, 0); c.start(s, 0, 0, 0);
+    double worst = 0;
+    for (int q = 0; q < 32; q++) {
+      c.setParam(p, 0, q % 2 ? -1.0f : 1.0f); c.renderQuantum();
+      if (q >= 2) for (int ch = 0; ch < 2; ch++) for (int i = 0; i < QUANTUM; i++) worst = std::max(worst, (double)std::fabs(c.graph().destOut(ch)[i] - 0.5f));
+    }
+    CHECK(worst < 1e-4, "hrtf moving source, constant input: off by %.2e", worst);
   }
 }
 
@@ -310,6 +410,42 @@ static void oggRecrc(std::vector<uint8_t>& b) {
     for (int i = 0; i < 4; i++) b[p + 22 + i] = (uint8_t)(crc >> 8 * i);
     p += n;
   }
+}
+
+// 8b. The decode-time resampler: an exponential sine sweep from 20 Hz to 0.8 of the lower rate's Nyquist, resampled,
+// against the same sweep computed at the output rate: SNR >= 100 dB away from the edges, exact and interpolated
+// tables, up and down. The linear interpolation it replaced, for comparison, on the 44.1k -> 48k sweep.
+static void testResampler() {
+  const struct { double from, to; } R[] = {{44100, 48000}, {48000, 44100}, {22050, 48000}, {32000, 48000}, {8000, 48000}, {96000, 48000}, {44100, 47999}, {16000, 44100}};
+  for (const auto& r : R) {
+    const double lo = std::min(r.from, r.to), f1 = 20, f2 = 0.8 * lo / 2, dur = 1.0, k = std::log(f2 / f1);
+    auto sweep = [&](double t) { return 0.5 * std::sin(2 * PI * f1 * dur / k * (std::exp(t / dur * k) - 1)); };
+    const uint32_t n = (uint32_t)(r.from * dur);
+    std::vector<float> in(n); for (uint32_t i = 0; i < n; i++) in[i] = (float)sweep(i / r.from);
+    SincResampler rs(r.from, r.to);
+    const uint32_t m = rs.outLength(n); std::vector<float> out(m);
+    auto t0 = std::chrono::steady_clock::now();
+    rs.process(in.data(), n, out.data(), m);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const uint32_t edge = (uint32_t)(r.to * 0.01);  // 10 ms: the kernel's reach into the silence outside
+    double sig = 0, err = 0, lin = 0;
+    for (uint32_t i = edge; i + edge < m; i++) {
+      double want = sweep(i / r.to); sig += want * want; err += (out[i] - want) * (out[i] - want);
+      double p = i * r.from / r.to; uint32_t i0 = (uint32_t)p; double fr = p - i0;
+      double l = i0 + 1 < n ? in[i0] + fr * (in[i0 + 1] - in[i0]) : in[n - 1]; lin += (l - want) * (l - want);
+    }
+    double snr = 10 * std::log10(sig / err), linSnr = 10 * std::log10(sig / lin);
+    CHECK(snr >= 100, "resampler %.0f -> %.0f: sweep SNR %.1f dB (want >= 100)", r.from, r.to, snr);
+    CHECK(m == (uint32_t)std::floor(n * r.to / r.from + 0.5), "resampler length %u", m);
+    printf("resampler %.0f -> %.0f (%s, %d taps): sweep to %.0f Hz SNR %.1f dB (linear %.1f dB), %.1f ms for 1 s\n", r.from, r.to,
+           rs.exact() ? "exact" : "interpolated", rs.taps(), f2, snr, linSnr, ms);
+  }
+  // Above the lower Nyquist: a 30 kHz tone going 96k -> 48k is gone (it would alias to 18 kHz), at least -100 dB.
+  const uint32_t n = 96000; std::vector<float> in(n); for (uint32_t i = 0; i < n; i++) in[i] = (float)(0.5 * std::sin(2 * PI * 30000 * i / 96000.0));
+  SincResampler rs(96000, 48000); std::vector<float> out(rs.outLength(n)); rs.process(in.data(), n, out.data(), (uint32_t)out.size());
+  double a = db(rms(out.data(), 1000, (uint32_t)out.size() - 1000) / (0.5 / std::sqrt(2.0)));
+  CHECK(a < -100, "resampler 96k -> 48k: a 30 kHz tone at %.1f dB (want < -100)", a);
+  printf("resampler 96k -> 48k: 30 kHz tone left at %.1f dB\n", a);
 }
 
 // 9. WebM, Ogg Opus and MP3. Opus: a stereo tone encoded here with libopus and muxed by hand the ways muxers write WebM (a
@@ -862,8 +998,18 @@ static void testVoiceIn() {
 }
 #endif
 
+// 11. The device reopen schedule: 50 ms doubling to 2 s, held there, from the start again after a success.
+static void testBackoff() {
+  Backoff b; uint32_t got[9]; for (auto& g : got) g = b.nextMs();
+  const uint32_t want[9] = {50, 100, 200, 400, 800, 1600, 2000, 2000, 2000};
+  CHECK(!memcmp(got, want, sizeof want), "backoff %u %u %u %u %u %u %u %u %u", got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7], got[8]);
+  for (int i = 0; i < 100; i++) b.nextMs();
+  CHECK(b.nextMs() == 2000, "backoff stays at 2 s");
+  b.reset(); CHECK(b.nextMs() == 50, "backoff starts again at 50 ms");
+}
+
 int main() {
-  testLowpass(); testAutomation(); testBufferSource(); testPanner(); testCompressor(); testOscillator(); testLifetime(); testDecode(); testWebm(); testAnalyser(); testCapture(); testJitter();
+  testLowpass(); testAutomation(); testTimeline(); testBufferSource(); testPanner(); testHrtf(); testCompressor(); testOscillator(); testLifetime(); testDecode(); testResampler(); testWebm(); testAnalyser(); testCapture(); testJitter(); testBackoff();
 #ifdef HOST_HAS_OPUS
   testVoiceIn();
 #endif

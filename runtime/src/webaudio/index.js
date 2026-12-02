@@ -26,6 +26,7 @@
 //   paramValue(node, paramName) → number   the last value the render computed
 //   scheduleParam(node, paramName, op, value, time, timeConstant) → bool
 //       op 0 setValueAtTime, 1 linearRampToValueAtTime, 2 exponentialRampToValueAtTime, 3 setTargetAtTime
+//   scheduleCurve(node, paramName, Float32Array, startTime, duration)   setValueCurveAtTime (values copied natively)
 //   cancelScheduled(node, paramName, time) / cancelAndHold(node, paramName, time)
 //   start(node, when, offset, duration) / stop(node, when)
 //   onEnded(node, cb|null)      cb(handle) posted to the host loop once; keeps cb alive until then
@@ -74,23 +75,62 @@ export function install(g) {
   const nonNeg = (v, what) => { v = finite(v, what); if (v < 0) throw new RangeError(`${what} must be non-negative`); return v }
 
   // ---- AudioParam ---------------------------------------------------------------
+  // The timeline's errors are synchronous, so the times of the events still ahead (and the curves' spans) are kept
+  // here too: setValueCurveAtTime refuses to overlap an event, nothing may land inside a curve (NotSupportedError).
+  // Events behind currentTime are pruned; a ramp within one render quantum of the last ramp of its type, both ahead,
+  // replaces it, as the native timeline does (host/audio/graph.h), so per-frame ramps on a suspended context stay bounded.
   class AudioParam {
     constructor(ctx, handle, name, def, min, max, rate) {
-      this._ctx = ctx; this._h = handle; this._name = name; this._v = def; this._auto = false
+      this._ctx = ctx; this._h = handle; this._name = name; this._v = def; this._auto = false; this._ev = []
       this.defaultValue = def; this.minValue = min; this.maxValue = max; this.automationRate = rate
     }
     get value() { return this._auto ? N.paramValue(this._h, this._name) : this._v }
-    set value(v) { v = finite(v, 'value'); this._v = v; N.setParam(this._h, this._name, v) }
-    setValueAtTime(v, t) { N.scheduleParam(this._h, this._name, 0, finite(v, 'value'), nonNeg(t, 'startTime'), 0); this._auto = true; return this }
-    linearRampToValueAtTime(v, t) { N.scheduleParam(this._h, this._name, 1, finite(v, 'value'), nonNeg(t, 'endTime'), 0); this._auto = true; return this }
+    set value(v) { v = finite(v, 'value'); this._check(this._ctx.currentTime, 0, 'value'); this._v = v; N.setParam(this._h, this._name, v) }
+    // Throws NotSupportedError if [t, t + dur) clashes with a curve (dur 0: an event at t), records it otherwise.
+    _check(t, dur, what) {
+      const now = this._ctx.currentTime, ev = this._ev
+      let k = 0; while (k < ev.length && ev[k].end < now) k++
+      if (k) ev.splice(0, k)
+      t = Math.max(t, now)
+      for (const e of ev) {
+        if (e.curve && t >= e.t && t < e.end) throw err('NotSupportedError', `${what}: overlaps a setValueCurveAtTime from ${e.t} for ${e.end - e.t} s`)
+        if (dur > 0 && e.t > t && e.t < t + dur) throw err('NotSupportedError', `setValueCurveAtTime: an event at ${e.t} lies inside the curve`)
+      }
+      return t
+    }
+    _record(t, op, dur = 0) {
+      const now = this._ctx.currentTime, ev = this._ev, last = ev[ev.length - 1], q = 128 / this._ctx.sampleRate
+      if ((op === 1 || op === 2) && last && last.op === op && last.t > now && Math.abs(last.t - t) < q && (ev.length < 2 || t > ev[ev.length - 2].t)) { last.t = last.end = t; return }
+      let i = ev.length; while (i > 0 && ev[i - 1].t > t) i--
+      ev.splice(i, 0, { t, end: t + dur, op, curve: dur > 0 })
+    }
+    _schedule(op, v, t, tc, what) {
+      const at = this._check(t, 0, what)
+      N.scheduleParam(this._h, this._name, op, v, t, tc); this._record(at, op); this._auto = true; return this
+    }
+    setValueAtTime(v, t) { return this._schedule(0, finite(v, 'value'), nonNeg(t, 'startTime'), 0, 'setValueAtTime') }
+    linearRampToValueAtTime(v, t) { return this._schedule(1, finite(v, 'value'), nonNeg(t, 'endTime'), 0, 'linearRampToValueAtTime') }
     exponentialRampToValueAtTime(v, t) {
       v = finite(v, 'value'); if (v === 0) throw new RangeError('exponentialRampToValueAtTime: value must be non-zero')
-      N.scheduleParam(this._h, this._name, 2, v, nonNeg(t, 'endTime'), 0); this._auto = true; return this
+      return this._schedule(2, v, nonNeg(t, 'endTime'), 0, 'exponentialRampToValueAtTime')
     }
-    setTargetAtTime(target, t, tc) { N.scheduleParam(this._h, this._name, 3, finite(target, 'target'), nonNeg(t, 'startTime'), nonNeg(tc, 'timeConstant')); this._auto = true; return this }
-    setValueCurveAtTime() { throw err('NotSupportedError', 'setValueCurveAtTime is not implemented by this host') }
-    cancelScheduledValues(t) { N.cancelScheduled(this._h, this._name, nonNeg(t, 'cancelTime')); return this }
-    cancelAndHoldAtTime(t) { N.cancelAndHold(this._h, this._name, nonNeg(t, 'cancelTime')); return this }
+    setTargetAtTime(target, t, tc) { return this._schedule(3, finite(target, 'target'), nonNeg(t, 'startTime'), nonNeg(tc, 'timeConstant'), 'setTargetAtTime') }
+    setValueCurveAtTime(values, t, duration) {
+      if (values === null || typeof values !== 'object' || typeof values.length !== 'number') throw new TypeError('setValueCurveAtTime: values must be a sequence of numbers')
+      const curve = Float32Array.from(values, x => finite(x, 'curve value'))
+      if (curve.length < 2) throw err('InvalidStateError', 'setValueCurveAtTime: the curve needs at least two values')
+      t = nonNeg(t, 'startTime'); duration = finite(duration, 'duration'); if (!(duration > 0)) throw new RangeError('setValueCurveAtTime: duration must be positive')
+      const at = this._check(t, duration, 'setValueCurveAtTime')
+      N.scheduleCurve(this._h, this._name, curve, t, duration); this._record(at, 4, duration); this._auto = true; return this
+    }
+    cancelScheduledValues(t) {
+      t = nonNeg(t, 'cancelTime'); this._ev = this._ev.filter(e => e.t < t)
+      N.cancelScheduled(this._h, this._name, t); return this
+    }
+    cancelAndHoldAtTime(t) {
+      t = nonNeg(t, 'cancelTime'); this._ev = this._ev.filter(e => e.t <= t); for (const e of this._ev) if (e.curve && e.end > t) e.end = t
+      N.cancelAndHold(this._h, this._name, t); return this
+    }
   }
 
   // ---- nodes ----------------------------------------------------------------------

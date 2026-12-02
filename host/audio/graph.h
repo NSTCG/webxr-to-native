@@ -30,7 +30,6 @@ constexpr int QUANTUM = 128;
 constexpr int MAX_CH = 2;
 constexpr int MAX_PARAMS = 6;
 constexpr int LISTENER_PARAMS = 9;
-constexpr int MAX_EVENTS = 16;
 constexpr int MAX_CHUNKS = 64;
 constexpr uint32_t NONE = 0xFFFFFFFFu;
 // Pseudo slot addressing the listener's params through setParam/schedule.
@@ -39,7 +38,7 @@ constexpr uint32_t LISTENER_SLOT = 0xFFFFFFFEu;
 // Analyser (WP-25): a pass-through that keeps its input's history for the host thread's FFT (audio/analyser.h).
 // MediaStream (WP-25): MediaStreamAudioSourceNode, reading a live capture (LiveInput) set through Op::SetExt.
 enum class Kind : uint8_t { None, Destination, Gain, BufferSource, Oscillator, Biquad, Compressor, Panner, Listener, Analyser, MediaStream };
-enum class EvType : uint8_t { SetValue, LinearRamp, ExpRamp, SetTarget };
+enum class EvType : uint8_t { SetValue, LinearRamp, ExpRamp, SetTarget, Curve };
 enum Prop : uint8_t {
   P_Type, P_Loop, P_LoopStart, P_LoopEnd, P_PanningModel, P_DistanceModel, P_RefDistance,
   P_RolloffFactor, P_MaxDistance, P_ConeInner, P_ConeOuter, P_ConeOuterGain, P_Count
@@ -94,23 +93,68 @@ struct LiveInput : Shared {
   virtual bool live() const = 0;
 };
 
-struct ParamEvent { EvType type; float value; float timeConstant; float startValue; double time; };
+// PannerNode 'HRTF' (WP-28g): Brown & Duda's spherical head ("A structural model for binaural sound synthesis",
+// IEEE TSAP 1998): per ear a delay (Woodworth's path round a sphere of radius 8.75 cm) and a one-pole/one-zero head
+// shadow whose high-frequency gain follows the ear's angle to the source, both from the azimuth only (no elevation
+// cues, no pinna: a source above sounds like one ahead). State made on the host thread when the page picks 'HRTF'
+// (ContextBase::setProp) and handed over through Op::SetExt; the render thread only reads and writes it.
+struct HrtfState : Shared {
+  HrtfState() : Shared(Kind::Panner) {}
+  static constexpr uint32_t LINE = 1024;  // the mono input's history: 0.66 ms at 768 kHz is 504 samples
+  float line[LINE] = {}; uint32_t w = 0;
+  bool primed = false;                     // the first quantum starts at its targets; later ones glide to them
+  float delay[2] = {0, 0}, alpha[2] = {1, 1}, x1[2] = {0, 0}, y1[2] = {0, 0};
+};
 
-// The spec's automation timeline over a fixed event array. Times are seconds
-// on the context clock; the owner clamps them to >= now before inserting.
+// setValueCurveAtTime's values, copied on the host thread; an event holds a reference, given back through
+// Msg::ReleaseExt when the event goes (pruned, cancelled, refused), so the free happens on the host thread.
+struct Curve : Shared {
+  explicit Curve(uint32_t count) : Shared(Kind::None), n(count), v(new float[count]) {}
+  ~Curve() override { delete[] v; }
+  const uint32_t n; float* const v;
+};
+
+// Curve: `time` its start, `curveDur` the duration its values are spread over, `span` how long it runs (shorter
+// after cancelAndHoldAtTime), `value` what it holds after (its last value, or where the hold cut it).
+struct ParamEvent { EvType type; float value; float timeConstant; float startValue; double time; double span; double curveDur; Curve* curve; };
+
+// A param's event storage, made and grown on the host thread (ContextBase::reserveEvents) and handed over by
+// Op::SetEvents: the render thread copies the timeline into it and gives the old one back (Msg::ReleaseEvents).
+// count / applied are what the render thread last saw (events held, commands applied since the hand-over): the
+// host's bound on the timeline's size, to grow it before an insert could find it full.
+struct EventStore {
+  explicit EventStore(uint32_t capacity) : cap(capacity), ev(new ParamEvent[capacity]) {}
+  ~EventStore() { delete[] ev; }
+  std::atomic<uint32_t> count{0}, applied{0};
+  const uint32_t cap; ParamEvent* const ev;
+};
+
+// The spec's automation timeline over an EventStore. Times are seconds on the context clock, clamped to >= now on
+// insert. No allocation: a full store refuses the new event (`dropped`), which the host's growth makes rare.
+// Two departures from a plain list, both to keep a timeline bounded when the page feeds it every frame: an event
+// of the same type at the same time replaces the old one (as Chromium does), and a ramp whose end lies within one
+// render quantum of the last event, a ramp of the same type also in the future, replaces it (three.js'
+// PositionalAudio / AudioListener ramp every param to currentTime + frame time each frame: on a suspended context
+// currentTime stands still and those ramps would pile up at the same instant).
+class Graph;
 struct AudioParam {
   float base = 0, defaultValue = 0, minV = -INFINITY, maxV = INFINITY;
   std::atomic<float> published{0};  // last computed value, read by the host (AudioParam.value)
-  int n = 0; ParamEvent ev[MAX_EVENTS];
+  int n = 0; ParamEvent* ev = nullptr; uint32_t cap = 0; EventStore* store = nullptr;
   bool hasInput = false;            // a node→param connection summed something this quantum
   uint32_t dropped = 0;
+  Graph* graph = nullptr;     // where removed curves and old stores go back to the host
+  double quantum = 0;               // one render quantum in seconds (the coalescing window)
 
-  void reset(float def, float lo, float hi);
+  void reset(float def, float lo, float hi, Graph* g, double quantumSec);
+  void adopt(EventStore* s);        // Op::SetEvents
   void setValueNow(float v, double now);  // the .value setter: base + setValueAtTime(v, now)
   void insert(EvType type, float value, double time, float tc, double now);
+  void insertCurve(Curve* c, double time, double duration, double now);  // takes the reference
   void cancel(double t);
   void cancelHold(double t);
   void prune(double now);
+  void release();                   // the node is freed: curves and the store go back to the host
   float valueAt(double t) const;
   // a-rate: n values from t0 step dt (+ the param input scratch when hasInput). Publishes out[n-1].
   void fill(float* out, int count, double t0, double dt, const float* input);
@@ -120,6 +164,10 @@ struct AudioParam {
  private:
   float segmentEnd(int i, double t) const;
   void refreshStarts(int from);
+  bool insideCurve(double t) const;
+  void dropCurve(ParamEvent& e);
+  void publishCount() { if (store) { store->count.store((uint32_t)n, std::memory_order_release); } }
+  void applied() { if (store) store->applied.fetch_add(1, std::memory_order_release); }
   float clampv(float v) const { return v < minV ? minV : (v > maxV ? maxV : v); }
 };
 
@@ -154,13 +202,13 @@ struct Node {
 
 enum class Op : uint8_t {
   AddNodeChunk, AddEdgeChunk, CreateNode, ReleaseNode, Connect, ConnectParam, Disconnect, DisconnectParam,
-  SetProp, SetParam, Schedule, Cancel, CancelHold, Start, Stop, SetBuffer, SetExt
+  SetProp, SetParam, Schedule, Cancel, CancelHold, Start, Stop, SetBuffer, SetExt, SetEvents, ScheduleCurve
 };
 struct Command {
   Op op = Op::CreateNode; uint8_t kind = 0, evType = 0, prop = 0; int16_t param = -1;
   uint32_t a = 0, b = 0, count = 0; double t = 0, v = 0, v2 = 0; void* ptr = nullptr;
 };
-struct Msg { enum Type : uint8_t { Ended, Freed, ReleaseBuffer, ReleaseExt } type; uint32_t slot; void* ptr; };
+struct Msg { enum Type : uint8_t { Ended, Freed, ReleaseBuffer, ReleaseExt, ReleaseEvents } type; uint32_t slot; void* ptr; };
 
 // Single-producer single-consumer ring (power-of-two capacity, fixed at construction).
 template <typename T> class Ring {
@@ -186,6 +234,7 @@ template <typename T> class Ring {
 
 class Graph {
  public:
+  friend struct AudioParam;
   Graph(double sampleRate, int outChannels, uint32_t chunkSize, uint32_t msgCapacityPow2);
   ~Graph();
   double sampleRate() const { return rate_; }
@@ -211,6 +260,8 @@ class Graph {
   void schedule(uint32_t slot, int param, EvType type, float v, double time, float tc);
   void cancel(uint32_t slot, int param, double time);
   void cancelHold(uint32_t slot, int param, double time);
+  void scheduleCurve(uint32_t slot, int param, Curve* c, double time, double duration);  // takes the reference
+  void setEvents(uint32_t slot, int param, EventStore* s);
   void start(uint32_t slot, double when, double offset, double duration);
   void stop(uint32_t slot, double when);
   void setBuffer(uint32_t slot, AudioBufferData* buf);
@@ -235,6 +286,7 @@ class Graph {
   void processBiquad(Node& n, int inCh);
   void processCompressor(Node& n, int inCh);
   void processPanner(Node& n, int inCh);
+  void processHrtf(Node& n, int inCh, double azimuth, float gain);
   void processAnalyser(Node& n, int inCh);
   void processMediaStream(Node& n);
   void processDestination(Node& n, int inCh);

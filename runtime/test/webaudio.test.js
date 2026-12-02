@@ -33,6 +33,7 @@ function fakeAudio() {
     setParam(h, name, v) { log.push(['setParam', h, name, v]); nodeOf(h).params[name] = v; return true },
     paramValue(h, name) { const n = nodeOf(h); return n.params[name] ?? 0 },
     scheduleParam(h, name, op, v, t, tc) { log.push(['scheduleParam', h, name, op, v, t, tc]); nodeOf(h).params[name] = v; return true },
+    scheduleCurve(h, name, values, t, d) { log.push(['scheduleCurve', h, name, Array.from(values), t, d]); return true },
     cancelScheduled(h, name, t) { log.push(['cancelScheduled', h, name, t]) },
     cancelAndHold(h, name, t) { log.push(['cancelAndHold', h, name, t]) },
     start(h, when, offset, dur) { log.push(['start', h, when, offset, dur]); nodeOf(h).started = when },
@@ -127,6 +128,29 @@ test('AudioParam: value, every automation method, its op codes and range errors'
   assert.throws(() => p.setValueAtTime(1, -1), RangeError)
   assert.throws(() => p.setValueAtTime(NaN, 1), TypeError)
   assert.equal(typeof p.cancelAndHoldAtTime, 'function')  // audio.ts feature-detects it
+})
+
+test('AudioParam.setValueCurveAtTime: copied values, the spec\'s errors and overlap rules, bounded per-frame ramps', () => {
+  const { g, A } = sandbox(); const ctx = new g.AudioContext(); const p = ctx.createGain().gain
+  assert.equal(p.setValueCurveAtTime([0, 1, 0.5], 1, 2), p)
+  assert.deepEqual(calls(A, 'scheduleCurve')[0].slice(2), ['gain', [0, 1, 0.5], 1, 2])
+  assert.throws(() => p.setValueCurveAtTime([1], 5, 1), e => e.name === 'InvalidStateError')
+  assert.throws(() => p.setValueCurveAtTime([1, NaN], 5, 1), TypeError)
+  assert.throws(() => p.setValueCurveAtTime([1, 2], 5, 0), RangeError)
+  assert.throws(() => p.setValueCurveAtTime([1, 2], -1, 1), RangeError)
+  for (const [m, args] of [['setValueAtTime', [0.5, 2]], ['linearRampToValueAtTime', [0.5, 1]], ['setTargetAtTime', [0, 2.9, 0.1]], ['setValueCurveAtTime', [[1, 2], 2.5, 1]]])
+    assert.throws(() => p[m](...args), e => e.name === 'NotSupportedError', m)
+  p.setValueAtTime(0.2, 3)  // the curve's end: allowed
+  assert.throws(() => p.setValueCurveAtTime([1, 2], 2.5, 1), e => e.name === 'NotSupportedError')  // 3 lies inside
+  p.setValueCurveAtTime([1, 2], 3.5, 1)
+  assert.throws(() => { A.ctxs[ctx._id].time = 4; p.value = 1 }, e => e.name === 'NotSupportedError')  // the value setter is setValueAtTime(now)
+  p.cancelAndHoldAtTime(4.1); p.setValueAtTime(1, 4.2)  // the hold cut the curve at 4.1
+  p.cancelScheduledValues(0); p.setValueAtTime(1, 2)  // everything gone
+  assert.equal(calls(A, 'scheduleCurve').length, 2)
+  // three.js' ramps to currentTime + frameTime every frame, the clock stopped: the mirror stays one event
+  const q = ctx.createGain().gain
+  for (let f = 0; f < 5000; f++) q.linearRampToValueAtTime(f, 4 + 0.011 + 0.0003 * Math.sin(f))
+  assert.ok(q._ev.length <= 2, `mirror holds ${q._ev.length}`)
 })
 
 test('AudioBufferSourceNode: buffer once, loop props, start(when, offset, duration), stop, onended', async () => {
