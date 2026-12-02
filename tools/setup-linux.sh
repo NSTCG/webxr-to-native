@@ -4,7 +4,7 @@
 #  - V8 from Homebrew (Linuxbrew: the same `v8` formula as the mac host; checked, not installed: `brew install v8`)
 #  - GLFW, EGL + GLES (libglvnd, Mesa or NVIDIA behind it), libcurl, libpulse, X11, CMake, Ninja, pkg-config from
 #    the distribution (checked)
-#  - the shared sources every host builds from, pinned as tools/setup.sh pins them: stb, dr_mp3 0.7.4, libwebp 1.5.0, libopus 1.5.2, the OpenXR
+#  - the shared sources every host builds from, pinned as tools/setup.sh pins them: stb, dr_mp3 0.7.4, libwebp 1.5.0, libopus 1.5.2, libogg 1.3.6 + libvorbis 1.3.7, the OpenXR
 #    headers (out of the Khronos loader AAR), WAMR 2.4.5 + SIMDe 0.8.2 (host.json wasm.interpreter)
 #  - --angle: ANGLE's libEGL.so + libGLESv2.so (Vulkan backend) out of the pinned Electron release into
 #    third_party/angle-linux, for -DHOST_LINUX_ANGLE=ON (the mac/win GL stack, for parity checks)
@@ -49,7 +49,7 @@ fi
 # 3. the shared sources (pins as in tools/setup.sh and tools/setup-ios.sh)
 STB_SHA="f0569113c93ad095470c54bf34a17b36646bbbb5"
 mkdir -p "$TP/stb"
-for f in stb_image.h stb_image_write.h stb_vorbis.c stb_truetype.h; do dl "https://raw.githubusercontent.com/nothings/stb/$STB_SHA/$f" "$TP/stb/$f"; done
+for f in stb_image.h stb_image_write.h stb_truetype.h; do dl "https://raw.githubusercontent.com/nothings/stb/$STB_SHA/$f" "$TP/stb/$f"; done
 ok "stb"
 DRLIBS_SHA="aec2dd20667f54acfdb66031217df6d240f56c52"
 mkdir -p "$TP/dr_libs"; dl "https://raw.githubusercontent.com/mackron/dr_libs/$DRLIBS_SHA/dr_mp3.h" "$TP/dr_libs/dr_mp3.h"
@@ -66,6 +66,8 @@ if [ ! -f "$TP/opus/CMakeLists.txt" ]; then
   rm -rf "$TP/opus"; curl -fsSL https://github.com/xiph/opus/releases/download/v1.5.2/opus-1.5.2.tar.gz | tar xz -C "$TP" && mv "$TP/opus-1.5.2" "$TP/opus"
 fi
 ok "opus"
+bash "$ROOT/tools/setup-vorbis.sh"  # libogg 1.3.6 + libvorbis 1.3.7 (Ogg Vorbis decode)
+ok "libogg + libvorbis"
 if [ ! -f "$TP/openxr/include/openxr/openxr.h" ]; then
   dl "https://repo1.maven.org/maven2/org/khronos/openxr/openxr_loader_for_android/1.1.49/openxr_loader_for_android-1.1.49.aar" "$TP/openxr_loader.aar"
   rm -rf "$TP/openxr.tmp"; mkdir -p "$TP/openxr.tmp" "$TP/openxr"

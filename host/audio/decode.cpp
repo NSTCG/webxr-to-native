@@ -8,9 +8,8 @@
 #include <opus_multistream.h>
 #endif
 
-#define STB_VORBIS_NO_STDIO
-#define STB_VORBIS_NO_PUSHDATA_API
-#include "stb_vorbis.c"
+#include <vorbis/codec.h>
+#include <vorbis/vorbisfile.h>
 
 namespace host {
 namespace audio {
@@ -38,7 +37,7 @@ AudioBufferData* resample(AudioBufferData* src, double to) {
 uint32_t rd32(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 uint16_t rd16(const uint8_t* p) { return (uint16_t)(p[0] | p[1] << 8); }
 
-AudioBufferData* decodeWav(const uint8_t* b, size_t len, std::string* err) {
+AudioBufferData* decodeWav(const uint8_t* b, size_t len, double targetRate, std::string* err) {
   if (len < 12 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) { *err = "not a RIFF/WAVE file"; return nullptr; }
   size_t p = 12; int fmt = 0, channels = 0, bits = 0; uint32_t rate = 0;
   const uint8_t* data = nullptr; size_t dataLen = 0;
@@ -52,8 +51,11 @@ AudioBufferData* decodeWav(const uint8_t* b, size_t len, std::string* err) {
     p += 8 + sz + (sz & 1);
   }
   if (!data || channels <= 0 || rate == 0) { *err = "WAV without fmt/data"; return nullptr; }
-  int bytesPer = bits / 8; if (bytesPer <= 0) { *err = "WAV bad bit depth"; return nullptr; }
-  uint32_t frames = (uint32_t)(dataLen / ((size_t)bytesPer * channels));
+  int bytesPer = bits / 8; if (bytesPer <= 0 || bytesPer > 8) { *err = "WAV bad bit depth"; return nullptr; }
+  if (!checkDecodeFormat(channels, rate, targetRate, err)) return nullptr;
+  uint64_t frames64 = dataLen / ((size_t)bytesPer * channels);
+  if (!checkDecodeSize(channels, frames64, rate, targetRate, err)) return nullptr;
+  uint32_t frames = (uint32_t)frames64;
   AudioBufferData* out = AudioBufferData::create(channels, frames, rate);
   for (uint32_t i = 0; i < frames; i++) for (int c = 0; c < channels; c++) {
     const uint8_t* s = data + ((size_t)i * channels + c) * bytesPer; float v = 0;
@@ -73,79 +75,106 @@ const uint8_t kVorbisOrder[8][8] = {{0}, {0, 1}, {0, 2, 1}, {0, 1, 2, 3}, {0, 2,
                                     {0, 2, 1, 6, 5, 3, 4}, {0, 2, 1, 7, 5, 6, 3, 4}};
 int vorbisChannel(int channels, int c) { return channels <= 8 ? kVorbisOrder[channels - 1][c] : c; }
 
-// Ogg Vorbis through stb_vorbis. `granules`: the pages carry granule positions (a real Ogg file: the length is read off
-// the last page, a reservation only); `trimEnd` frames are dropped from the end (a WebM block's DiscardPadding).
-AudioBufferData* decodeVorbis(const uint8_t* b, size_t len, bool granules, uint32_t trimEnd, std::string* err) {
-  int e = 0;
-  stb_vorbis* v = stb_vorbis_open_memory(b, (int)len, &e, nullptr);
-  if (!v) { *err = "vorbis open failed (" + std::to_string(e) + ")"; return nullptr; }
-  stb_vorbis_info info = stb_vorbis_get_info(v);
-  int channels = info.channels < 1 ? 1 : info.channels;
-  unsigned total = granules ? stb_vorbis_stream_length_in_samples(v) : 0;
-  // Decode into growing planar vectors (the header's length is advisory), then pack.
-  std::vector<std::vector<float>> pcm(channels);
-  for (auto& c : pcm) c.reserve(total);
-  float** out; int n;
-  while ((n = stb_vorbis_get_frame_float(v, nullptr, &out)) > 0)
-    for (int c = 0; c < channels; c++) pcm[c].insert(pcm[c].end(), out[c], out[c] + n);
-  stb_vorbis_close(v);
+// Ogg Vorbis through libvorbisfile over the bytes in memory (no seek callback: one forward pass, the stream read as
+// it comes). libvorbis trims by the granule positions itself: the last page's drops the final packet's padding, a
+// first page past zero drops the start (gapless loops decode to their encoded length, as ffmpeg decodes them). A
+// chained file's later links decode on while they keep the first link's channels and rate.
+struct MemReader { const uint8_t* b; size_t len, pos; };
+size_t memRead(void* p, size_t size, size_t n, void* ds) {
+  auto* m = (MemReader*)ds;
+  if (!size) return 0;
+  size_t k = std::min(size * n, m->len - m->pos);
+  memcpy(p, m->b + m->pos, k); m->pos += k;
+  return k / size;
+}
+
+// The granule position of the stream's last page (the samples it holds, a reservation only): scanned from the end.
+uint64_t lastGranule(const uint8_t* b, size_t len) {
+  for (size_t p = len >= 27 ? len - 27 : 0; p > 0 && len - p < 65307 * 2; p--)
+    if (b[p] == 'O' && b[p + 1] == 'g' && b[p + 2] == 'g' && b[p + 3] == 'S') {
+      int64_t g = (int64_t)((uint64_t)rd32(b + p + 6) | (uint64_t)rd32(b + p + 10) << 32);
+      return g > 0 ? (uint64_t)g : 0;
+    }
+  return 0;
+}
+
+// Planar float, `channels` vectors, into a buffer in WAVE channel order (kVorbisOrder), `trimEnd` frames dropped.
+AudioBufferData* packVorbis(std::vector<std::vector<float>>& pcm, int channels, double rate, uint32_t trimEnd) {
   uint32_t frames = (uint32_t)pcm[0].size(); frames -= std::min(frames, trimEnd);
-  AudioBufferData* buf = AudioBufferData::create(channels, frames, info.sample_rate);
+  AudioBufferData* buf = AudioBufferData::create(channels, frames, rate);
   for (int c = 0; c < channels; c++) if (frames) memcpy(buf->ch(c), pcm[vorbisChannel(channels, c)].data(), frames * sizeof(float));
   return buf;
 }
 
+AudioBufferData* decodeOggVorbis(const uint8_t* b, size_t len, double targetRate, std::string* err) {
+  MemReader m{b, len, 0};
+  OggVorbis_File vf;
+  const ov_callbacks cb{memRead, nullptr, nullptr, nullptr};
+  if (int r = ov_open_callbacks(&m, &vf, nullptr, 0, cb); r < 0) { *err = "vorbis open failed (" + std::to_string(r) + ")"; return nullptr; }
+  const vorbis_info* vi = ov_info(&vf, -1);
+  const int channels = vi ? vi->channels : 0; const double rate = vi ? (double)vi->rate : 0;
+  if (!checkDecodeFormat(channels, rate, targetRate, err)) { ov_clear(&vf); return nullptr; }
+  std::vector<std::vector<float>> pcm(channels);
+  const uint64_t hint = std::min<uint64_t>(lastGranule(b, len), kMaxDecodedBytes / 4 / (uint64_t)channels);
+  for (auto& c : pcm) c.reserve((size_t)hint);
+  float** out; int link = 0, first = -1;
+  for (;;) {
+    long n = ov_read_float(&vf, &out, 4096, &link);
+    if (n == 0) break;
+    if (n == OV_HOLE) continue;  // a gap in the data (lost or corrupt pages): decoding goes on after it
+    if (n < 0) break;            // a bad link: keep what decoded before it
+    if (first < 0) first = link;
+    else if (link != first) { const vorbis_info* v2 = ov_info(&vf, link); if (!v2 || v2->channels != channels || v2->rate != vi->rate) break; }
+    if (!checkDecodeSize(channels, pcm[0].size() + (uint64_t)n, rate, targetRate, err)) { ov_clear(&vf); return nullptr; }
+    for (int c = 0; c < channels; c++) pcm[c].insert(pcm[c].end(), out[c], out[c] + n);
+  }
+  ov_clear(&vf);
+  if (pcm[0].empty()) { *err = "vorbis: no audio decoded"; return nullptr; }
+  return packVorbis(pcm, channels, rate, 0);
+}
+
 uint32_t nsToFrames(int64_t ns, double rate) { return ns <= 0 ? 0 : (uint32_t)std::llround((double)ns * rate / 1e9); }
 
-// Ogg pages around Vorbis packets out of a Matroska track, for stb_vorbis, which reads only Ogg: the identification
-// header alone on the first page, the comment and setup headers on the next, then the audio packets. No audio
-// page carries a granule position (-1, "no packet ends here"), so stb_vorbis decodes every packet and trims by none.
-struct OggWriter {
-  std::vector<uint8_t> out;
-  uint8_t lacing[255]; int nseg = 0; std::vector<uint8_t> body; uint32_t seq = 0;
-  bool continued = false, first = true;  // the current page starts inside a packet / is the stream's first
-  void packet(const uint8_t* d, size_t n) {
-    for (bool inside = false;; inside = true) {
-      if (nseg == 255) { page(-1, 0); continued = inside; }  // a full page: the packet goes on over the next one
-      uint8_t chunk = (uint8_t)std::min<size_t>(n, 255);
-      lacing[nseg++] = chunk; body.insert(body.end(), d, d + chunk); d += chunk; n -= chunk;
-      if (chunk < 255) break;  // a lacing value below 255 ends the packet (0 after an exact multiple of 255)
-    }
-  }
-  void page(int64_t granule, uint8_t flags) {
-    static const std::array<uint32_t, 256> crcTable = [] {  // Ogg's CRC-32: polynomial 0x04C11DB7, unreflected
-      std::array<uint32_t, 256> t{};
-      for (uint32_t i = 0; i < 256; i++) { uint32_t r = i << 24; for (int k = 0; k < 8; k++) r = r & 0x80000000u ? r << 1 ^ 0x04C11DB7u : r << 1; t[i] = r; }
-      return t;
-    }();
-    size_t at = out.size();
-    const uint8_t head[6] = {'O', 'g', 'g', 'S', 0, (uint8_t)(flags | (continued ? 1 : 0) | (first ? 2 : 0))};
-    out.insert(out.end(), head, head + 6);
-    for (int i = 0; i < 8; i++) out.push_back((uint8_t)((uint64_t)granule >> 8 * i));
-    for (int i = 0; i < 4; i++) out.push_back((uint8_t)(0x77656263u >> 8 * i));  // serial
-    for (int i = 0; i < 4; i++) out.push_back((uint8_t)(seq >> 8 * i));
-    for (int i = 0; i < 4; i++) out.push_back(0);                                  // CRC, filled in below
-    out.push_back((uint8_t)nseg); out.insert(out.end(), lacing, lacing + nseg); out.insert(out.end(), body.begin(), body.end());
-    uint32_t crc = 0; for (size_t i = at; i < out.size(); i++) crc = crc << 8 ^ crcTable[(crc >> 24) ^ out[i]];
-    for (int i = 0; i < 4; i++) out[at + 22 + i] = (uint8_t)(crc >> 8 * i);
-    nseg = 0; body.clear(); first = continued = false; seq++;
-  }
-};
-
-AudioBufferData* decodeWebmVorbis(const WebmAudio& w, std::string* err) {
+// Vorbis packets out of a Matroska track, straight into libvorbis (no Ogg framing): the three headers from
+// CodecPrivate, then each block's packet. No granule positions, so every packet decodes; a browser drops the last
+// block's DiscardPadding (Vorbis in WebM has no pre-skip).
+AudioBufferData* decodeWebmVorbis(const WebmAudio& w, double targetRate, std::string* err) {
   // CodecPrivate: the three Vorbis headers, Xiph-laced (a count byte, then the sizes of all but the last).
   const uint8_t* h = w.priv; size_t n = w.privLen, p = 1; size_t sz[3];
   if (n < 1 || h[0] != 2) { *err = "WebM Vorbis track without its three headers"; return nullptr; }
   for (int i = 0; i < 2; i++) { size_t s = 0; uint8_t v; do { if (p >= n) { *err = "WebM Vorbis headers truncated"; return nullptr; } v = h[p++]; s += v; } while (v == 255); sz[i] = s; }
   if (sz[0] + sz[1] > n - p) { *err = "WebM Vorbis headers truncated"; return nullptr; }
   sz[2] = n - p - sz[0] - sz[1];
-  OggWriter ogg;
-  ogg.packet(h + p, sz[0]); ogg.page(0, 0);
-  ogg.packet(h + p + sz[0], sz[1]); ogg.packet(h + p + sz[0] + sz[1], sz[2]); ogg.page(0, 0);
-  for (const auto& pk : w.packets) ogg.packet(pk.data, pk.len);
-  ogg.page(-1, 4);  // end of stream
-  // A browser drops the last block's DiscardPadding; Vorbis in WebM has no pre-skip.
-  return decodeVorbis(ogg.out.data(), ogg.out.size(), false, nsToFrames(w.packets.back().discardNs, w.rate), err);
+  vorbis_info vi; vorbis_comment vc; vorbis_info_init(&vi); vorbis_comment_init(&vc);
+  const uint8_t* hp = h + p;
+  for (int i = 0; i < 3; i++) {
+    ogg_packet op{}; op.packet = (unsigned char*)hp; op.bytes = (long)sz[i]; op.b_o_s = i == 0; op.packetno = i; op.granulepos = -1;
+    if (vorbis_synthesis_headerin(&vi, &vc, &op) < 0) { vorbis_comment_clear(&vc); vorbis_info_clear(&vi); *err = "WebM Vorbis: bad header " + std::to_string(i); return nullptr; }
+    hp += sz[i];
+  }
+  vorbis_comment_clear(&vc);
+  const int channels = vi.channels; const double rate = (double)vi.rate;
+  if (!checkDecodeFormat(channels, rate, targetRate, err)) { vorbis_info_clear(&vi); return nullptr; }
+  vorbis_dsp_state vd; vorbis_block vb;
+  if (vorbis_synthesis_init(&vd, &vi) != 0) { vorbis_info_clear(&vi); *err = "WebM Vorbis: synthesis init failed"; return nullptr; }
+  vorbis_block_init(&vd, &vb);
+  std::vector<std::vector<float>> pcm(channels);
+  bool ok = true;
+  for (size_t i = 0; i < w.packets.size() && ok; i++) {
+    ogg_packet op{}; op.packet = (unsigned char*)w.packets[i].data; op.bytes = (long)w.packets[i].len;
+    op.packetno = (ogg_int64_t)(i + 3); op.granulepos = -1; op.e_o_s = i + 1 == w.packets.size();
+    if (vorbis_synthesis(&vb, &op) == 0) vorbis_synthesis_blockin(&vd, &vb);  // an undecodable packet is skipped
+    float** out; int got;
+    while ((got = vorbis_synthesis_pcmout(&vd, &out)) > 0) {
+      if (!checkDecodeSize(channels, pcm[0].size() + (uint64_t)got, rate, targetRate, err)) { ok = false; break; }
+      for (int c = 0; c < channels; c++) pcm[c].insert(pcm[c].end(), out[c], out[c] + got);
+      vorbis_synthesis_read(&vd, got);
+    }
+  }
+  vorbis_block_clear(&vb); vorbis_dsp_clear(&vd); vorbis_info_clear(&vi);
+  if (!ok) return nullptr;
+  if (pcm[0].empty()) { *err = "WebM Vorbis: no audio decoded"; return nullptr; }
+  return packVorbis(pcm, channels, rate, nsToFrames(w.packets.back().discardNs, rate));
 }
 
 #ifdef HOST_HAS_OPUS
@@ -153,7 +182,7 @@ AudioBufferData* decodeWebmVorbis(const WebmAudio& w, std::string* err) {
 // discardNs (a WebM block's DiscardPadding) from its end, `endTrim` frames from the stream's end (an Ogg stream's
 // last granule position), the header's output gain applied, mapping family 1's channels in WAVE order. A packet
 // that fails to decode is silence of its length, so the buffer's length is the stream's and is known up front.
-AudioBufferData* decodeOpus(const uint8_t* h, size_t n, const std::vector<Packet>& packets, uint64_t endTrim, std::string* err) {
+AudioBufferData* decodeOpus(const uint8_t* h, size_t n, const std::vector<Packet>& packets, uint64_t endTrim, double targetRate, std::string* err) {
   if (n < 19 || memcmp(h, "OpusHead", 8)) { *err = "Opus stream without an OpusHead"; return nullptr; }
   int channels = h[9], family = h[18], streams = 1, coupled = channels > 1;
   uint32_t preSkip = rd16(h + 10); int16_t gain = (int16_t)rd16(h + 16);
@@ -164,6 +193,7 @@ AudioBufferData* decodeOpus(const uint8_t* h, size_t n, const std::vector<Packet
   }
   if (channels < 1 || channels > 32 || (family == 0 && channels > 2)) { *err = "Opus: " + std::to_string(channels) + " channels"; return nullptr; }
   if (packets.empty()) { *err = "Opus stream without audio packets"; return nullptr; }
+  if (!checkDecodeFormat(channels, 48000, targetRate, err)) return nullptr;
   int e = 0;
   OpusMSDecoder* dec = opus_multistream_decoder_create(48000, channels, streams, coupled, mapping, &e);
   if (!dec) { *err = std::string("Opus decoder: ") + opus_strerror(e); return nullptr; }
@@ -178,7 +208,7 @@ AudioBufferData* decodeOpus(const uint8_t* h, size_t n, const std::vector<Packet
     skip[i] = std::min(f, pre); pre -= skip[i]; keep[i] = f - skip[i]; total += keep[i];
   }
   for (size_t i = packets.size(); i-- > 0 && endTrim;) { uint32_t t = (uint32_t)std::min<uint64_t>(keep[i], endTrim); keep[i] -= t; endTrim -= t; total -= t; }
-  if (total > 0xFFFFFFFFu) { opus_multistream_decoder_destroy(dec); *err = "Opus stream too long"; return nullptr; }
+  if (!checkDecodeSize(channels, total, 48000, targetRate, err)) { opus_multistream_decoder_destroy(dec); return nullptr; }
   AudioBufferData* buf = AudioBufferData::create(channels, (uint32_t)total, 48000);
   std::vector<float> pcm((size_t)5760 * channels);  // 120 ms, Opus's longest packet
   const bool reorder = family == 1;
@@ -205,7 +235,7 @@ AudioBufferData* decodeOpus(const uint8_t* h, size_t n, const std::vector<Packet
 // Ogg Opus (RFC 7845): the first logical stream whose first packet is an OpusHead; OpusHead, OpusTags, then audio.
 // Packets are reassembled across pages. The stream's length is its last granule position less the pre-skip (and less
 // the first page's start offset, for a stream cut out of a longer one), so the last packet's padding is dropped.
-AudioBufferData* decodeOggOpus(const uint8_t* b, size_t len, std::string* err) {
+AudioBufferData* decodeOggOpus(const uint8_t* b, size_t len, double targetRate, std::string* err) {
   std::vector<uint8_t> bytes; bytes.reserve(len);
   struct At { size_t off; uint32_t len; int64_t granule; };  // granule: its page's, if the packet is the last to end there
   std::vector<At> at;
@@ -247,7 +277,7 @@ AudioBufferData* decodeOggOpus(const uint8_t* b, size_t len, std::string* err) {
     if (origin < 0) origin = std::max<int64_t>(0, g - (int64_t)frames);  // the first audio page: where the stream starts
     endTrim = frames > (uint64_t)(g - origin) ? frames - (uint64_t)(g - origin) : 0;
   }
-  return decodeOpus(bytes.data() + at[0].off, at[0].len, packets, endTrim, err);
+  return decodeOpus(bytes.data() + at[0].off, at[0].len, packets, endTrim, targetRate, err);
 }
 #endif
 
@@ -257,10 +287,11 @@ bool isOggOpus(const uint8_t* b, size_t len) {
   size_t body = 27 + (size_t)b[26];
   return body + 8 <= len && !memcmp(b + body, "OpusHead", 8);
 }
-AudioBufferData* decodeOggOpusOrSay(const uint8_t* b, size_t len, std::string* err) {
+AudioBufferData* decodeOggOpusOrSay(const uint8_t* b, size_t len, double targetRate, std::string* err) {
 #ifdef HOST_HAS_OPUS
-  return decodeOggOpus(b, len, err);
+  return decodeOggOpus(b, len, targetRate, err);
 #else
+  (void)b; (void)len; (void)targetRate;
   *err = "Opus decoding not built in (third_party/opus missing)"; return nullptr;
 #endif
 }
@@ -273,12 +304,12 @@ bool isMp3(const uint8_t* b, size_t len) {
          (b[2] >> 4) != 15 && (b[2] >> 2 & 3) != 3;
 }
 
-AudioBufferData* decodeWebm(const uint8_t* b, size_t len, std::string* err) {
+AudioBufferData* decodeWebm(const uint8_t* b, size_t len, double targetRate, std::string* err) {
   WebmAudio w;
   if (!demuxWebm(b, len, &w, err)) return nullptr;
-  if (w.codec == "A_VORBIS") return decodeWebmVorbis(w, err);
+  if (w.codec == "A_VORBIS") return decodeWebmVorbis(w, targetRate, err);
 #ifdef HOST_HAS_OPUS
-  if (w.codec == "A_OPUS") return decodeOpus(w.priv, w.privLen, w.packets, 0, err);
+  if (w.codec == "A_OPUS") return decodeOpus(w.priv, w.privLen, w.packets, 0, targetRate, err);
 #else
   if (w.codec == "A_OPUS") { *err = "Opus decoding not built in (third_party/opus missing)"; return nullptr; }
 #endif
@@ -287,6 +318,21 @@ AudioBufferData* decodeWebm(const uint8_t* b, size_t len, std::string* err) {
 }
 
 }  // namespace
+
+bool checkDecodeFormat(int channels, double rate, double targetRate, std::string* err) {
+  if (channels < 1 || channels > kMaxDecodeChannels) { *err = "unsupported channel count " + std::to_string(channels); return false; }
+  if (!(rate >= kMinDecodeRate && rate <= kMaxDecodeRate)) { *err = "unsupported sample rate " + std::to_string((long long)rate) + " Hz"; return false; }
+  if (targetRate > 0 && targetRate / rate > kMaxUpsample) {
+    *err = "sample rate " + std::to_string((long long)rate) + " Hz is more than " + std::to_string((int)kMaxUpsample) + "x below the context's"; return false;
+  }
+  return true;
+}
+bool checkDecodeSize(int channels, uint64_t frames, double rate, double targetRate, std::string* err) {
+  double out = targetRate > 0 && rate > 0 ? std::ceil((double)frames * targetRate / rate) : (double)frames;
+  double most = std::max((double)frames, out) * channels * sizeof(float);
+  if (frames > 0xFFFFFFFFu || out > 0xFFFFFFFFu || most > (double)kMaxDecodedBytes) { *err = "decoded audio larger than 1 GiB"; return false; }
+  return true;
+}
 
 const char* decodableCodecs() {
 #ifdef HOST_HAS_OPUS
@@ -301,11 +347,11 @@ const char* decodableCodecs() {
 AudioBufferData* decodeAudio(const uint8_t* bytes, size_t len, double targetRate, std::string* err) {
   std::string e;
   AudioBufferData* b = nullptr;
-  if (len >= 4 && !memcmp(bytes, "RIFF", 4)) b = decodeWav(bytes, len, &e);
-  else if (len >= 4 && !memcmp(bytes, "OggS", 4)) b = isOggOpus(bytes, len) ? decodeOggOpusOrSay(bytes, len, &e) : decodeVorbis(bytes, len, true, 0, &e);
-  else if (len >= 4 && !memcmp(bytes, "\x1A\x45\xDF\xA3", 4)) b = decodeWebm(bytes, len, &e);
-  else if (isAac(bytes, len)) b = decodeAac(bytes, len, &e);
-  else if (isMp3(bytes, len)) b = decodeMp3(bytes, len, &e);
+  if (len >= 4 && !memcmp(bytes, "RIFF", 4)) b = decodeWav(bytes, len, targetRate, &e);
+  else if (len >= 4 && !memcmp(bytes, "OggS", 4)) b = isOggOpus(bytes, len) ? decodeOggOpusOrSay(bytes, len, targetRate, &e) : decodeOggVorbis(bytes, len, targetRate, &e);
+  else if (len >= 4 && !memcmp(bytes, "\x1A\x45\xDF\xA3", 4)) b = decodeWebm(bytes, len, targetRate, &e);
+  else if (isAac(bytes, len)) b = decodeAac(bytes, len, &e);  // the platform decoder: its own limits
+  else if (isMp3(bytes, len)) b = decodeMp3(bytes, len, targetRate, &e);
   else e = "unsupported audio container";
   if (!b) { if (err) *err = e; return nullptr; }
   return resample(b, targetRate);

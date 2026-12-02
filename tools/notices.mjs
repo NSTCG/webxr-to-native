@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 // In every host: the runtime script (IWER, gl-matrix), V8 and what it links, the image and audio decoders.
-const COMMON = ['iwer', 'gl-matrix', 'v8', 'v8-third-party', 'stb', 'dr_mp3', 'libopus', 'libwebp']
+const COMMON = ['iwer', 'gl-matrix', 'v8', 'v8-third-party', 'stb', 'dr_mp3', 'libopus', 'libogg', 'libvorbis', 'libwebp']
 const HOSTS = {
   quest: [...COMMON, 'openxr-loader', 'oboe', 'android-native-app-glue', 'libcxx'],
   phone: [...COMMON, 'oboe', 'android-native-app-glue', 'libcxx'],

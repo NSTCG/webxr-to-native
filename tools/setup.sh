@@ -127,10 +127,14 @@ if [ ! -f "$TP/opus/CMakeLists.txt" ]; then
 fi
 ok "opus"
 
+# 5d. libogg 1.3.6 + libvorbis 1.3.7 sources (Ogg Vorbis decode through libvorbisfile, host/vorbis.cmake), checksummed
+bash "$ROOT/tools/setup-vorbis.sh"
+ok "libogg + libvorbis"
+
 # 6. stb single headers (pinned commit)
 STB_SHA="f0569113c93ad095470c54bf34a17b36646bbbb5"
 mkdir -p "$TP/stb"
-for f in stb_image.h stb_image_write.h stb_vorbis.c stb_truetype.h; do
+for f in stb_image.h stb_image_write.h stb_truetype.h; do
   dl "https://raw.githubusercontent.com/nothings/stb/$STB_SHA/$f" "$TP/stb/$f"
 done
 ok "stb"

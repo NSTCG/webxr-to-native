@@ -297,6 +297,21 @@ static void testDecode() {
   } else printf("(ogg fixture %s not found; skipped)\n", oggPath);
 }
 
+// Ogg pages' CRCs (polynomial 0x04C11DB7, unreflected) recomputed in place, so damaged bytes pass the page check.
+static void oggRecrc(std::vector<uint8_t>& b) {
+  static uint32_t t[256]; if (!t[1]) for (uint32_t i = 0; i < 256; i++) { uint32_t r = i << 24; for (int k = 0; k < 8; k++) r = r & 0x80000000u ? r << 1 ^ 0x04C11DB7u : r << 1; t[i] = r; }
+  for (size_t p = 0; p + 27 <= b.size();) {
+    if (memcmp(&b[p], "OggS", 4)) { p++; continue; }
+    size_t n = 27 + b[p + 26]; if (p + n > b.size()) break;
+    for (int i = 0; i < b[p + 26]; i++) n += b[p + 27 + i];
+    if (p + n > b.size()) break;
+    memset(&b[p + 22], 0, 4); uint32_t crc = 0;
+    for (size_t i = p; i < p + n; i++) crc = crc << 8 ^ t[(crc >> 24) ^ b[i]];
+    for (int i = 0; i < 4; i++) b[p + 22 + i] = (uint8_t)(crc >> 8 * i);
+    p += n;
+  }
+}
+
 // 9. WebM, Ogg Opus and MP3. Opus: a stereo tone encoded here with libopus and muxed by hand the ways muxers write WebM (a
 // video track before the audio one, Segment and Clusters of unknown size as MediaRecorder writes them, plain,
 // Xiph- and EBML-laced SimpleBlocks, a BlockGroup with DiscardPadding, a Void and trailing Cues to skip); it must
@@ -472,6 +487,71 @@ static void testWebm() {
       CHECK(std::abs(zc - 220) <= 2, "webm vorbis: %d zero crossings in 0.25 s (440 Hz: 220)", zc);
       b->unref();
     }
+  }
+  // Ogg Vorbis (libvorbisfile): ffmpeg's libvorbis of a 440 Hz tone at 44.1 kHz (peak 0.5, 11025 frames) and of six
+  // tones in 5.1, 12000 frames at 48 kHz; the last granule position gives the length exactly, the channels come out
+  // in WAVE order (ffmpeg decodes them to the same order and samples, SNR > 135 dB):
+  //   ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=0.25" -af volume=4 -c:a libvorbis -q:a 2 vorbis-tone.ogg
+  //   ffmpeg -filter_complex "sine=f=200:r=48000:d=0.25[a];...sine=f=700:...[f];[a][b][c][d][e][f]join=inputs=6:channel_layout=5.1,volume=4"
+  //     -c:a libvorbis -q:a 2 vorbis-51.ogg
+  {
+    std::string dir = __FILE__; dir = dir.substr(0, dir.find_last_of('/') + 1);
+    auto load = [&](const char* name) { std::ifstream f(dir + "data/" + name, std::ios::binary); return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()); };
+    std::vector<uint8_t> mono = load("vorbis-tone.ogg"), six = load("vorbis-51.ogg");
+    err.clear(); AudioBufferData* b = mono.empty() ? nullptr : decodeAudio(mono.data(), mono.size(), 0, &err);
+    CHECK(b && err.empty(), "ogg vorbis decode: %s", err.c_str());
+    if (b) {
+      CHECK(b->channels == 1 && b->length == 11025 && b->sampleRate == 44100, "ogg vorbis: %d ch, %u frames at %.0f Hz (want 1, 11025, 44100)", b->channels, b->length, b->sampleRate);
+      double r = rms(b->ch(0), 1000, 10000); int zc = 0; for (uint32_t k = 1000; k < 10000; k++) zc += (b->ch(0)[k - 1] < 0) != (b->ch(0)[k] < 0);
+      CHECK(std::fabs(r - 0.5 / std::sqrt(2.0)) < 0.01 && std::abs(zc - 180) <= 2, "ogg vorbis tone: rms %.4f, %d zero crossings (want 180)", r, zc);
+      b->unref();
+    }
+    err.clear(); b = six.empty() ? nullptr : decodeAudio(six.data(), six.size(), 48000, &err);
+    CHECK(b && err.empty(), "ogg vorbis 5.1 decode: %s", err.c_str());
+    if (b) {
+      CHECK(b->channels == 6 && b->length == 12000, "ogg vorbis 5.1: %d ch, %u frames (want 6, 12000)", b->channels, b->length);
+      const int want[6] = {300, 400, 200, -1, 600, 700};  // the LFE channel (3): libvorbis band-limits it, the 500 Hz tone is gone
+      for (int c = 0; c < b->channels && c < 6 && b->length >= 11000; c++) {
+        int zc = 0; for (uint32_t k = 1000; k < 11000; k++) zc += (b->ch(c)[k - 1] < 0) != (b->ch(c)[k] < 0);
+        int hz = zc * 48000 / 20000;
+        if (want[c] > 0) CHECK(std::abs(hz - want[c]) <= 3, "ogg vorbis 5.1 channel %d: %d Hz (want %d: WAVE order)", c, hz, want[c]);
+        else CHECK(rms(b->ch(c), 1000, 11000) < 0.05, "ogg vorbis 5.1 LFE: rms %.3f", rms(b->ch(c), 1000, 11000));
+      }
+      printf("vorbis-51.ogg: %d ch, %u frames\n", b->channels, b->length);
+      b->unref();
+    }
+    // Damaged files decode what they can (a page that fails its CRC is a hole) or fail; never crash (stb_vorbis's fuzzing history is why it is gone).
+    uint32_t seed = 12345; int decoded = 0;
+    for (int round = 0; round < 300 && !six.empty(); round++) {
+      std::vector<uint8_t> bad = six;
+      for (int k = 0; k < 1 + round % 8; k++) { seed = seed * 1664525u + 1013904223u; size_t from = round % 3 ? bad.size() * 3 / 4 : 0; bad[from + seed % (bad.size() - from)] = (uint8_t)(seed >> 24); }  // mostly past the headers
+      if (round % 5 == 0) bad.resize(bad.size() * (round % 7 + 1) / 8);
+      if (round % 2) oggRecrc(bad);  // the damage reaches the decoder, not only the page checksum
+      err.clear(); AudioBufferData* o = decodeAudio(bad.data(), bad.size(), 48000, &err);
+      if (o) { decoded++; CHECK(o->channels == 6 && o->length <= 12000 + 4096, "damaged ogg: %d ch, %u frames", o->channels, o->length); o->unref(); }
+    }
+    printf("damaged ogg vorbis: %d of 300 decoded something, none crashed\n", decoded);
+  }
+  // Decode limits: AudioBuffer's rate range, at most 64x upsampling, 1 GiB of samples.
+  {
+    auto wav = [](int channels, uint32_t rate, int frames) {
+      std::vector<uint8_t> w; auto put32 = [&](uint32_t v) { for (int i = 0; i < 4; i++) w.push_back((v >> (8 * i)) & 255); }; auto put16 = [&](uint16_t v) { w.push_back(v & 255); w.push_back(v >> 8); };
+      w.insert(w.end(), {'R', 'I', 'F', 'F'}); put32(36 + frames * 2 * channels); w.insert(w.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '}); put32(16);
+      put16(1); put16((uint16_t)channels); put32(rate); put32(rate * 2 * channels); put16((uint16_t)(2 * channels)); put16(16); w.insert(w.end(), {'d', 'a', 't', 'a'}); put32(frames * 2 * channels);
+      for (int i = 0; i < frames * channels; i++) put16(1000);
+      return w;
+    };
+    struct { int ch; uint32_t rate; double target; bool ok; } cases[] = {
+      {1, 2999, 0, false}, {1, 3000, 0, true}, {1, 768000, 0, true}, {1, 768001, 0, false}, {33, 48000, 0, false},
+      {1, 3000, 192000, true}, {1, 3000, 192001, false}, {1, 8000, 768000, false}};
+    for (auto& k : cases) {
+      auto w = wav(k.ch, k.rate, 100); err.clear();
+      AudioBufferData* o = decodeAudio(w.data(), w.size(), k.target, &err);
+      CHECK(!!o == k.ok, "limits: %d ch at %u Hz to %.0f Hz: %s (%s)", k.ch, k.rate, k.target, o ? "decoded" : "refused", err.c_str());
+      if (o) o->unref();
+    }
+    CHECK(!checkDecodeSize(2, 140000000, 48000, 48000, &err) && checkDecodeSize(2, 130000000, 48000, 48000, &err), "1 GiB limit (stereo, 2^27 frames)");
+    CHECK(!checkDecodeSize(1, 5000000, 3000, 192000, &err), "1 GiB limit counts the resampled length");
   }
   // ffmpeg's Ogg Opus (stereo 440/660 Hz, peak 0.5) and LAME MP3 (440 Hz, peak 0.5) of 12000 frames at 48 kHz: the
   // last granule position and the LAME tag's delay/padding must give that length exactly, as ffmpeg decodes them.
