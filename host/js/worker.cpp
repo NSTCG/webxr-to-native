@@ -14,6 +14,10 @@
 #include "js/console.h"
 #include "js/intl.h"
 #include "js/clone.h"
+#include "js/code_cache.h"
+#include <v8-wasm.h>
+#include <algorithm>
+#include <type_traits>
 #include "core/log.h"
 #include "core/fs.h"
 #include <v8-value-serializer.h>
@@ -30,13 +34,24 @@ namespace {
 HostServices* g_svc = nullptr;
 v8::Global<v8::Function> g_onMessage, g_onError;
 
-struct Msg { std::vector<uint8_t> bytes; std::vector<std::shared_ptr<v8::BackingStore>> transfers; };
+// A message between isolates: the serializer's bytes, the ArrayBuffers it transfers (moved), and what it shares: the
+// SharedArrayBuffers' backing stores (a shared WebAssembly.Memory travels as its buffer) and compiled
+// WebAssembly.Modules. The stores stay alive with the message until the far side has made its own objects over them.
+struct Msg { std::vector<uint8_t> bytes; std::vector<std::shared_ptr<v8::BackingStore>> transfers, shared; std::vector<v8::CompiledWasmModule> wasm; };
+void throwDataCloneError(v8::Isolate* iso, v8::Local<v8::String> m) {
+  auto e = v8::Exception::Error(m).As<v8::Object>(); e->Set(iso->GetCurrentContext(), bind::str(iso, "name"), bind::str(iso, "DataCloneError")).Check(); iso->ThrowException(e);
+}
 
 // Serialize `v` (with transferables) into a Msg. Shared between host and worker isolates.
 bool serialize(v8::Isolate* iso, v8::Local<v8::Context> ctx, v8::Local<v8::Value> v, v8::Local<v8::Value> transferList, Msg& out) {
-  struct D : clone::SerializerDelegate { using clone::SerializerDelegate::SerializerDelegate; std::vector<v8::Local<v8::ArrayBuffer>> tl;
-    v8::Maybe<uint32_t> GetSharedArrayBufferId(v8::Isolate*, v8::Local<v8::SharedArrayBuffer>) override { ThrowDataCloneError(bind::str(iso, "SharedArrayBuffer cannot be transferred")); return v8::Nothing<uint32_t>(); } };
-  D d(iso, ctx);
+  // Blobs and Files as host objects (clone.h); SharedArrayBuffers and WebAssembly.Modules shared, not copied.
+  struct D : clone::SerializerDelegate { using clone::SerializerDelegate::SerializerDelegate; Msg* out = nullptr; std::vector<v8::Local<v8::ArrayBuffer>> tl; std::vector<v8::Local<v8::SharedArrayBuffer>> sabs;
+    v8::Maybe<uint32_t> GetSharedArrayBufferId(v8::Isolate*, v8::Local<v8::SharedArrayBuffer> sab) override {
+      for (size_t i = 0; i < sabs.size(); ++i) if (sabs[i] == sab) return v8::Just((uint32_t)i);
+      sabs.push_back(sab); out->shared.push_back(sab->GetBackingStore()); return v8::Just((uint32_t)(sabs.size() - 1));
+    }
+    v8::Maybe<uint32_t> GetWasmModuleTransferId(v8::Isolate*, v8::Local<v8::WasmModuleObject> m) override { out->wasm.push_back(m->GetCompiledModule()); return v8::Just((uint32_t)(out->wasm.size() - 1)); } };
+  D d(iso, ctx); d.out = &out;
   v8::ValueSerializer ser(iso, &d); d.ser = &ser; ser.WriteHeader();
   if (transferList->IsArray()) { auto arr = transferList.As<v8::Array>(); for (uint32_t i = 0; i < arr->Length(); ++i) { v8::Local<v8::Value> t; if (arr->Get(ctx, i).ToLocal(&t) && t->IsArrayBuffer()) { auto ab = t.As<v8::ArrayBuffer>(); ser.TransferArrayBuffer((uint32_t)d.tl.size(), ab); d.tl.push_back(ab); } } }
   bool ok = false; if (!ser.WriteValue(ctx, v).To(&ok) || !ok) return false;
@@ -44,7 +59,16 @@ bool serialize(v8::Isolate* iso, v8::Local<v8::Context> ctx, v8::Local<v8::Value
   auto pair = ser.Release(); out.bytes.assign(pair.first, pair.first + pair.second); free(pair.first); return true;
 }
 v8::MaybeLocal<v8::Value> deserialize(v8::Isolate* iso, v8::Local<v8::Context> ctx, Msg& m) {
-  clone::DeserializerDelegate d(iso, ctx); v8::ValueDeserializer de(iso, m.bytes.data(), m.bytes.size(), &d); d.des = &de;
+  struct D : clone::DeserializerDelegate { using clone::DeserializerDelegate::DeserializerDelegate; Msg* m = nullptr;
+    v8::MaybeLocal<v8::SharedArrayBuffer> GetSharedArrayBufferFromId(v8::Isolate* i, uint32_t id) override {
+      if (id < m->shared.size()) return v8::SharedArrayBuffer::New(i, m->shared[id]);
+      throwDataCloneError(i, bind::str(i, "SharedArrayBuffer not in the message")); return {};
+    }
+    v8::MaybeLocal<v8::WasmModuleObject> GetWasmModuleFromId(v8::Isolate* i, uint32_t id) override {
+      if (id < m->wasm.size()) return v8::WasmModuleObject::FromCompiledModule(i, m->wasm[id]);
+      throwDataCloneError(i, bind::str(i, "WebAssembly.Module not in the message")); return {};
+    } };
+  D d(iso, ctx); d.m = &m; v8::ValueDeserializer de(iso, m.bytes.data(), m.bytes.size(), &d); d.des = &de;
   for (size_t i = 0; i < m.transfers.size(); ++i) de.TransferArrayBuffer((uint32_t)i, v8::ArrayBuffer::New(iso, m.transfers[i]));
   bool hdr = false; if (!de.ReadHeader(ctx).To(&hdr) || !hdr) return {};
   return de.ReadValue(ctx);
@@ -64,6 +88,8 @@ struct Worker {
   std::mutex mu; std::vector<Msg> inbox;  // host → worker
   v8::Isolate* iso = nullptr;
   std::mutex isoMu; bool live = false;  // live: iso may take TerminateExecution from another thread
+  size_t heapLimit = 0; bool oom = false;  // host.json js.workerHeapMB; oom: terminated at that limit
+  static size_t nearHeapLimit(void* self, size_t current, size_t initial);
   WorkerCtx* wc = nullptr;  // this worker's JS side, while run() is running (its loop's tasks see it)
   std::shared_ptr<Alive> alive = std::make_shared<Alive>();
   std::atomic<bool> done{false};  // run() has returned: the thread joins at once (a worker that called close())
@@ -122,6 +148,39 @@ void errorToHost(int id, std::string msg) {
 // ---- module loading inside a worker: specifiers resolve against the worker's own URL, sources come from assets ----
 struct WorkerModules { std::vector<std::pair<std::string, v8::Global<v8::Module>>> mods; std::string origin; };
 thread_local WorkerModules* t_mods = nullptr;
+
+// Code caches for a worker's scripts (its prelude, its script, the modules it imports), as for the page's: loaded at
+// compile, serialized on the worker's own thread some seconds after it started, written by the cache's writer.
+// A script with no stable URL (blob:, data:) is keyed on its source.
+constexpr double kWorkerCacheDelayMs = 10000;
+struct WorkerCache {
+  CodeCache* cc = nullptr;
+  struct Uncached { v8::Global<v8::UnboundScript> script; v8::Global<v8::UnboundModuleScript> module; std::string name; uint64_t hash; size_t len; };
+  std::vector<Uncached> uncached;
+};
+thread_local WorkerCache* t_cache = nullptr;
+std::string cacheKey(const std::string& url, const std::string& src) { return url.rfind("blob:", 0) == 0 || url.rfind("data:", 0) == 0 ? CodeCache::sourceKey(src) : url; }
+v8::ScriptCompiler::CachedData* cacheLoad(const std::string& key, const std::string& src) { return t_cache && t_cache->cc ? t_cache->cc->load(key, src) : nullptr; }
+// After the compile: counted, and kept for serializing when there was no usable cache.
+template <class Unbound> void cacheCompiled(v8::Isolate* iso, const std::string& key, const std::string& src, v8::ScriptCompiler::Source& s, v8::ScriptCompiler::CachedData* had, v8::Local<Unbound> unbound) {
+  if (!t_cache || !t_cache->cc) return;
+  const bool rejected = had && s.GetCachedData()->rejected; t_cache->cc->counted(had, rejected);
+  if (had && !rejected) return;
+  WorkerCache::Uncached u; u.name = key; u.hash = CodeCache::hash(src); u.len = src.size();
+  if constexpr (std::is_same_v<Unbound, v8::UnboundScript>) u.script.Reset(iso, unbound); else u.module.Reset(iso, unbound);
+  t_cache->uncached.push_back(std::move(u));
+}
+void cacheSave(v8::Isolate* iso) {
+  if (!t_cache || !t_cache->cc) return;
+  v8::HandleScope hs(iso); int n = 0; size_t bytes = 0;
+  for (auto& u : t_cache->uncached) {
+    if (t_cache->cc->has(u.name)) continue;  // another worker of the same script made it already
+    std::unique_ptr<v8::ScriptCompiler::CachedData> data(u.module.IsEmpty() ? v8::ScriptCompiler::CreateCodeCache(u.script.Get(iso)) : v8::ScriptCompiler::CreateCodeCache(u.module.Get(iso)));
+    if (data) { bytes += (size_t)data->length; if (t_cache->cc->store(u.name, u.hash, u.len, std::move(data))) n++; }
+  }
+  t_cache->uncached.clear();
+  if (n) HOST_LOGI("code cache: worker scripts, %d serialized, %zu KB", n, bytes / 1024);
+}
 std::string resolveUrl(const std::string& spec, const std::string& ref) {
   if (spec.rfind("https://", 0) == 0 || spec.rfind("http://", 0) == 0 || spec.rfind("blob:", 0) == 0) return spec;
   std::string base = ref.substr(0, ref.find_first_of("?#"));
@@ -137,8 +196,11 @@ v8::MaybeLocal<v8::Module> workerLoadModule(v8::Isolate* iso, v8::Local<v8::Cont
   if (inlineSource) src = *inlineSource;
   else { std::string p = url; if (p.rfind(t_mods->origin, 0) == 0) p = p.substr(t_mods->origin.size()); p = p.substr(0, p.find_first_of("?#")); while (!p.empty() && p[0] == '/') p.erase(0, 1);
     if (!g_svc->assets->read("www/" + p, src)) { bind::throwError(iso, "worker module not found: " + url); return {}; } }
-  v8::ScriptOrigin o = HOST_SCRIPT_ORIGIN(iso, bind::str(iso, url), 0, 0, false, -1, v8::Local<v8::Value>(), false, false, true); v8::ScriptCompiler::Source s(bind::str(iso, src), o); v8::Local<v8::Module> m;
-  if (!v8::ScriptCompiler::CompileModule(iso, &s).ToLocal(&m)) return {};
+  v8::ScriptOrigin o = HOST_SCRIPT_ORIGIN(iso, bind::str(iso, url), 0, 0, false, -1, v8::Local<v8::Value>(), false, false, true);
+  const std::string key = cacheKey(url, src); v8::ScriptCompiler::CachedData* cd = cacheLoad(key, src);
+  v8::ScriptCompiler::Source s(bind::str(iso, src), o, cd); v8::Local<v8::Module> m;
+  if (!v8::ScriptCompiler::CompileModule(iso, &s, cd ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&m)) return {};
+  cacheCompiled(iso, key, src, s, cd, m->GetUnboundModuleScript());  // before evaluation: V8 hands it out only then
   t_mods->mods.emplace_back(url, v8::Global<v8::Module>(iso, m)); return m;
 }
 v8::MaybeLocal<v8::Module> workerResolve(v8::Local<v8::Context> ctx, v8::Local<v8::String> spec, v8::Local<v8::FixedArray>, v8::Local<v8::Module> referrer) {
@@ -153,6 +215,7 @@ void installBlobStore(v8::Local<v8::Context> ctx, v8::Local<v8::Object> w);  // 
 struct WorkerCtx {
   Worker* w; v8::Global<v8::Function> onmessage; v8::Global<v8::Context> ctx; v8::Global<v8::Function> childMessage, childError;
   std::map<uint32_t, v8::Global<v8::Function>> fetches; uint32_t nextFetch = 1;  // fetch callbacks, kept on this thread
+  Rejections rejections;  // unhandledrejection on the worker's global (__native.onRejection)
 };
 
 // ---- what a worker sends up: to the page (parent 0) or onto the parent worker's loop ----
@@ -204,6 +267,10 @@ void wAssetRead(const v8::FunctionCallbackInfo<v8::Value>& a) {
   auto store = v8::ArrayBuffer::NewBackingStore(a.GetIsolate(), data.size()); memcpy(store->Data(), data.data(), data.size()); a.GetReturnValue().Set(v8::ArrayBuffer::New(a.GetIsolate(), std::move(store)));
 }
 void wAssetMime(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(bind::str(a.GetIsolate(), Assets::mime(bind::string(a, 0)))); }
+void wOnRejection(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  auto* wc = (WorkerCtx*)externalValue(host::callbackData(a)); if (!a[0]->IsFunction()) return bind::throwType(a.GetIsolate(), "onRejection(fn)");
+  Worker* w = wc->w; wc->rejections.setHook(a[0].As<v8::Function>(), [w](std::function<void()> t) { w->loop.post(std::move(t)); });
+}
 void wClose(const v8::FunctionCallbackInfo<v8::Value>& a) { auto* wc = (WorkerCtx*)externalValue(host::callbackData(a)); wc->w->stop = true; }
 void wFetch(const v8::FunctionCallbackInfo<v8::Value>& a) {
   // Workers fetch over the host http pool; the reply hops back through the worker's loop.
@@ -232,6 +299,19 @@ void wFetch(const v8::FunctionCallbackInfo<v8::Value>& a) {
   });
 }
 
+// The worker's heap at its limit (host.json js.workerHeapMB): the worker is terminated and its parent's Worker gets an
+// error event, instead of V8's out-of-memory abort taking the whole app down. The headroom returned lets the
+// terminated script unwind.
+size_t Worker::nearHeapLimit(void* self, size_t current, size_t) {
+  auto* w = (Worker*)self;
+  if (w->oom) return current + (16u << 20);
+  w->oom = true; w->stop = true;
+  HOST_LOGE("worker %d: JS heap at its limit (%zu MB, host.json js.workerHeapMB): terminating the worker", w->id, w->heapLimit >> 20);
+  w->iso->TerminateExecution();
+  errorUp(w, "Worker terminated: out of memory (heap limit " + std::to_string(w->heapLimit >> 20) + " MB)");
+  return current + (64u << 20);
+}
+
 // __native.worker inside a worker: the page's five natives, for this worker's own children.
 void wSpawn(const v8::FunctionCallbackInfo<v8::Value>& a) { spawnFrom(a, ((WorkerCtx*)externalValue(host::callbackData(a)))->w->id); }
 void wPost(const v8::FunctionCallbackInfo<v8::Value>& a) { postFrom(a, ((WorkerCtx*)externalValue(host::callbackData(a)))->w->id); }
@@ -251,26 +331,31 @@ void Worker::run() {
 #endif
   }
   v8::Isolate::CreateParams params; params.array_buffer_allocator = Engine::sharedAllocator();
+  if (heapLimit) params.constraints.set_max_old_generation_size_in_bytes(heapLimit);
   { std::lock_guard<std::mutex> g(isoMu); iso = v8::Isolate::New(params); live = true; if (stop) iso->TerminateExecution(); }
+  iso->AddNearHeapLimitCallback(nearHeapLimit, this);
   iso->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
   WorkerCtx wc; wc.w = this; this->wc = &wc;
+  WorkerCache cache; cache.cc = g_svc->codeCache && g_svc->codeCache->enabled() ? g_svc->codeCache : nullptr; t_cache = &cache;
   WorkerModules mods; mods.origin = g_svc->config->at("web").s("origin", "https://app.local"); while (!mods.origin.empty() && mods.origin.back() == '/') mods.origin.pop_back(); t_mods = &mods;
   {
     v8::Isolate::Scope is(iso); v8::HandleScope hs(iso);
     v8::Local<v8::Context> ctx = v8::Context::New(iso); v8::Context::Scope cs(ctx); wc.ctx.Reset(iso, ctx);
+    wc.rejections.attach(iso, ctx, "[worker] ");  // unhandledrejection on the worker's global (__native.onRejection)
     (void)ctx->Global()->Delete(ctx, v8::String::NewFromUtf8Literal(iso, GcScheduler::kGcGlobal));  // --expose-gc-as is process-wide (js/gc.h)
     iso->AddMessageListener([](v8::Local<v8::Message> msg, v8::Local<v8::Value>) { v8::Isolate* i = v8::Isolate::GetCurrent(); v8::HandleScope h(i); JS_LOG(ANDROID_LOG_ERROR, "[worker] uncaught %s (%s:%d)", Engine::toStdString(i, msg->Get()).c_str(), Engine::toStdString(i, msg->GetScriptResourceName()).c_str(), msg->GetLineNumber(i->GetCurrentContext()).FromMaybe(0)); });
     installConsole(ctx, nullptr);
     v8::Local<v8::External> ext = newExternal(iso, &wc);
     v8::Local<v8::Object> n = v8::Object::New(iso);
     bind::fn(ctx, n, "postMessage", wPostMessage, ext); bind::fn(ctx, n, "onMessage", wOnMessage, ext); bind::fn(ctx, n, "setTimer", wSetTimer, ext); bind::fn(ctx, n, "clearTimer", wClearTimer, ext);
-    bind::fn(ctx, n, "now", wNow); bind::fn(ctx, n, "log", wLog); bind::fn(ctx, n, "assetRead", wAssetRead); bind::fn(ctx, n, "assetMime", wAssetMime); bind::fn(ctx, n, "close", wClose, ext); bind::fn(ctx, n, "fetch", wFetch, ext);
+    bind::fn(ctx, n, "now", wNow); bind::fn(ctx, n, "log", wLog); bind::fn(ctx, n, "assetRead", wAssetRead); bind::fn(ctx, n, "assetMime", wAssetMime); bind::fn(ctx, n, "close", wClose, ext); bind::fn(ctx, n, "fetch", wFetch, ext); bind::fn(ctx, n, "onRejection", wOnRejection, ext);
     v8::Local<v8::Object> nested = bind::obj(ctx, n, "worker");
     bind::fn(ctx, nested, "spawn", wSpawn, ext); bind::fn(ctx, nested, "post", wPost, ext); bind::fn(ctx, nested, "terminate", wTerminate, ext);
     bind::fn(ctx, nested, "onMessage", wChildMessage, ext); bind::fn(ctx, nested, "onError", wChildError, ext); installBlobStore(ctx, nested);
     bind::setNum(ctx, n, "workerId", id); clone::install(ctx, n);
     bind::fn(ctx, n, "randomFill", nativeRandomFill);  // crypto, as on the page (js/natives.h)
     bind::setStr(ctx, n, "url", url); bind::setStr(ctx, n, "origin", g_svc->config->at("web").s("origin", "https://app.local")); bind::setStr(ctx, n, "userAgent", "webxr-host worker");
+    bind::setBool(ctx, n, "crossOriginIsolated", g_svc->config->at("web").bo("crossOriginIsolated", false));
     {  // web.remote: the same-origin prefixes fetched from the network, as in the page (fetch/index.js)
       const Json& remote = g_svc->config->at("web").at("remote");
       v8::Local<v8::Array> list = v8::Array::New(iso); uint32_t k = 0;
@@ -289,7 +374,14 @@ void Worker::run() {
     // The worker prelude (bundled into assets/host-worker.js by runtime/build.mjs, or the flavour spawn named) then the user script.
     std::string preludeSrc; if (!g_svc->assets->read(prelude, preludeSrc)) HOST_LOGW("assets/%s missing", prelude.c_str());
     v8::TryCatch tc(iso);
-    auto runClassic = [&](const std::string& src, const std::string& name) { v8::ScriptOrigin o = HOST_SCRIPT_ORIGIN(iso, bind::str(iso, name)); v8::Local<v8::Script> s; if (v8::Script::Compile(ctx, bind::str(iso, src), &o).ToLocal(&s)) (void)s->Run(ctx); };
+    auto runClassic = [&](const std::string& src, const std::string& name) {
+      v8::ScriptOrigin o = HOST_SCRIPT_ORIGIN(iso, bind::str(iso, name));
+      const std::string key = cacheKey(name, src); v8::ScriptCompiler::CachedData* cd = cacheLoad(key, src);
+      v8::ScriptCompiler::Source compiled(bind::str(iso, src), o, cd); v8::Local<v8::Script> s;
+      if (!v8::ScriptCompiler::Compile(ctx, &compiled, cd ? v8::ScriptCompiler::kConsumeCodeCache : v8::ScriptCompiler::kNoCompileOptions).ToLocal(&s)) return;
+      cacheCompiled(iso, key, src, compiled, cd, s->GetUnboundScript());
+      (void)s->Run(ctx);
+    };
     if (!preludeSrc.empty()) runClassic(preludeSrc, prelude);
     // Module workers read import.meta.url (Havok locates its wasm beside the worker script).
     iso->SetHostInitializeImportMetaObjectCallback([](v8::Local<v8::Context> ctx, v8::Local<v8::Module> m, v8::Local<v8::Object> meta) {
@@ -308,6 +400,7 @@ void Worker::run() {
     } else if (!stop) runClassic(source, url);
     // terminate() while the script runs ends it the same way: not an error the page sees.
     if (tc.HasCaught() && !tc.HasTerminated() && !stop) errorUp(this, Engine::toStdString(iso, tc.Exception()));
+    if (cache.cc && !cache.uncached.empty()) loop.setTimer(kWorkerCacheDelayMs, false, [this] { cacheSave(iso); });
     iso->PerformMicrotaskCheckpoint();
     while (!stop) {
       std::vector<Msg> in; { std::lock_guard<std::mutex> g(mu); in.swap(inbox); }
@@ -328,6 +421,7 @@ void Worker::run() {
     this->wc = nullptr;
     loop.clear();  // its timers' and tasks' callbacks hold handles into this isolate: dropped while it is still up
     uninstallWasmInterp();  // its wasm instances and modules (the isolate still up: their handles reset here)
+    wc.rejections.detach(); cache.uncached.clear(); t_cache = nullptr;
     wc.onmessage.Reset(); wc.childMessage.Reset(); wc.childError.Reset(); wc.fetches.clear(); wc.ctx.Reset(); mods.mods.clear(); t_mods = nullptr;
   }
   { std::lock_guard<std::mutex> g(isoMu); live = false; }
@@ -360,6 +454,7 @@ constexpr size_t kMaxWorkers = 64;  // each isolate reserves a 4 GB pointer cage
 void spawnFrom(const v8::FunctionCallbackInfo<v8::Value>& a, int parent) {
   v8::Isolate* iso = a.GetIsolate();
   auto w = std::make_unique<Worker>(); w->source = bind::string(a, 0); w->url = bind::string(a, 1); w->isModule = bind::boolean(a, 2); w->parent = parent;
+  w->heapLimit = (size_t)std::max(16.0, g_svc->config->at("js").n("workerHeapMB", 512)) << 20;
   if (a.Length() > 3 && a[3]->IsObject()) {
     v8::Local<v8::Context> ctx = iso->GetCurrentContext(); auto o = a[3].As<v8::Object>(); v8::Local<v8::Value> v;
     if (o->Get(ctx, bind::str(iso, "prelude")).ToLocal(&v) && v->IsString()) {

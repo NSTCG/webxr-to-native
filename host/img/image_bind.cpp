@@ -1,7 +1,12 @@
 // __native.img: decode / encodePng / resize over host/img/decode.cpp.
-//   decode(bytes, cb(width, height, rgba: ArrayBuffer | null, error: string | null))
-//     PNG/JPEG → RGBA8, top-down rows, straight alpha. The bytes are COPIED and
-//     decoded on a worker thread; the callback runs on the host loop.
+//   decode(bytes, cb(width, height, rgba: ArrayBuffer | null, error: string | null, flags), options?)
+//     PNG/JPEG/WebP/GIF/BMP → RGBA8, top-down rows, EXIF orientation applied. Decoded on the image pool (two
+//     threads, at most 256 MiB of pixels in flight) straight from the bytes' backing store, which the job keeps
+//     alive (not copied; the runtime hands in buffers the page does not write); the callback runs on the host
+//     loop. options (createImageBitmap's, all optional): { orientation: 0 from-image | 1 flipY | 2 EXIF ignored (unused by the runtime: HTML's 'none' is 'from-image'),
+//     crop: [sx, sy, sw, sh], resizeWidth, resizeHeight, quality: 0 low | 1 medium | 2 high | 3 pixelated,
+//     premultiply } — done on the pool thread too. flags: 1 premultiplied, 2 the options were applied.
+//     Pictures past img::kMaxSide / kMaxPixels fail from their header, before anything is allocated.
 //   encodePng(width, height, rgba): ArrayBuffer   — synchronous
 //   resize(rgba, w, h, nw, nh): ArrayBuffer       — bilinear, synchronous
 // Only with host.json web.canvasText in a build with HOST_HAS_CANVAS_TEXT (img/text.cpp; CMake HOST_CANVAS_TEXT):
@@ -16,8 +21,12 @@
 //   svgRaster(bytes, scale, out: Int32Array(2)): ArrayBuffer | null   — synchronous; the document drawn at `scale`
 //     times its natural size, out = width, height. drawImage asks for an icon at the size it lands at.
 // Result buffers are handed to V8 by backing store, no copy.
+#include <algorithm>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -39,10 +48,12 @@ bool g_svg = false;  // host.json web.svg (set by installImages)
 
 // The decode as the game's host.json allows it: SVG bytes are refused when web.svg is off, so a game that did not
 // ask for it behaves the same in an APK built without nanosvg and on a desktop host built with it.
-img::Image decodeAllowed(const uint8_t* bytes, size_t len) {
+img::Image decodeAllowed(const uint8_t* bytes, size_t len, const img::DecodeOptions* opt) {
   if (!g_svg && img::isSvg(bytes, len)) { img::Image out; out.error = "unsupported image format (SVG images are off: host.json web.svg)"; return out; }
-  return img::decode(bytes, len);
+  return opt ? img::decodeWith(bytes, len, *opt) : img::decode(bytes, len);
 }
+struct DecodeJob;
+void deliver(DecodeJob* raw);
 
 // Moves a byte vector into an ArrayBuffer without copying; V8 frees it. With V8's sandbox (the Windows prebuilt)
 // an ArrayBuffer cannot alias memory outside it: there the pixels are copied in, once per decode.
@@ -63,11 +74,52 @@ struct DecodeJob {
   HostServices* svc = nullptr;
   v8::Global<v8::Context> ctx;
   v8::Global<v8::Function> cb;
-  std::vector<uint8_t> in;
+  std::shared_ptr<v8::BackingStore> store;  // the input's memory, alive until the decode is done
+  std::vector<uint8_t> copy;                 // only for a resizable buffer (its length can change under us)
+  const uint8_t* data = nullptr; size_t len = 0;
+  bool withOptions = false; img::DecodeOptions opt;
+  size_t cost = 0;                           // the budget it holds while in flight
   img::Image out;
 };
 
-// Host thread: hand the decoded image (or the error) to the JS callback.
+// Two decode threads, FIFO, with a budget on the pixels in flight (decoded and not yet handed to V8, where V8's own
+// external-memory accounting takes over): a job waits while others hold the budget, but one always runs. Made on
+// first use and never torn down (jobs post to the host loop, which outlives the page's isolate like before).
+class DecodePool {
+ public:
+  static constexpr size_t kBudget = size_t(256) << 20;
+  static DecodePool& get() { static DecodePool* p = new DecodePool(); return *p; }
+  void submit(DecodeJob* job, Loop* loop) {
+    { std::lock_guard<std::mutex> l(mu_); q_.push_back({job, loop}); }
+    cv_.notify_one();
+  }
+  void release(size_t cost) {
+    { std::lock_guard<std::mutex> l(mu_); inflight_ -= std::min(inflight_, cost); }
+    budget_.notify_all();
+  }
+ private:
+  DecodePool() { for (int i = 0; i < 2; i++) std::thread([this] { run(); }).detach(); }
+  void run() {
+    for (;;) {
+      std::pair<DecodeJob*, Loop*> j;
+      { std::unique_lock<std::mutex> l(mu_); cv_.wait(l, [&] { return !q_.empty(); }); j = q_.front(); q_.pop_front(); }
+      DecodeJob* job = j.first;
+      int w = 0, h = 0;  // the cost from the header (SVG and the like: a guess); the output if larger
+      job->cost = img::probe(job->data, job->len, &w, &h) ? (size_t)w * h * 4 : job->len * 4;
+      if (job->withOptions && job->opt.resizeWidth > 0 && job->opt.resizeHeight > 0) job->cost = std::max(job->cost, (size_t)job->opt.resizeWidth * job->opt.resizeHeight * 4);
+      job->cost = std::min(job->cost, kBudget);
+      { std::unique_lock<std::mutex> l(mu_); budget_.wait(l, [&] { return inflight_ == 0 || inflight_ + job->cost <= kBudget; }); inflight_ += job->cost; }
+      job->out = decodeAllowed(job->data, job->len, job->withOptions ? &job->opt : nullptr);
+      job->store.reset(); std::vector<uint8_t>().swap(job->copy); job->data = nullptr;
+      j.second->post([job] { deliver(job); });
+    }
+  }
+  std::mutex mu_; std::condition_variable cv_, budget_;
+  std::deque<std::pair<DecodeJob*, Loop*>> q_;
+  size_t inflight_ = 0;
+};
+
+// Host thread: hand the decoded image (or the error) to the JS callback; the pixels become V8's.
 void deliver(DecodeJob* raw) {
   std::unique_ptr<DecodeJob> job(raw);
   v8::Isolate* iso = job->iso;
@@ -76,7 +128,7 @@ void deliver(DecodeJob* raw) {
   v8::Local<v8::Context> ctx = job->ctx.Get(iso);
   v8::Context::Scope cs(ctx);
   v8::TryCatch tc(iso);
-  v8::Local<v8::Value> argv[4];
+  v8::Local<v8::Value> argv[5];
   if (job->out.ok()) {
     argv[0] = v8::Number::New(iso, job->out.width);
     argv[1] = v8::Number::New(iso, job->out.height);
@@ -88,37 +140,67 @@ void deliver(DecodeJob* raw) {
     argv[2] = v8::Null(iso);
     argv[3] = bind::str(iso, job->out.error.empty() ? std::string("decode failed") : job->out.error);
   }
+  argv[4] = v8::Integer::New(iso, (job->out.premultiplied ? 1 : 0) | (job->withOptions ? 2 : 0));
+  if (job->cost) DecodePool::get().release(job->cost);
   v8::Local<v8::Function> cb = job->cb.Get(iso);
-  (void)cb->Call(ctx, v8::Undefined(iso), 4, argv);
+  (void)cb->Call(ctx, v8::Undefined(iso), 5, argv);
   if (tc.HasCaught()) {
     if (job->svc && job->svc->engine) job->svc->engine->reportException(tc);
     else HOST_LOGE("img.decode: callback threw");
   }
 }
 
+// createImageBitmap's options from the runtime (image_bitmap.js), all optional.
+bool readOptions(v8::Isolate* iso, v8::Local<v8::Value> v, img::DecodeOptions* o) {
+  if (!v->IsObject()) return false;
+  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+  v8::Local<v8::Object> obj = v.As<v8::Object>();
+  auto num = [&](const char* k, double def) {
+    v8::Local<v8::Value> x; if (!obj->Get(ctx, bind::str(iso, k)).ToLocal(&x) || !x->IsNumber()) return def;
+    return x.As<v8::Number>()->Value();
+  };
+  auto clampInt = [](double d) { return d != d ? 0 : (int)std::max(-2147483647.0, std::min(2147483647.0, d)); };
+  const int orientation = clampInt(num("orientation", 0));
+  o->orientation = orientation == 1 ? img::DecodeOptions::FlipY : orientation == 2 ? img::DecodeOptions::None : img::DecodeOptions::FromImage;
+  o->resizeWidth = std::max(0, clampInt(num("resizeWidth", 0))); o->resizeHeight = std::max(0, clampInt(num("resizeHeight", 0)));
+  const int q = clampInt(num("quality", 0)); o->quality = (img::DecodeOptions::Quality)std::min(3, std::max(0, q));
+  v8::Local<v8::Value> pm; o->premultiply = obj->Get(ctx, bind::str(iso, "premultiply")).ToLocal(&pm) && pm->BooleanValue(iso);
+  v8::Local<v8::Value> crop;
+  if (obj->Get(ctx, bind::str(iso, "crop")).ToLocal(&crop) && crop->IsArray() && crop.As<v8::Array>()->Length() == 4) {
+    int r[4]; v8::Local<v8::Array> a = crop.As<v8::Array>();
+    for (uint32_t i = 0; i < 4; i++) { v8::Local<v8::Value> x; r[i] = a->Get(ctx, i).ToLocal(&x) && x->IsNumber() ? clampInt(x.As<v8::Number>()->Value()) : 0; }
+    o->crop = true; o->sx = r[0]; o->sy = r[1]; o->sw = r[2]; o->sh = r[3];
+  }
+  return true;
+}
+
 void Decode(const v8::FunctionCallbackInfo<v8::Value>& a) {
   v8::Isolate* iso = a.GetIsolate();
   auto* svc = static_cast<HostServices*>(externalValue(host::callbackData(a)));
-  bind::Bytes b = a.Length() > 0 ? bind::bytes(a[0]) : bind::Bytes{};
-  if (!b.ok) { bind::throwType(iso, "img.decode: bytes must be an ArrayBuffer or a view"); return; }
+  if (a.Length() < 1 || !(a[0]->IsArrayBufferView() || a[0]->IsArrayBuffer())) { bind::throwType(iso, "img.decode: bytes must be an ArrayBuffer or a view"); return; }
   if (a.Length() < 2 || !a[1]->IsFunction()) { bind::throwType(iso, "img.decode: callback required"); return; }
   auto* job = new DecodeJob;
   job->iso = iso; job->svc = svc;
   job->ctx.Reset(iso, iso->GetCurrentContext());
   job->cb.Reset(iso, a[1].As<v8::Function>());
-  // Copied: the decode runs off-thread while JS keeps (and may detach) the buffer.
-  job->in.assign(b.data, b.data + b.len);
+  if (a.Length() > 2) job->withOptions = readOptions(iso, a[2], &job->opt);
+  // The input by its backing store: no copy. A resizable buffer can shrink under the decode, so that one is copied.
+  v8::Local<v8::ArrayBuffer> ab; size_t off = 0, len = 0;
+  if (a[0]->IsArrayBufferView()) { auto v = a[0].As<v8::ArrayBufferView>(); ab = v->Buffer(); off = v->ByteOffset(); len = v->ByteLength(); }
+  else { ab = a[0].As<v8::ArrayBuffer>(); len = ab->ByteLength(); }
+  std::shared_ptr<v8::BackingStore> store = ab->GetBackingStore();
+  const uint8_t* base = static_cast<const uint8_t*>(store->Data());
+  if (store->IsResizableByUserJavaScript()) { job->copy.assign(base + off, base + off + len); job->data = job->copy.data(); }
+  else { job->store = std::move(store); job->data = base ? base + off : nullptr; }
+  job->len = len;
   Loop* loop = svc ? svc->loop : nullptr;
   if (!loop) {  // no loop to post to (tests): decode and deliver inline
-    job->out = decodeAllowed(job->in.data(), job->in.size());
+    job->out = decodeAllowed(job->data, job->len, job->withOptions ? &job->opt : nullptr);
+    job->store.reset();
     deliver(job);
     return;
   }
-  std::thread([job, loop] {
-    job->out = decodeAllowed(job->in.data(), job->in.size());
-    std::vector<uint8_t>().swap(job->in);
-    loop->post([job] { deliver(job); });
-  }).detach();
+  DecodePool::get().submit(job, loop);
 }
 
 void EncodePng(const v8::FunctionCallbackInfo<v8::Value>& a) {

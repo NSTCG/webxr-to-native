@@ -428,7 +428,7 @@ export function install(g) {
   Object.assign(g, ev, { Node, Text, Comment, Element, HTMLElement, HTMLDivElement, HTMLSpanElement, HTMLBodyElement, HTMLHtmlElement, HTMLHeadElement, HTMLAnchorElement, HTMLButtonElement, HTMLInputElement, HTMLStyleElement, HTMLScriptElement, HTMLLinkElement, HTMLMediaElement, HTMLVideoElement, HTMLAudioElement, HTMLIFrameElement, HTMLTemplateElement, DocumentFragment, SVGElement, Document, DOMParser, XMLSerializer, MutationObserver, ResizeObserver, IntersectionObserver, PerformanceObserver, DOMRect, DOMRectReadOnly, DOMException, CSSStyleDeclaration, DOMTokenList, MediaQueryList, NodeList, HTMLCollection })
   g.DOMPoint = g.DOMPointReadOnly = class DOMPointReadOnly { constructor(x = 0, y = 0, z = 0, w = 1) { this.x = x; this.y = y; this.z = z; this.w = w } static fromPoint(p) { return new g.DOMPointReadOnly(p.x, p.y, p.z, p.w) } toJSON() { return { x: this.x, y: this.y, z: this.z, w: this.w } } }
   // window is the global
-  g.window = g; g.self = g; g.globalThis = g; g.parent = g; g.top = g; g.frames = g; g.frameElement = null; g.opener = null; g.closed = false; g.name = ''; g.isSecureContext = true; g.crossOriginIsolated = false; g.origin = (n.config?.web?.origin ?? 'https://app.local').replace(/\/$/, '')
+  g.window = g; g.self = g; g.globalThis = g; g.parent = g; g.top = g; g.frames = g; g.frameElement = null; g.opener = null; g.closed = false; g.name = ''; g.isSecureContext = true; g.crossOriginIsolated = n.config?.web?.crossOriginIsolated === true; g.origin = (n.config?.web?.origin ?? 'https://app.local').replace(/\/$/, '')
   const target = new ev.EventTarget(); g.__hostWindowTarget = target
   g.addEventListener = (...a) => target.addEventListener(...a); g.removeEventListener = (...a) => target.removeEventListener(...a); g.dispatchEvent = (e) => { e.target ??= g; return target.dispatchEvent(e) }
   // timers
@@ -442,7 +442,8 @@ export function install(g) {
   let rafId = 0; let rafQueue = new Map(); let rafSpare = new Map(); let rafT = 0
   g.requestAnimationFrame = (cb) => { rafQueue.set(++rafId, cb); return rafId }; g.cancelAnimationFrame = (id) => { rafQueue.delete(id) }
   const rafRun = (cb) => { try { cb(rafT) } catch (e) { ev.reportError(e) } }
-  g.__hostRunWindowFrame = (t) => { if (!rafQueue.size) return; g.__hostBeforeFlatFrame?.(); const q = rafQueue; rafQueue = rafSpare; rafT = t; q.forEach(rafRun); q.clear(); rafSpare = q }
+  let rafSeen = false
+  g.__hostRunWindowFrame = (t) => { if (!rafQueue.size) return; if (!rafSeen) { rafSeen = true; n.bootMark?.('raf') } g.__hostBeforeFlatFrame?.(); const q = rafQueue; rafQueue = rafSpare; rafT = t; q.forEach(rafRun); q.clear(); rafSpare = q }
   let flatOn = true; n.loop.onFrame((t) => { if (!flatOn) return; g.__hostDrainInput?.(); g.__hostRunWindowFrame(t); g.__hostAfterFlatFrame?.(); g.__hostControlsTick?.() })
   g.__hostSuspendFlatFrames = () => { flatOn = false }; g.__hostResumeFlatFrames = () => { flatOn = true }
   // performance
@@ -514,5 +515,6 @@ export function install(g) {
   g.Notification = undefined
   g.__hostRequestPointerLock = requestPointerLock  // for canvases (images/), which are not dom-lite elements
   g.__hostEvalScript = (text, name) => { try { (0, eval)(text) } catch (e) { n.log(3, `script ${name}: ${e?.stack ?? e}`) } }
-  g.onerror = null; g.onunhandledrejection = null
+  g.onerror = null; g.onunhandledrejection = null; g.onrejectionhandled = null
+  n.onRejection?.(ev.rejectionHook((e) => g.dispatchEvent(e)))  // unhandledrejection / rejectionhandled from the host
 }

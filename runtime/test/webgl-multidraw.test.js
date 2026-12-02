@@ -15,7 +15,9 @@ const FS = '#version 300 es\nprecision mediump float;\nout vec4 c; void main() {
 function host(glOpts = { drawIdAttrib: R }) {
   const gl = fakeGL(glOpts)
   // A linked program lists the draw-id attribute first, then position.
-  gl.getProgramParameter = (p, pname) => { gl.calls.push(['getProgramParameter', p, pname]); return pname === GL.ACTIVE_ATTRIBUTES ? 2 : pname === GL.LINK_STATUS ? 1 : 0 }
+  gl.getProgramParameter = (p, pname) => { gl.calls.push(['getProgramParameter', p, pname]); return pname === GL.ACTIVE_ATTRIBUTES ? 2 : pname === GL.LINK_STATUS ? 1 : pname === GL.ACTIVE_UNIFORMS ? 1 : 0 }
+  // ... and the gl_DrawID uniform, where a shader uses it (hidden from the game too).
+  gl.getActiveUniform = (p, i) => { gl.calls.push(['getActiveUniform', p, i]); return i === 0 ? { size: 1, type: GL.INT, name: 'webgl_gl_DrawID' } : null }
   gl.getActiveAttrib = (p, i) => { gl.calls.push(['getActiveAttrib', p, i]); return i === 0 ? { size: 1, type: GL.INT, name: 'webgl_DrawID' } : i === 1 ? { size: 1, type: GL.FLOAT_VEC3, name: 'position' } : null }
   gl.getParameter = (pname) => { gl.calls.push(['getParameter', pname]); return pname === GL.MAX_VERTEX_ATTRIBS ? 32 : 0 }
   const g = { __native: fakeNative({ gl }), console: { warn() {} } }
@@ -54,8 +56,8 @@ test('the draw-id attribute: bound to the reserved location before link, hidden 
   const bi = gl.calls.findIndex(c => c[0] === 'bindAttribLocation'), li = gl.calls.findIndex(c => c[0] === 'linkProgram')
   assert.deepEqual(gl.calls[bi], ['bindAttribLocation', p._name, R, 'webgl_DrawID'])
   assert.ok(bi < li, 'bound before link')
-  assert.equal(p._drawIdLoc, -2); assert.equal(p._hiddenAttr, 0)
-  assert.equal(count(gl, 'getUniformLocation'), 0, 'no uniform to look up')
+  assert.equal(p._drawIdLoc, -2)
+  assert.equal(ctx._drawIdLocOf(p), -2, 'the attribute: no uniform location')
   assert.equal(ctx.getParameter(ctx.MAX_VERTEX_ATTRIBS), R, 'the last location is not offered')
   assert.equal(ctx.getProgramParameter(p, ctx.ACTIVE_ATTRIBUTES), 1)
   assert.equal(ctx.getActiveAttrib(p, 0).name, 'position', 'index 0 skips the hidden attribute')
@@ -65,9 +67,12 @@ test('the draw-id attribute: bound to the reserved location before link, hidden 
   assert.equal(ctx.getVertexAttrib(R, ctx.VERTEX_ATTRIB_ARRAY_ENABLED), null)
   assert.equal(ctx.getVertexAttrib(0, ctx.VERTEX_ATTRIB_ARRAY_ENABLED), true, 'the game\'s own attributes untouched')
   // an ESSL 1.00 vertex shader keeps the uniform
+  const n = count(gl, 'getUniformLocation')
   const p1 = program(ctx, 'attribute vec3 position; uniform mat4 m[8]; void main(){ gl_Position = m[gl_DrawID] * vec4(position, 1.0); }')
   assert.ok(/uniform highp int webgl_gl_DrawID;/.test(gl.calls.filter(c => c[0] === 'shaderSource').at(-2)[2]))
-  assert.equal(p1._hiddenAttr, -1); assert.deepEqual(last(gl, 'getUniformLocation'), ['getUniformLocation', p1._name, 'webgl_gl_DrawID'])
+  assert.equal(count(gl, 'getUniformLocation'), n, 'the uniform\'s location is read from the record, when a multi-draw needs it')
+  ctx._drawIdLocOf(p1); assert.deepEqual(last(gl, 'getUniformLocation'), ['getUniformLocation', p1._name, 'webgl_gl_DrawID'])
+  assert.equal(ctx.getProgramParameter(p1, ctx.ACTIVE_UNIFORMS), 0, 'the uniform is hidden')
 })
 
 test('a program that cannot link with the draw-id attribute relinks with the uniform', () => {
@@ -75,7 +80,7 @@ test('a program that cannot link with the draw-id attribute relinks with the uni
   // The first link fails (the hidden attribute was one location too many), the second succeeds.
   let links = 0
   gl.linkProgram = (p) => { gl.calls.push(['linkProgram', p]); links++ }
-  gl.getProgramParameter = (p, pname) => { gl.calls.push(['getProgramParameter', p, pname]); return pname === GL.LINK_STATUS ? (links >= 2 ? 1 : 0) : 0 }
+  gl.getProgramParameter = (p, pname) => { gl.calls.push(['getProgramParameter', p, pname]); return pname === GL.LINK_STATUS ? (links >= 2 ? 1 : 0) : pname === GL.ACTIVE_UNIFORMS ? 1 : 0 }
   gl.getUniformLocation = (p, name) => { gl.calls.push(['getUniformLocation', p, name]); return 7 }
   const p = program(ctx)
   assert.equal(count(gl, 'linkProgram'), 2, 'linked again')
@@ -84,7 +89,7 @@ test('a program that cannot link with the draw-id attribute relinks with the uni
   assert.ok(/uniform highp int webgl_gl_DrawID;/.test(sent.at(-1)[2]) && !/webgl_DrawID\b/.test(sent.at(-1)[2]), 'then: the uniform')
   const recompile = gl.calls.findLastIndex(c => c[0] === 'compileShader'), relink = gl.calls.findLastIndex(c => c[0] === 'linkProgram')
   assert.ok(recompile >= 0 && recompile < relink, 'recompiled before the second link')
-  assert.equal(p._drawIdLoc, 7, 'the uniform\'s location'); assert.equal(p._hiddenAttr, -1)
+  assert.equal(ctx._drawIdLocOf(p), 7, 'the uniform\'s location')
   assert.equal(ctx.getProgramParameter(p, ctx.LINK_STATUS), true)
   // A program that links the first time keeps the attribute.
   const q = program(ctx)

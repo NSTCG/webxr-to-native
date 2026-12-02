@@ -1,5 +1,7 @@
 #include "app/host.h"
+#include "core/boot.h"
 #include "core/log.h"
+#include "android/package_info.h"
 #include "js/console.h"
 #include "xr/xr_frame_bridge.h"
 #include "android/permissions.h"
@@ -67,6 +69,7 @@ Host::~Host() {
 }
 
 bool Host::start() {
+  boot::mark(boot::kNative);
   assets_.init(assetMgr_ ? assetMgr_ : app_->activity->assetManager);
   std::string text; std::string err;
   config_ = assets_.read("host.json", text) ? Json::parse(text, &err) : Json();
@@ -154,7 +157,7 @@ bool Host::startJs() {
 #endif
   if (!Engine::initPlatform(std::move(snapshot), GcScheduler::v8Flags(gcCfg_))) return false;
   { v8::ResourceConstraints rc; GcScheduler::constrain(gcCfg_, rc); if (!engine_.create(gcCfg_.enabled ? &rc : nullptr)) return false; }
-  jsUp_ = true;
+  jsUp_ = true; boot::mark(boot::kV8);
   gc_.attach(engine_.isolate(), gcCfg_);
   // The XR instance is created at boot so navigator.xr can answer isSessionSupported honestly, and the session
   // exists before the first requestSession (Meta's runtime wants the session early for FOCUSED state).
@@ -167,6 +170,12 @@ bool Host::startJs() {
   svc_.appResumed = &resumed_;
   if (phone_) { svc_.formFactor = "phone"; svc_.pageInput = true; svc_.flatScaled = true; touch::configure(config_, assets_, /*touchScreen=*/true); }
   svc_.javaVm = app_->activity->vm; svc_.activity = app_->activity->clazz;
+  // Bytecode from the last launch (host.json debug.codeCache): the page's scripts skip their parse and compile. Keyed
+  // on this build (V8, its flags, the APK's versionCode and install time), so an update never takes a stale one.
+  if (config_.at("debug").bo("codeCache", true)) {
+    codeCache_.init(svc_.filesDir + "/code-cache", std::string(v8::V8::GetVersion()) + "|" + GcScheduler::v8Flags(gcCfg_) + "|" + packageBuild(svc_.javaVm, svc_.activity));
+    svc_.codeCache = &codeCache_;
+  }
   svc_.xrBegin = [this](const Json& o, Json& out) { return xrBegin(o, out); };
   svc_.xrEnd = [this] { xrEnd(); };
   svc_.requestExit = [this] { if (phone_) exit_ = true; else if (app_) ANativeActivity_finish(app_->activity); };  // a phone's host thread ends, then finishes the activity
@@ -199,14 +208,17 @@ bool Host::startJs() {
   if (!ok) return false;
   bridge_.engine = &engine_;
   bridge_.loop = &loop_;  // eval of a promise replies from the loop when it settles
-  bridge_.stats = [this] { char b[512]; snprintf(b, sizeof b, "{\"fps\":%.1f,\"jsMs\":%.2f,\"rate\":%.0f,\"xr\":%s,\"state\":%d,\"timers\":%zu,\"heapMB\":%.1f,\"foveation\":%d,\"perfCpu\":%d,\"perfGpu\":%d,\"gcPre\":%ld,\"gcPost\":%ld,\"glThread\":%s,\"glBusyMs\":%.2f}", fpsNow_, jsAvg_, xrInstance_ ? xr_.refreshRate() : 0.0, (xrInstance_ && xrActive_) ? "true" : "false", xrInstance_ ? (int)xr_.state() : 0, loop_.timerCount(), heapMB(), xrInstance_ ? xr_.foveationLevel() : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_CPU_EXT) : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_GPU_EXT) : -1, gc_.totalPre(), gc_.totalPost(), glq::active() ? "true" : "false", glBusy_); return std::string(b); };
+  bridge_.stats = [this] { char b[640]; snprintf(b, sizeof b, "{\"fps\":%.1f,\"jsMs\":%.2f,\"rate\":%.0f,\"xr\":%s,\"state\":%d,\"timers\":%zu,\"heapMB\":%.1f,\"foveation\":%d,\"perfCpu\":%d,\"perfGpu\":%d,\"gcPre\":%ld,\"gcPost\":%ld,\"glThread\":%s,\"glBusyMs\":%.2f,\"firstXrSyncs\":%lld,\"glSkipped\":%u}", fpsNow_, jsAvg_, xrInstance_ ? xr_.refreshRate() : 0.0, (xrInstance_ && xrActive_) ? "true" : "false", xrInstance_ ? (int)xr_.state() : 0, loop_.timerCount(), heapMB(), xrInstance_ ? xr_.foveationLevel() : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_CPU_EXT) : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_GPU_EXT) : -1, gc_.totalPre(), gc_.totalPost(), glq::active() ? "true" : "false", glBusy_, firstXrSyncs_, wgl::g_jsCounters[0]); return std::string(b); };
+  // The boot timeline (core/boot.h) and the code caches' hits and misses, appended to the stats object.
+  bridge_.stats = [this, base = std::move(bridge_.stats)] { std::string j = base(); j.pop_back(); return j + ",\"boot\":" + boot::json() + ",\"codeCache\":" + (codeCache_.enabled() ? codeCache_.statsJson() : std::string("null")) + "}"; };
   bridge_.shot = [this](int eye, std::function<void(const std::string&)> reply) { shots_.push_back({eye, std::move(reply)}); };
   if (config_.at("debug").bo("inspector", true)) { inspector_ = std::make_unique<Inspector>(engine_, loop_); inspector_->bridge = [this](const std::string& req, std::function<void(const std::string&)> reply) { bridgeHandle(bridge_, req, std::move(reply)); }; inspector_->start((int)config_.at("debug").n("port", 9229), config_.at("app").s("name", "webxr-host"), false, "webxr_host_" + svc_.packageName + "_devtools_remote", svc_.packageName); }  // an abstract Unix socket, never TCP on the device (js/inspector.h)
   std::string prelude;
   if (!assets_.read("host-runtime.js", prelude)) { HOST_LOGE("assets/host-runtime.js missing (run npm run build:runtime)"); return false; }
   HOST_LOGI("prelude %zu bytes; entry %s", prelude.size(), config_.at("web").s("entry", "?").c_str());
-  if (!engine_.runScript(prelude, "host-runtime.js")) return false;
+  if (!engine_.runScript(prelude, "host-runtime.js", svc_.codeCache)) return false;
   engine_.pump();
+  boot::mark(boot::kPrelude);
   return true;
 }
 
@@ -229,7 +241,7 @@ bool Host::xrBegin(const Json& opts, Json& out) {
   // microphone prompt for the seconds it takes Android to answer it.
   if (d.scene && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission) && !sceneAsk_.refusedThisRun()) { scenePermissionAsked_ = true; sceneAsk_.init(&svc_); sceneAsk_.request([](bool) {}); }
   if (!glq::sync("createSwapchain", [&] { return xr_.createSwapchain(d); })) return false;
-  xrActive_ = true;
+  xrActive_ = true; firstXrFrame_ = true;  // firstXrFrameDone logs this session's first frame
   double rate = opts.n("preferredRate", config_.at("xr").n("preferredRate", 0)); if (rate > 0) xr_.requestRefreshRate((float)rate);
   double fov = opts.n("foveation", config_.at("xr").n("foveation", -1)); if (fov >= 0) glq::sync("setFoveation", [&] { xr_.setFoveation((float)fov); });
   out.type = Json::Object;
@@ -283,6 +295,8 @@ void Host::onResume() {
 }
 void Host::onPause() {
   resumed_ = false; if (jsUp_) store_.flush(); if (phone_) touch::cancelAll();
+  // The app may be killed from here on: the code caches now, and on the disk before this returns.
+  saveCodeCaches("app paused"); if (codeCache_.enabled() && !codeCache_.drain(1500)) HOST_LOGW("code cache: writes still pending at the pause");
 #ifdef HOST_HAS_CAMERA
   if (jsUp_) cameraPause();  // Android wants a paused app's cameras closed; its tracks mute until the resume
 #endif
@@ -377,6 +391,10 @@ void Host::captureShots(const XrFrameInfo* f) {
 
 void Host::stats(const XrFrameInfo* f) {
   const double now = loop_.now(); if (statT_ == 0) statT_ = now; frames_++;
+  if (f && f->shouldRender && boot::at(boot::kFirstXrFrame) < 0) {
+    boot::mark(boot::kFirstXrFrame);
+    HOST_LOGI("boot: %s; code cache: %s", boot::line().c_str(), codeCache_.enabled() ? codeCache_.statsLine().c_str() : "off");
+  }
   if (now - statT_ >= 2000) {
     fpsNow_ = frames_ * 1000.0 / (now - statT_); jsAvg_ = jsMs_ / frames_;
     if (f) HOST_LOGI("xr %.1f fps  rate %.0f  state %d  tex %u  %dx%dx%d  wait %.2f  js %.2f  end %.2f ms/frame  timers %zu  [%s]  %s  [%s]", frames_ * 1000.0 / (now - statT_), xr_.refreshRate(), (int)xr_.state(), f->colorTexture, f->width, f->height, f->arraySize, waitMs_ / frames_, jsMs_ / frames_, endMs_ / frames_, loop_.timerCount(), xr_.profileLine().c_str(), xr_.perfLine().c_str(), gc_.statsLine().c_str());
@@ -384,7 +402,8 @@ void Host::stats(const XrFrameInfo* f) {
     if (glq::active()) {
       const glq::Stats q = glq::takeStats(); const double n = frames_;
       glBusy_ = q.busyUs / 1000.0 / n;
-      HOST_LOGI("gl thread: busy %.2f ms/frame  %.0f words/frame  %.1f syncs/frame (%s)  wraps %llu  full %llu", glBusy_, q.words / n, q.syncs / n, glq::topSyncs(), (unsigned long long)q.wraps, (unsigned long long)q.fullWaits);
+      const uint32_t skipped = wgl::g_jsCounters[0] - skipped_; skipped_ = wgl::g_jsCounters[0];
+      HOST_LOGI("gl thread: busy %.2f ms/frame  %.0f words/frame  %.1f syncs/frame (%s)  wraps %llu  full %llu  state cache skipped %.0f/frame", glBusy_, q.words / n, q.syncs / n, glq::topSyncs(), (unsigned long long)q.wraps, (unsigned long long)q.fullWaits, skipped / n);
     }
     frames_ = 0; statT_ = now; jsMs_ = 0; waitMs_ = 0; endMs_ = 0;
   }
@@ -429,6 +448,7 @@ void Host::xrTickPipelined() {
   XrFrameInfo f;
   const double tw = loop_.now();
   if (!xr_.waitFrame()) return;
+  if (firstXrFrame_) firstXrSync0_ = glq::syncTotal();
   double t0 = loop_.now(); waitMs_ += t0 - tw;
   xr_.locateWaited(f, tw);
   f.colorTexture = f.shouldRender && xr_.swapchainWidth() > 0 ? wgl::kXrImage : 0; f.imageIndex = 0;
@@ -445,12 +465,24 @@ void Host::xrTickPipelined() {
   gc_.setInFrame(false);
   if (jsUp_) gc_.afterSubmit();
   endMs_ += loop_.now() - t1;
+  firstXrFrameDone();
   stats(&f);
+}
+
+// The scripts compiled without a usable code cache, serialized all at once (js/code_cache.h): only called when no
+// frame is being watched, and only once the page has warmed up (its first frame drawn), so the functions it compiled
+// while booting are in them.
+void Host::saveCodeCaches(const char* why) {
+  if (!jsUp_ || !svc_.codeCache || (boot::at(boot::kFirstXrFrame) < 0 && boot::at(boot::kRaf) < 0)) return;
+  codeCachePasses_.saveAll(svc_.codeCache, [this] { return loop_.now(); }, [this](size_t& b) { return engine_.saveCodeCacheStep(b) || modules_.saveCodeCacheStep(b); }, why);
 }
 
 void Host::publishXrState() {
   if (!xrInstance_ || xr_.state() == lastState_) return;
+  const bool lostFocus = lastState_ == XR_SESSION_STATE_FOCUSED;
   lastState_ = xr_.state();
+  // Focus gone (the system menu over the session, the headset coming off): nobody watches this session's frames.
+  if (lostFocus) saveCodeCaches("the session lost focus");
   // A refresh-rate request made before the session is FOCUSED can be dropped by the runtime: ask again on focus.
   if (lastState_ == XR_SESSION_STATE_FOCUSED) { double want = config_.at("xr").n("preferredRate", 0); if (want > 0 && std::abs(xr_.refreshRate() - want) > 0.5) xr_.requestRefreshRate((float)want); }
   // Back from the permission dialog (or the room setup flow): ask for the room again once the permission is there.
@@ -472,6 +504,7 @@ void Host::xrTick() {
   XrFrameInfo f;
   const double tw = loop_.now();
   if (!xr_.waitFrame()) return;
+  if (firstXrFrame_) firstXrSync0_ = glq::syncTotal();
   const bool begun = glq::sync("beginFrame", [&] {
     if (!xr_.beginWaited(f, tw)) return false;
     if (invalidateAcquire_ && f.colorTexture) invalidateAcquired(f);
@@ -499,7 +532,17 @@ void Host::xrTick() {
   if (const uint64_t slow = glq::slowLogUs(); slow && lastFrameStart_ > 0 && (tw - lastFrameStart_) * 1000 >= (double)slow)
     HOST_LOGW("xr frame %.1f ms since the last: between %.1f, wait %.1f, js %.1f, end %.1f, gc %.1f ms", tw - lastFrameStart_, tw - lastFrameEnd_, t0 - tw, t1 - t0, t2 - t1, t3 - t2);
   lastFrameStart_ = tw; lastFrameEnd_ = t3;
+  firstXrFrameDone();
   stats(&f);
+}
+
+// The first XR frame of a session compiles and links most of the page's programs: its sync waits for the GL thread
+// (each a round trip; the reflection record makes them one per program) are logged once.
+void Host::firstXrFrameDone() {
+  if (!firstXrFrame_) return;
+  firstXrFrame_ = false;
+  firstXrSyncs_ = (long long)(glq::syncTotal() - firstXrSync0_);
+  if (glq::active()) HOST_LOGI("first xr frame: %lld gl-thread syncs (%s)", firstXrSyncs_, glq::topSyncs());
 }
 
 // Marks the acquired image's previous contents undefined so the first pass that renders into it skips the tile
@@ -591,6 +634,7 @@ void Host::updateVisibility() {
   hidden_ = !shown;
   engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { dom::setHidden(iso, ctx, hidden_); });
   if (hidden_) audio::RealtimeContext::pauseOutput(); else audio::RealtimeContext::resumeOutput();
+  if (hidden_) saveCodeCaches("the page is hidden");
   HOST_LOGI("page %s (session %s): audio output %s", hidden_ ? "hidden" : "shown", xrActive_ ? "active" : "none", hidden_ ? "paused" : "resumed");
 }
 

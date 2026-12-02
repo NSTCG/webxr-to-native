@@ -12,17 +12,22 @@
 // - this._ensureCurrent() is a no-op (inlined away) until a second context exists; switch.js then makes it
 //   one identity compare.
 import { QUEUED, QUEUED_EXT, setQueue, FB, fbReset } from './queue.gen.js'
+import { installCache } from './state-cache.js'
 export { FB, fbReset }
 export const N = {}
 // With the GL thread on (host.json gl.thread: __native.gl.queue is its ring) the JS encoders sit between N and
 // the native object: every N.x they define records a command, everything else reaches the native as before.
 export let queued = false
-export function setNative(n) {
+// In front of both, the redundant-state cache (state-cache.js; host.json gl.stateCache, default on) drops binds and
+// fixed-function state that would change nothing: N -> CACHED -> NX -> (QUEUED ->) native.
+export function setNative(n, cache = true) {
+  let next = n
   if (n.queue instanceof ArrayBuffer && typeof n.glqReserve === "function") {
     setQueue(n.queue, n); queued = true
     for (const k of QUEUED_EXT) if (typeof n[k] !== "function") QUEUED[k] = undefined
-    Object.setPrototypeOf(QUEUED, n); Object.setPrototypeOf(N, QUEUED)
-  } else Object.setPrototypeOf(N, n)
+    Object.setPrototypeOf(QUEUED, n); next = QUEUED
+  }
+  if (cache) installCache(N, next, n); else Object.setPrototypeOf(N, next)
 }
 // A non-typed-array list (an Array, another typed array kind, an iterable) is copied into a scratch typed array
 // (grown, never shrunk) instead of a new one per call; the copy covers [srcOffset, srcOffset + srcLength) and

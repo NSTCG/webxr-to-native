@@ -10,6 +10,7 @@
 import { WebGL2RenderingContext, setNative } from './context.js'
 import { OBJECT_CLASSES } from './objects.js'
 import { snapshot, restore, makeState, resetState, installGuards, unitCount, uboCount } from './switch.js'
+import { cacheReset } from './state-cache.js'
 
 export function install(g) {
   const native = g.__native || null
@@ -49,6 +50,7 @@ export function install(g) {
       next._savedState = resetState(next._stateRec, next.drawingBufferWidth, next.drawingBufferHeight, next._fbo ? next._fbo._name : 0)
     }
     restore(gl, next._savedState)
+    cacheReset()   // restore() set the state on the native directly, past the redundant-state cache
     next._srgbSync(next._savedState.drawFb)
     next._savedState = null
   }
@@ -57,10 +59,13 @@ export function install(g) {
     const gl = native && native.gl
     if (!gl || typeof gl.getParameter !== 'function') { log('no __native.gl; getContext returns null'); return null }
     if (!context) {
-      setNative(gl)
+      setNative(gl, native.config?.gl?.stateCache !== false)  // host.json gl.stateCache: the redundant-state cache (state-cache.js)
       context = new WebGL2RenderingContext(gl, canvas || null, attrs || {}, log, type)
       context._units = unitCount(gl); context._ubos = uboCount(gl)
       context._antialiasCfg = native.config?.gl?.antialias === true  // multisampled drawing buffer when the page asks (context.js)
+      // Adreno starts SAMPLE_COVERAGE_VALUE off GLES's default 1.0 (a coverage-enabled draw drew nothing until the page
+      // called sampleCoverage; @iwer/native web/webgl/core.ts, CTS multisample-with-full-sample-counts): set the default.
+      context.sampleCoverage(1, false)
       current = context
       return context
     }

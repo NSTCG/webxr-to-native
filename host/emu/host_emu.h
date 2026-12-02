@@ -57,7 +57,7 @@ class Host {
   GcScheduler gc_; GcConfig gcCfg_;
   Engine engine_; std::unique_ptr<Inspector> inspector_; Modules modules_;
   HostServices svc_;
-  CodeCache codeCache_; int xrFrames_ = 0;  // the code caches are written once, some seconds into XR
+  CodeCache codeCache_; CodeCachePasses codeCachePasses_;  // the code caches are written some seconds into XR
   Splash splash_;  // app.splash in the window until the page draws (emu/splash.h)
  public:
   // A new window surface for the flat page (visionOS: the window reopened after an XR session is a new one):

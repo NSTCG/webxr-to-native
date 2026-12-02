@@ -142,3 +142,20 @@ test('createImageBitmap from a loaded Image element, and not from an unloaded on
   const bmp = await g.createImageBitmap(img, { imageOrientation: 'flipY' })
   assert.deepEqual(px(bmp.__rgba, 2, 0, 0), px(src, 2, 0, 1))
 })
+
+test('createImageBitmap(Blob) hands its options to the host decoder and keeps the host\'s formatted buffer', async () => {
+  const g = freshGlobal()
+  const seen = []
+  const out = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])
+  g.__native.img.decode = (bytes, cb, opts) => { seen.push(opts); cb(2, 1, out.buffer, null, opts ? 2 | (opts.premultiply ? 1 : 0) : 0) }
+  const blob = new Blob([new Uint8Array([9, 9, 9])])
+  const bmp = await g.createImageBitmap(blob, 1, 2, -3, 4, { imageOrientation: 'flipY', premultiplyAlpha: 'premultiply', resizeWidth: 7, resizeQuality: 'pixelated' })
+  assert.deepEqual(seen[0], { orientation: 1, quality: 3, premultiply: true, crop: [-2, 2, 3, 4], resizeWidth: 7 })
+  assert.equal(bmp.width, 2); assert.equal(bmp.height, 1); assert.equal(bmp.__premultiplied, true)
+  assert.equal(bmp.__rgba.buffer, out.buffer)  // not copied again
+  const dflt = await g.createImageBitmap(blob)
+  assert.deepEqual(seen[1], { orientation: 0, quality: 0, premultiply: false })  // 'from-image' is the default
+  assert.equal(dflt.__premultiplied, false)
+  await g.createImageBitmap(blob, { imageOrientation: 'none' })
+  assert.equal(seen[2].orientation, 0)  // renamed 'from-image' in HTML; Chrome applies EXIF under it too
+})

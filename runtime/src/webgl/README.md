@@ -7,7 +7,7 @@ nothing else should call it. 188 of its functions are generated from the table
 in `host/gl/webgl_table.py` (`webgl_bind.gen.cpp`, committed; re-run
 `python3 host/gl/webgl_table.py` after editing the table, `--check <ndk
 sysroot include dir>` verifies every constant against the Khronos headers) and
-50 are hand-written in `webgl_bind.cpp`; 238 in all, 13 of them extension
+58 are hand-written in `webgl_bind.cpp`; 246 in all, 13 of them extension
 entry points that exist only when the driver has the GL extension.
 
 ## Conventions
@@ -34,7 +34,11 @@ entry points that exist only when the driver has the GL extension.
   through a constant holder `N` (prototype = `__native.gl`) with WebIDL-converted
   scalars at full arity; 160 generated entry points also carry a V8 fast-API C
   function (`cf_*` in `webgl_bind.gen.cpp`, `--turbo-fast-api-calls`) that
-  optimized JS calls directly. `this._ensureCurrent()` opens every method: free
+  optimized JS calls directly: V8 14 and later (Android 14.9, the window hosts'
+  15.6), typed arrays as `v8::Local<v8::Value>` read by
+  `ArrayBufferView::GetContents`, the same checks and errors as the slow
+  callback (a fast call may throw; there is no fallback). The Windows host's
+  V8 13.0 gets the slow callbacks only. `this._ensureCurrent()` opens every method: free
   until a second context exists, one compare after.
 - Strings go in as JS strings and come back as JS strings.
 - Nothing allocates per call beyond V8 handles, except the `get*` queries that
@@ -88,7 +92,7 @@ runs on the GL thread synchronously, behind whatever was recorded: correct, but 
 makes its thread wait for the GL thread to catch up. The runtime itself avoids that: the swapchain texture's
 per-frame re-attach saves and restores bindings on the GL thread (`glqSaveFb` / `glqRestoreFb`), and the
 framebuffer bindings JS records are tracked in `FB` (`_boundFb`) rather than read back. `glqSaveFb` /
-`glqRestoreFb` exist only with the thread on. The XR layer's per-frame clear (host.json `xr.clearFrame`,
+`glqRestoreFb` exist only with the thread on. Program reflection is one record per link (below), not a wait per query. The XR layer's per-frame clear (host.json `xr.clearFrame`,
 `webxr/layers.js`) is one hand-written native, `clearFrame(fbo, mask, alpha)`: a queued command whose decoder
 saves masks, scissor and clear values, clears and restores them on the GL thread; inline with the thread off.
 
@@ -152,7 +156,30 @@ multiDrawElementsInstancedWEBGL(mode, counts, countsOffset, type, offsets, offse
 multiDrawElementsIndirect(mode, type, commands: Uint32Array (5 words per draw), drawcount, flags)
 multiDrawArraysIndirect(mode, commands: Uint32Array (4 words per draw), drawcount, flags)
 multiDrawInfo(): number                             (reserved draw-id attribute location; -1 = no indirect path)
+reflectProgram(program): ticket                     after linkProgram: the GL thread collects the record behind the link (0 = thread off)
+programReady(ticket): boolean                       the GL thread has linked it and collected the record (no wait)
+programInfo(program, ticket = 0): flat array        the reflection record (layout below); waits once if its ticket has not run
+reflectDrop(program)                                a deleted program's record nobody read
+shaderInfo(shader): [compileStatus, log]
 ```
+
+**Program reflection** (`reflection.js`, WP-28c). Everything WebGL can ask about a linked program comes in one
+record: `[linked, log, tfMode, nAttribs, nUniforms, nBlocks, nVaryings, nShaders, attribs (name, type, size,
+location)*, uniforms (name, type, size, blockIndex, offset, arrayStride, matrixStride, rowMajor, nLocations,
+location*)*, blocks (name, binding, dataSize, refVertex, refFragment, nIndices, uniformIndex*)*, varyings (name, type,
+size)*, shaders (shaderName, compileStatus, log)*]`, one location per array element (`getUniformLocation("a[3]")`).
+`context.js` answers `getProgramParameter` (LINK_STATUS, ACTIVE_*, TRANSFORM_FEEDBACK_*, COMPLETION_STATUS_KHR),
+`getActiveUniform`, `getActiveAttrib`, `getUniformLocation`, `getAttribLocation`, `getUniformIndices`,
+`getActiveUniforms`, `getUniformBlockIndex`, `getActiveUniformBlock{Parameter,Name}`, `getTransformFeedbackVarying`,
+`getProgramInfoLog` and, for the attached shaders, `getShaderParameter(COMPILE_STATUS)` / `getShaderInfoLog` from it,
+with no native call; out-of-range indices are a JS-side INVALID_VALUE. The record is fetched on the first query after
+a link and dropped by the next link or `deleteProgram`; `uniformBlockBinding` updates it. With the GL thread on,
+`linkProgram` queues `kOpReflect` right behind the link, so the record is usually ready when asked for (at most one
+wait per program, where three's walk over a program used to cost ~5 waits per uniform), and COMPLETION_STATUS_KHR is
+`programReady(ticket)`, never a wait. Names starting with `webgl_` (the gl_DrawID emulation) are hidden from every
+list. DELETE_STATUS, VALIDATE_STATUS, ATTACHED_SHADERS, `getUniform`, `getAttachedShaders`, `getFragDataLocation`
+still ask GL; so does the info log after `validateProgram`. The host logs the first XR frame's syncs
+(`first xr frame: N gl-thread syncs (callers)`; the bridge's `stats` has `firstXrSyncs`).
 
 Multi-draw has two paths. **Indirect** (GL_EXT_multi_draw_indirect +
 GL_EXT_base_instance, ES 3.1; host.json `gl.multiDrawIndirect`, default on):
@@ -195,6 +222,19 @@ counts, sets the draw id before each draw — `glUniform1i(drawIdLoc, i)` when
   `texImage2D` / `texSubImage2D` (6- / 7- / 9- / 10-argument forms).
 - `methods.gen.js` — the generated pass-throughs (unwrapping, null uniform
   location = no-op, plain arrays → typed arrays for the `*v` forms).
+- `state-cache.js` — the redundant-state cache (WP-28c, host.json `gl.stateCache`, default on): a holder between
+  `N` and the GL-thread encoders / native (`N → CACHED → NX → (QUEUED →) native`) that drops `bindBuffer`,
+  `bindTexture` (per unit and target), `activeTexture`, `useProgram`, `bindFramebuffer`, `bindRenderbuffer`,
+  `bindVertexArray`, `enable` / `disable`, `viewport`, `scissor`, `blendFunc[Separate]`, `blendEquation[Separate]`,
+  `depthFunc`, `depthMask`, `colorMask`, `cullFace`, `frontFace`, `clearColor`, `clearDepth`, `clearStencil` and
+  `stencil{Func,Op,Mask}[Separate]` calls that change nothing, and answers `isEnabled` and the binding
+  `getParameter`s it knows without a round trip. Deletes unbind as GL does; the VAO owns ELEMENT_ARRAY_BUFFER.
+  Forgotten (or reset to the host's value) where state changes behind JS: switch.js's restore, every XR frame start
+  (the host binds FRAMEBUFFER 0), every flat frame start, `glqRestoreFb`, context loss, the indexed draw-buffer
+  calls. Uniform values are not cached (per program and location, the compare costs what the encoder does, three
+  skips unchanged ones). Skips are counted in `__native.gl.counters` (the GL thread's stats line, `glSkipped` in
+  the bridge's `stats`).
+- `reflection.js` — decodes the program reflection record and resolves uniform names (above).
 - `pixels.js` — the pixelStorei emulation. `UNPACK_FLIP_Y_WEBGL` flips rows
   on the CPU into one scratch buffer grown to the largest upload;
   `UNPACK_PREMULTIPLY_ALPHA_WEBGL` premultiplies RGBA/UNSIGNED_BYTE (all
@@ -257,6 +297,19 @@ counts, sets the draw id before each draw — `glUniform1i(drawIdLoc, i)` when
   `canvas.getContext('webgl2' | 'webgl')` in images/canvas2d.js),
   `g.__hostGL()` and `g.__hostWrapTexture(name)` (used by webxr/ for the
   swapchain images).
+
+## Driver workarounds (WP-28c)
+
+From @iwer/native's `web/webgl/` (MIT, Meta; the code here is ours), each with a comment naming the bug:
+`sampleCoverage(1, false)` when the primary context is made (Adreno's initial SAMPLE_COVERAGE_VALUE is not 1.0;
+index.js); a UNIFORM_BUFFER `bindBufferRange` size rounded up to 16 for the driver (Adreno rejects some others;
+context.js); `deleteQuery` of an active query ends it first (Adreno keeps the target active; context.js);
+`getParameter(MAX_VIEWS_OVR)` at most 4 (as ANGLE; context.js). On the context's thread, Adreno only
+(`wgl::g_adreno`, webgl_bind.cpp): `blitFramebuffer` sets draw buffers without an image to NONE around the blit,
+or drops a colour blit with nothing to read or write (the driver crashes otherwise), and `renderbufferStorage*`
+re-attaches the renderbuffer in the bound draw / read framebuffers (crbug.com/696126: the old storage stays
+attached). The two C++ ones are wired through `webgl_table.py` `CALL_AS` / `AFTER`, so the GL thread's decoder and
+both direct paths take them.
 
 ## Deliberately not done
 

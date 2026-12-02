@@ -378,6 +378,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `web.canvasText` | `false` | Canvas 2D `fillText`/`measureText` and `FontFace` (stb_truetype); off, text is measured by estimate and not drawn |
 | `web.svg` | `false` | SVG images (nanosvg) |
 | `web.serviceWorker` | `false` | `navigator.serviceWorker`; `debug.serviceWorker` logs every load it answers |
+| `web.crossOriginIsolated` | `false` | `crossOriginIsolated` on the page and in workers, as a site's COOP/COEP headers would set it. Engines that pick a threaded build from it (Emscripten pthreads, Wonderland's threads runtime) do so only when it is on; `SharedArrayBuffer`, shared `WebAssembly.Memory` and `WebAssembly.Module` cross to and from workers either way |
 | `network.allow` | `[]` | origins `fetch`, XHR and WebSocket may reach; everything else is refused |
 | `network.webrtc` | `false` | build WebSocket and WebRTC data channels (libdatachannel) into this game; with `media.microphone`, audio tracks too (libsrtp, Opus) |
 | `storage.indexedDB`, `storage.cache` | `false` | IndexedDB, the Cache API (SQLite, under the app's files) |
@@ -385,6 +386,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `media.microphone` | `false` | `getUserMedia` for audio; adds the `RECORD_AUDIO` permission, asked for on first use (Android, macOS) |
 | `media.camera` | `false` | `getUserMedia` for video: the passthrough cameras of a Quest 3 or 3S; adds the `HEADSET_CAMERA` permission, asked for on first use |
 | `js.intl` | `false` | Android: link the V8 with ICU (+4.5 MB APK) for `Intl`; the other hosts always have it |
+| `js.workerHeapMB` | `512` | each worker's JS heap limit: a worker that reaches it is terminated with an `error` event on its `Worker`, instead of taking the app down |
 | `xr.autoEnter` | `false` | grant the page's `offerSession` at launch (enter XR without a click) |
 | `xr.preferredRate` | the runtime's | display refresh rate to ask for (72, 80, 90, 120) |
 | `xr.foveation` | the page's | fixed foveation 0..1, overriding what the page sets |
@@ -414,6 +416,7 @@ leaves one off carries none of its native code or permissions, and its page does
 | `steam.appId`, `steam.lib` | | Steamworks (`__native.steam`, host/steam/steam_bind.cpp): the app id and the Steamworks SDK's Android `libsteam_api.so`, packed into the APK and opened at runtime against the device's Steam client (the Steam Frame's Android container provides `libsteamclient.so`) |
 | `debug.inspector`, `debug.port` | `true`, `9229` | the V8 inspector and the debug bridge (off in release builds) |
 | `debug.workers` | `false` | log every worker message |
+| `debug.codeCache` | `true` | V8 code caches for the page's and the workers' scripts, saved during the first launch and reused on the next (keyed on the APK's version and install time). On Android they are saved when no frame is watched: the session losing focus, the page hidden, the app paused |
 | `mode` | `js` | `native-clear`: no page at all, only a cleared stereo frame (a bring-up test) |
 
 ## The headset's cameras

@@ -1,6 +1,7 @@
 // The emulated-headset hosts' Host (mac/, win/, ios/): app/host.cpp without the activity, the permissions and
 // the OpenXR runtime. Kept beside it rather than folded into it so the Quest path stays exactly what it was.
 #include "emu/host_emu.h"
+#include "core/boot.h"
 #include "core/fs.h"
 #include "core/log.h"
 #include "emu/emu.h"
@@ -34,6 +35,7 @@ Host::~Host() {
 }
 
 bool Host::start(void* nativeWindow) {
+  boot::mark(boot::kNative);
   assets_.init(assetsDir_);
   std::string text, err;
   config_ = assets_.read("host.json", text) ? Json::parse(text, &err) : Json();
@@ -69,7 +71,7 @@ bool Host::startJs() {
 #endif
   if (!Engine::initPlatform(std::string(), flags)) return false;
   { v8::ResourceConstraints rc; GcScheduler::constrain(gcCfg_, rc); if (!engine_.create(gcCfg_.enabled ? &rc : nullptr)) return false; }
-  jsUp_ = true;
+  jsUp_ = true; boot::mark(boot::kV8);
   gc_.attach(engine_.isolate(), gcCfg_);
   emu::setConfig(&config_);
   xrUp_ = xr_.createInstance(nullptr) && xr_.createSession(egl_);
@@ -77,7 +79,8 @@ bool Host::startJs() {
   svc_.engine = &engine_; svc_.host = this; svc_.config = &config_;
   svc_.filesDir = filesDir_; svc_.systemName = xr_.systemName();
   // Bytecode from the last launch: a jitless V8 (iOS) spends seconds parsing and compiling the page otherwise.
-  if (config_.at("debug").bo("codeCache", true)) { codeCache_.init(filesDir_ + "/code-cache"); svc_.codeCache = &codeCache_; }
+  // Keyed on the build (V8 and its flags): another V8 never takes these.
+  if (config_.at("debug").bo("codeCache", true)) { codeCache_.init(filesDir_ + "/code-cache", std::string(v8::V8::GetVersion()) + "|" + flags + "|" HOST_PLATFORM_NAME); svc_.codeCache = &codeCache_; }
   svc_.packageName = config_.at("app").s("package", "webxr-host");
   svc_.pageInput = true; svc_.flatScaled = true;  // the flat page gets the window's pointer and keys, its canvas scaled into the window
   touch::configure(config_, assets_, /*touchScreen=*/false);  // a window host shows them only when host.json says desktop
@@ -108,6 +111,8 @@ bool Host::startJs() {
   bridge_.engine = &engine_;
   bridge_.loop = &loop_;  // eval of a promise replies from the loop when it settles
   bridge_.stats = [this] { char b[256]; snprintf(b, sizeof b, "{\"fps\":%.1f,\"jsMs\":%.2f,\"rate\":%.0f,\"xr\":%s,\"state\":%d,\"timers\":%zu,\"heapMB\":%.1f,\"emulated\":%s}", fpsNow_, jsAvg_, xr_.refreshRate(), xrActive_ ? "true" : "false", (int)xr_.state(), loop_.timerCount(), heapMB(), kEmulated ? "true" : "false"); return std::string(b); };
+  // The boot timeline (core/boot.h) and the code caches' hits and misses, appended to the stats object.
+  bridge_.stats = [this, base = std::move(bridge_.stats)] { std::string j = base(); j.pop_back(); return j + ",\"boot\":" + boot::json() + ",\"codeCache\":" + (codeCache_.enabled() ? codeCache_.statsJson() : std::string("null")) + "}"; };
   bridge_.shot = [this](int eye, std::function<void(const std::string&)> reply) { shots_.push_back({eye, std::move(reply)}); };
   if (config_.at("debug").bo("inspector", true)) { inspector_ = std::make_unique<Inspector>(engine_, loop_); inspector_->bridge = [this](const std::string& req, std::function<void(const std::string&)> reply) { bridgeHandle(bridge_, req, std::move(reply)); }; inspector_->start((int)config_.at("debug").n("port", 9229), config_.at("app").s("name", "webxr-host"), /*loopbackOnly=*/true); }
   std::string prelude;
@@ -115,6 +120,7 @@ bool Host::startJs() {
   HOST_LOGI("prelude %zu bytes; entry %s", prelude.size(), config_.at("web").s("entry", "?").c_str());
   if (!engine_.runScript(prelude, "host-runtime.js", svc_.codeCache)) return false;
   engine_.pump();
+  boot::mark(boot::kPrelude);
   return true;
 }
 
@@ -218,8 +224,12 @@ void Host::xrTick() {
   if (f.shouldRender) mirrorToWindow(f);  // the left eye into the desktop window, before the image goes back to the runtime
 #endif
   xr_.endFrame(f, f.shouldRender);  // emulated: presents and waits for vsync; OpenXR: submits (xrWaitFrame paces)
-  // Ten seconds into XR the page has booted and warmed up: its compiled code goes to the cache, once per run.
-  if (++xrFrames_ == 600 && svc_.codeCache) { const double t = loop_.now(); engine_.saveCodeCache(); modules_.saveCodeCache(); HOST_LOGI("code cache written in %.0f ms", loop_.now() - t); }
+  if (f.shouldRender && boot::at(boot::kFirstXrFrame) < 0) {
+    boot::mark(boot::kFirstXrFrame);
+    HOST_LOGI("boot: %s; code cache: %s", boot::line().c_str(), codeCache_.enabled() ? codeCache_.statsLine().c_str() : "off");
+  }
+  // Some seconds into XR the page has booted and warmed up: its compiled code goes to the cache, a script per frame.
+  codeCachePasses_.frame(svc_.codeCache, [this] { return loop_.now(); }, [this](size_t& b) { return engine_.saveCodeCacheStep(b) || modules_.saveCodeCacheStep(b); });
   gc_.setInFrame(false);
   gc_.afterSubmit();
   stats(&f);

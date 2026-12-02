@@ -208,7 +208,11 @@ export function installFetch(g) {
         const path = url.slice(origin.length + 1).split(/[?#]/)[0]
         const bytes = n.assets.read(path)
         if (bytes == null) { n.log(2, `fetch 404 ${path}`); return resolve(new Response(null, { status: 404, statusText: 'Not Found', url, headers: { 'content-type': 'text/plain' } })) }
-        return resolve(new Response(req.method === 'HEAD' ? null : bytes, { status: 200, statusText: 'OK', url, headers: { 'content-type': n.assets.mime(path), 'content-length': String(bytes.byteLength), 'cache-control': 'max-age=31536000' } }))
+        // The host's buffer becomes the body as it is, not copied (a large stored asset is the APK's pages, mapped
+        // copy-on-write: host/js/natives.cpp assetsRead); arrayBuffer() then hands that same buffer to the page.
+        const r = new Response(null, { status: 200, statusText: 'OK', url, headers: { 'content-type': n.assets.mime(path), 'content-length': String(bytes.byteLength), 'cache-control': 'max-age=31536000' } })
+        if (req.method !== 'HEAD') r._body = new Uint8Array(bytes)
+        return resolve(r)
       }
       const headers = [...req.headers.entries()]
       // finalUrl: the URL that answered once the host followed any redirects (each hop checked against network.allow).

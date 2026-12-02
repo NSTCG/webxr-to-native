@@ -1,4 +1,5 @@
 #include "js/natives.h"
+#include "core/boot.h"
 #include "core/log.h"
 #include "js/bind.h"
 #include "js/engine.h"
@@ -6,6 +7,7 @@
 #include "js/clone.h"
 #include "core/random.h"
 #include <v8-value-serializer.h>
+#include <chrono>
 #include <memory>
 
 namespace host {
@@ -46,9 +48,43 @@ void loopExit(const v8::FunctionCallbackInfo<v8::Value>&) { if (g_svc->requestEx
 
 // ---- assets ----
 std::string wwwPath(const std::string& p) { std::string s = p; while (!s.empty() && s[0] == '/') s.erase(0, 1); return "www/" + s; }
+// An asset as an ArrayBuffer (fetch / XHR of the page's own files, WP-28g): a large stored entry is the APK's
+// pages mapped copy-on-write (Assets::map; unmapped when V8 frees the buffer), anything else read once straight
+// into the buffer's backing store. Behind V8's sandbox (the Windows prebuilt) a buffer cannot alias a mapping:
+// read there. The largest asset read so far is logged with its time, so a device run shows the boot's big fetch.
+size_t g_largestAsset = 0;
 void assetsRead(const v8::FunctionCallbackInfo<v8::Value>& a) {
-  std::string data; if (!g_svc->assets->read(wwwPath(bind::string(a, 0)), data)) { a.GetReturnValue().SetNull(); return; }
-  a.GetReturnValue().Set(toArrayBuffer(a.GetIsolate(), data));
+  v8::Isolate* iso = a.GetIsolate();
+  const std::string path = wwwPath(bind::string(a, 0));
+  const auto t0 = std::chrono::steady_clock::now();
+  std::unique_ptr<v8::BackingStore> store; bool mapped = false;
+#ifndef V8_ENABLE_SANDBOX
+  Assets::Mapping m;
+  if (g_svc->assets->map(path, m)) {
+    store = v8::ArrayBuffer::NewBackingStore(m.data, m.len, [](void*, size_t, void* cookie) { Assets::unmap(cookie); }, m.cookie);
+    mapped = true;
+  }
+#endif
+  if (!store) {
+    struct Ctx { v8::Isolate* iso; std::unique_ptr<v8::BackingStore>* store; } ctx{iso, &store};
+    const bool ok = g_svc->assets->readInto(path, [](size_t len, void* c) -> void* {
+      auto* x = (Ctx*)c;
+#if V8_MAJOR_VERSION >= 13
+      *x->store = v8::ArrayBuffer::NewBackingStore(x->iso, len, v8::BackingStoreInitializationMode::kUninitialized);  // read over at once
+#else
+      *x->store = v8::ArrayBuffer::NewBackingStore(x->iso, len);
+#endif
+      return len ? (*x->store)->Data() : (void*)x;  // a non-null pointer for an empty file
+    }, &ctx);
+    if (!ok) { a.GetReturnValue().SetNull(); return; }
+  }
+  const size_t len = store->ByteLength();
+  a.GetReturnValue().Set(v8::ArrayBuffer::New(iso, std::move(store)));
+  if (len > g_largestAsset && len >= Assets::kMapMin) {
+    g_largestAsset = len;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    HOST_LOGD("assets: %s, %.1f MB, %s in %.2f ms (the largest read so far)", path.c_str(), len / 1048576.0, mapped ? "mapped" : "read", ms);
+  }
 }
 void assetsReadText(const v8::FunctionCallbackInfo<v8::Value>& a) {
   std::string data; if (!g_svc->assets->read(wwwPath(bind::string(a, 0)), data)) { a.GetReturnValue().SetNull(); return; }
@@ -100,6 +136,14 @@ void nativeLog(const v8::FunctionCallbackInfo<v8::Value>& a) {
   JS_LOG(level >= 3 ? ANDROID_LOG_ERROR : level == 2 ? ANDROID_LOG_WARN : level == 1 ? ANDROID_LOG_INFO : ANDROID_LOG_DEBUG, "%s", s.c_str());
 }
 
+// The page's steps on the boot timeline (core/boot.h): "entry", "raf", "requestSession". The first of each counts.
+void nativeBootMark(const v8::FunctionCallbackInfo<v8::Value>& a) { boot::mark(bind::string(a, 0)); }
+// onRejection(hook(type, promise, reason) -> defaultPrevented): unhandledrejection / rejectionhandled (Rejections).
+void nativeOnRejection(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  if (!a[0]->IsFunction()) return bind::throwType(a.GetIsolate(), "onRejection(fn)");
+  g_svc->engine->rejections().setHook(a[0].As<v8::Function>(), [](std::function<void()> t) { g_svc->loop->post(std::move(t)); });
+}
+
 v8::Local<v8::Value> jsonToV8(v8::Isolate* iso, v8::Local<v8::Context> ctx, const Json& j) {
   switch (j.type) {
     case Json::Null: return v8::Null(iso); case Json::Bool: return v8::Boolean::New(iso, j.b); case Json::Number: return v8::Number::New(iso, j.num);
@@ -123,6 +167,7 @@ v8::Local<v8::Object> installNativeCore(v8::Local<v8::Context> ctx, HostServices
   v8::Local<v8::Object> store = bind::obj(ctx, n, "store");
   bind::fn(ctx, store, "get", storeGet); bind::fn(ctx, store, "set", storeSet); bind::fn(ctx, store, "remove", storeRemove); bind::fn(ctx, store, "clear", storeClear); bind::fn(ctx, store, "length", storeLength); bind::fn(ctx, store, "key", storeKey);
   bind::fn(ctx, n, "randomFill", nativeRandomFill); bind::fn(ctx, n, "log", nativeLog); clone::install(ctx, n);
+  bind::fn(ctx, n, "bootMark", nativeBootMark); bind::fn(ctx, n, "onRejection", nativeOnRejection);
   bind::set(ctx, n, "config", jsonToV8(iso, ctx, *svc.config));
   v8::Local<v8::Object> info = bind::obj(ctx, n, "info");
   bind::setStr(ctx, info, "version", "0.1.0"); bind::setStr(ctx, info, "systemName", svc.systemName); bind::setStr(ctx, info, "package", svc.packageName); bind::setStr(ctx, info, "filesDir", svc.filesDir);

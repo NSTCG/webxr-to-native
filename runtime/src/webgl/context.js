@@ -22,7 +22,9 @@ import { buildExtensionTable, EXTENSION_ALIASES } from './extensions.js'
 import { UploadScratch, isImageSource, isArrayBufferish, frameSource, prepareTypedUpload, prepareImageUpload } from './pixels.js'
 import { rewriteDrawId, drawIdMode, std140Blocks, DRAW_ID_UNIFORM, DRAW_ID_ATTRIB } from './shader-rewrite.js'
 import { MultiDrawIndirect, DRAW_ID_LOC_ATTRIB } from './multidraw.js'
+import { decodeProgram, uniformLocation, programInfoFromCalls, INVALID_INDEX } from './reflection.js'
 import { usage } from './switch.js'
+import { cacheReset, fbCacheGet, fbCacheSet } from './state-cache.js'
 
 // Object names fetched per round trip to the GL thread (_pooledName).
 const NAME_BATCH = 64
@@ -36,8 +38,16 @@ const GLSL_VERSION_STRING = 'WebGL GLSL ES 3.00 (webxr-host)'
 const UNMASKED_VENDOR_WEBGL = 0x9245, UNMASKED_RENDERER_WEBGL = 0x9246
 const COMPLETION_STATUS_KHR = 0x91B1
 const TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE
+const MAX_VIEWS_OVR = 0x9631
+const DRAW_ID_PENDING = -3   // program._drawIdLoc: the gl_DrawID uniform's location, not read from the record yet
+// getProgramParameter pnames the reflection record answers (the rest go to GL: DELETE_STATUS, VALIDATE_STATUS, ATTACHED_SHADERS).
+const REC_PNAMES = new Set([GL.LINK_STATUS, GL.ACTIVE_ATTRIBUTES, GL.ACTIVE_UNIFORMS, GL.ACTIVE_UNIFORM_BLOCKS, GL.TRANSFORM_FEEDBACK_VARYINGS, GL.TRANSFORM_FEEDBACK_BUFFER_MODE])
+// getActiveUniforms pname → the record's field.
+const UNIFORM_FIELD = new Map([[GL.UNIFORM_TYPE, 'type'], [GL.UNIFORM_SIZE, 'size'], [GL.UNIFORM_BLOCK_INDEX, 'block'], [GL.UNIFORM_OFFSET, 'offset'],
+  [GL.UNIFORM_ARRAY_STRIDE, 'aStride'], [GL.UNIFORM_MATRIX_STRIDE, 'mStride'], [GL.UNIFORM_IS_ROW_MAJOR, 'rowMajor']])
 
 // texture internalformat → the upload format a GPU copy out of an RGBA8 drawing buffer reproduces exactly.
+const FB_SAVED = [0, 0]   // _reattachOpaque: the cached framebuffer bindings around glqSaveFb / glqRestoreFb
 const COPY_FORMAT = new Map([[GL.RGBA, GL.RGBA], [GL.RGBA8, GL.RGBA], [GL.RGB, GL.RGB], [GL.RGB8, GL.RGB]])
 
 // getParameter pname → the object kind its GL name wraps into.
@@ -78,6 +88,7 @@ export class WebGL2RenderingContext {
     this._srgbRawFb = null  // an sRGB XRWebGLLayer's framebuffer (bindFramebuffer)
     this._lost = false
     this._lostErrorPending = false
+    this._jsError = 0   // _error: a WebGL error raised on the JS side (GL.NO_ERROR = none)
     const extString = typeof native.extensions === 'function' ? native.extensions() : ''
     this._glExt = new Set(String(extString || '').split(/\s+/).filter(Boolean))
     this._glVersion = parseGLVersion(typeof native.getString === 'function' ? native.getString(GL.VERSION) : '')
@@ -88,6 +99,7 @@ export class WebGL2RenderingContext {
     this._rb = null; this._copyFbo = 0
     this._mdi = new MultiDrawIndirect(native)   // WEBGL_multi_draw as indirect draws; _mdi.attrib = the reserved draw-id attribute (-1: none)
     this._vao = null                           // the bound WebGLVertexArrayObject (null = default VAO), for multidraw.js
+    this._activeQueries = new Map()            // target → the WebGLQuery begun on it (deleteQuery)
   }
 
   // ---- secondary contexts (index.js): the default framebuffer is an FBO sized to the canvas ----
@@ -127,6 +139,7 @@ export class WebGL2RenderingContext {
   // (N.drawCount), and a frame without any (an on-demand renderer between changes) keeps what it showed.
   __hostBeginFlatFrame() {
     if (this._secondary || this._lost) return
+    fbCacheSet(NaN, NaN)  // the host's own GL between frames (a screenshot) may have rebound them
     if (this._msaa === undefined) this._msaa = this._wantsMsaa()
     if (this._msaa) this._ensureMsaaBuffer()
     if (this._pendingClear && N.clearDrawingBuffer)
@@ -303,7 +316,7 @@ export class WebGL2RenderingContext {
     return N.getParameter(target === GL.READ_FRAMEBUFFER ? GL.READ_FRAMEBUFFER_BINDING : GL.DRAW_FRAMEBUFFER_BINDING) | 0
   }
   // Each XR frame starts with both bindings 0 (the host unbinds after the previous frame's submit).
-  __hostXrFrameStart() { if (methods.queued) fbReset() }
+  __hostXrFrameStart() { if (methods.queued) fbReset(); fbCacheSet(0, 0) }
   _noteAttach(texture, rec) {
     if (!texture || !texture._opaque || this._reattaching) return
     rec.fbo = this._boundFb(rec.target)
@@ -320,7 +333,8 @@ export class WebGL2RenderingContext {
     // With the GL thread on, the bindings are saved and restored there (no getParameter round trip every frame).
     const onThread = typeof N.glqSaveFb === 'function'
     let prevDraw = null, prevRead = null
-    const fb0 = FB[0], fb1 = FB[1]
+    const fb0 = FB[0], fb1 = FB[1], cached = fbCacheGet(FB_SAVED)
+    const cd = cached[0], cr = cached[1]
     if (onThread) N.glqSaveFb(); else { prevDraw = this.getParameter(GL.DRAW_FRAMEBUFFER_BINDING); prevRead = this.getParameter(GL.READ_FRAMEBUFFER_BINDING) }
     for (const a of tex._attachments) {
       this.bindFramebuffer(a.target, this._lookup('framebuffer', a.fbo))
@@ -330,7 +344,7 @@ export class WebGL2RenderingContext {
         if (a.kind === 'mv') mv.framebufferTextureMultiviewOVR(a.target, a.attachment, tex, a.level, a.base, a.n)
         else mv.framebufferTextureMultisampleMultiviewOVR(a.target, a.attachment, tex, a.level, a.samples, a.base, a.n) }
     }
-    if (onThread) { N.glqRestoreFb(); FB[0] = fb0; FB[1] = fb1 } else { this.bindFramebuffer(GL.DRAW_FRAMEBUFFER, prevDraw); this.bindFramebuffer(GL.READ_FRAMEBUFFER, prevRead) }
+    if (onThread) { N.glqRestoreFb(); FB[0] = fb0; FB[1] = fb1; fbCacheSet(cd, cr) } else { this.bindFramebuffer(GL.DRAW_FRAMEBUFFER, prevDraw); this.bindFramebuffer(GL.READ_FRAMEBUFFER, prevRead) }
     this._reattaching = false
   }
   framebufferTexture2D(target, attachment, textarget, texture, level) {
@@ -386,9 +400,39 @@ export class WebGL2RenderingContext {
   }
   bindBufferRange(target, index, buffer, offset, size) {
     this._ensureCurrent()
-    target >>>= 0; index >>>= 0
+    target >>>= 0; index >>>= 0; size = +size
     if (target === GL.UNIFORM_BUFFER && index >= usage.ubos && index < 24) usage.ubos = index + 1
-    N.bindBufferRange(target, index, buffer ? buffer._name : 0, +offset, +size)
+    // WebGL takes any positive uniform range; Adreno rejects some sizes that are not a whole vec4 with INVALID_VALUE
+    // (the bind is lost; @iwer/native web/webgl/buffers.ts bindBufferRange, CTS uniform-block-buffer-size). The
+    // driver gets the size rounded up to 16: the shader reads no further than its block, which fits the asked range.
+    if (target === GL.UNIFORM_BUFFER && buffer && size > 0 && size % 16 !== 0) size = Math.ceil(size / 16) * 16
+    N.bindBufferRange(target, index, buffer ? buffer._name : 0, +offset, size)
+  }
+  // ---- queries: which one is active per target (deleteQuery's Adreno workaround) --------------------------------
+  beginQuery(target, query) {
+    this._ensureCurrent()
+    target >>>= 0
+    N.beginQuery(target, query ? query._name : 0)
+    if (query && query._name !== 0) { query._activeTarget = target; this._activeQueries.set(target, query) }
+  }
+  endQuery(target) {
+    this._ensureCurrent()
+    target >>>= 0
+    const q = this._activeQueries.get(target)
+    if (q) { q._activeTarget = 0; this._activeQueries.delete(target) }
+    N.endQuery(target)
+  }
+  // Deleting an active query ends it (GLES; browsers do so too), but Adreno keeps its target active after
+  // glDeleteQueries and the next beginQuery on it fails (@iwer/native web/webgl/queries.ts deleteQuery, CTS
+  // query.html): the query is ended first.
+  deleteQuery(query) {
+    this._ensureCurrent()
+    if (!query || query._name === 0) return
+    const t = query._activeTarget
+    if (t && this._activeQueries.get(t) === query) { this._activeQueries.delete(t); N.endQuery(t) }
+    query._activeTarget = 0
+    N.deleteQuery(query._name)
+    this._release('query', query)
   }
 
   // ---- object names: handed out from a per-context pool -----------------------------------
@@ -434,11 +478,13 @@ export class WebGL2RenderingContext {
   }
   _loseContext() {
     if (this._lost) return
+    cacheReset()
     this._lost = true; this._lostErrorPending = true
     this._dispatch('webglcontextlost')
   }
   _restoreContext() {
     if (!this._lost) return
+    cacheReset()
     this._lost = false
     this._dispatch('webglcontextrestored')
   }
@@ -467,6 +513,7 @@ export class WebGL2RenderingContext {
     this._ensureCurrent()
     if (this._lostErrorPending) { this._lostErrorPending = false; return GL.CONTEXT_LOST_WEBGL }
     if (this._lost) return GL.NO_ERROR
+    if (this._jsError !== 0) { const e = this._jsError; this._jsError = 0; return e }
     return N.getError()
   }
 
@@ -532,6 +579,9 @@ export class WebGL2RenderingContext {
       case UNMASKED_VENDOR_WEBGL: return N.getString(GL.VENDOR)
       case UNMASKED_RENDERER_WEBGL: return N.getString(GL.RENDERER)
       case GL.MAX_VERTEX_ATTRIBS: if (this._mdi.attrib >= 0) return this._mdi.attrib; break   // the last location is the draw-id attribute's
+      // OVR_multiview2: at most 4 views, as Chrome (ANGLE) reports. Adreno says 6, and the CTS multiview strip tests
+      // assume 256 / (2 * views) is whole (@iwer/native web/webgl/core.ts _getLimit).
+      case MAX_VIEWS_OVR: return Math.min(4, N.getParameter(pname) | 0)
     }
     const kind = PARAM_OBJECT_KIND.get(pname)
     const v = N.getParameter(pname)
@@ -545,17 +595,80 @@ export class WebGL2RenderingContext {
     return (target === GL.TRANSFORM_FEEDBACK_BUFFER_BINDING || target === GL.UNIFORM_BUFFER_BINDING) ? this._lookup('buffer', v | 0) : v
   }
   getInternalformatParameter(target, internalformat, pname) { this._ensureCurrent(); return N.getInternalformatParameter(target, internalformat, pname) }
+  // ---- program reflection (reflection.js): answered from the record of the last link ---------------------------
+  // The decoded record of the program's last link; null for a program never linked or deleted (the query then goes
+  // to GL as before). Fetched on the first query after a link: one native call, and with the GL thread on at most one
+  // wait (the GL thread collected it right behind the link). The attached shaders' compile status and log ride along.
+  _progRec(program) {
+    if (!program || program._name === 0 || !program._linked) return null
+    let r = program._rec
+    if (r !== null) return r
+    const raw = typeof N.programInfo === 'function' ? N.programInfo(program._name, program._ticket) : programInfoFromCalls(N, program._name)
+    r = program._rec = decodeProgram(raw)
+    program._ticket = 0
+    const gens = program._linkGens
+    if (gens) for (const s of r.shaders) { const sh = this._objs.shader.get(s.name); if (sh && gens.get(sh) === sh._gen) sh._info = s }
+    program._linkGens = null
+    if (program._blockBind) { for (const [i, b] of program._blockBind) if (i < r.blocks.length) r.blocks[i].binding = b; program._blockBind = null }
+    return r
+  }
+  _link(program) {
+    N.linkProgram(program._name)
+    program._linked = true; program._rec = null; program._blockBind = null; program._validated = false
+    const gens = program._linkGens = new Map()
+    for (const s of program._shaders) gens.set(s, s._gen)
+    program._ticket = typeof N.reflectProgram === 'function' ? N.reflectProgram(program._name) >>> 0 : 0
+  }
+  // A WebGL error the JS side raises itself (a reflection query out of range): getError reports it first.
+  _error(e) { if (this._jsError === 0) this._jsError = e }
+  _drawIdLocOf(program) {
+    if (program._drawIdLoc === DRAW_ID_PENDING) { const r = this._progRec(program); program._drawIdLoc = r ? r.drawIdLoc : -1 }
+    return program._drawIdLoc
+  }
   getProgramParameter(program, pname) {
     this._ensureCurrent()
+    if (program && program._linked && program._name !== 0) {
+      if (pname === COMPLETION_STATUS_KHR) {
+        if (program._rec !== null) return true
+        if (program._ticket && typeof N.programReady === 'function') return N.programReady(program._ticket)
+      } else if (REC_PNAMES.has(pname)) {
+        const r = this._progRec(program)
+        switch (pname) {
+          case GL.LINK_STATUS: return r.linked
+          case GL.ACTIVE_ATTRIBUTES: return r.attribs.length
+          case GL.ACTIVE_UNIFORMS: return r.uniforms.length
+          case GL.ACTIVE_UNIFORM_BLOCKS: return r.blocks.length
+          case GL.TRANSFORM_FEEDBACK_VARYINGS: return r.varyings.length
+          case GL.TRANSFORM_FEEDBACK_BUFFER_MODE: return r.tfMode
+        }
+      }
+    }
     const v = N.getProgramParameter(program ? program._name : 0, pname)
     switch (pname) {
       case GL.DELETE_STATUS: case GL.LINK_STATUS: case GL.VALIDATE_STATUS: case COMPLETION_STATUS_KHR: return v !== 0
-      case GL.ACTIVE_ATTRIBUTES: return program && program._hiddenAttr >= 0 && v > 0 ? v - 1 : v
     }
     return v
   }
+  // The shader's compile status and log (one native call per compile, or none when a link's record brought them).
+  _shaderInfo(shader) {
+    let i = shader._info
+    if (i === null) {
+      const raw = typeof N.shaderInfo === 'function' ? N.shaderInfo(shader._name) : [N.getShaderParameter(shader._name, GL.COMPILE_STATUS), N.getShaderInfoLog(shader._name)]
+      i = shader._info = { name: shader._name, ok: !!raw[0], log: String(raw[1] ?? '') }
+    }
+    return i
+  }
   getShaderParameter(shader, pname) {
     this._ensureCurrent()
+    if (shader && shader._name !== 0) {
+      if (pname === GL.SHADER_TYPE && shader._type) return shader._type
+      if (shader._compiled) {
+        if (pname === GL.COMPILE_STATUS) return this._shaderInfo(shader).ok
+        // KHR_parallel_shader_compile: with the GL thread on a query never waits for more than its compile, so "done"
+        // is always a true answer; the status itself comes with the first COMPILE_STATUS / log query.
+        if (pname === COMPLETION_STATUS_KHR && (shader._info !== null || methods.queued)) return true
+      }
+    }
     const v = N.getShaderParameter(shader ? shader._name : 0, pname)
     switch (pname) {
       case GL.DELETE_STATUS: case GL.COMPILE_STATUS: case COMPLETION_STATUS_KHR: return v !== 0
@@ -600,24 +713,36 @@ export class WebGL2RenderingContext {
   }
   getActiveUniform(program, index) {
     this._ensureCurrent()
-    const r = N.getActiveUniform(program ? program._name : 0, index)
-    return r ? new WebGLActiveInfo(r.size, r.type, r.name) : null
+    const r = this._progRec(program)
+    if (r) { const u = r.uniforms[index >>> 0]; if (u === undefined) { this._error(GL.INVALID_VALUE); return null } return new WebGLActiveInfo(u.size, u.type, u.name) }
+    const n = N.getActiveUniform(program ? program._name : 0, index)
+    return n ? new WebGLActiveInfo(n.size, n.type, n.name) : null
   }
   getActiveAttrib(program, index) {
     this._ensureCurrent()
-    const h = program ? program._hiddenAttr : -1
-    const r = N.getActiveAttrib(program ? program._name : 0, h >= 0 && index >= h ? index + 1 : index)
-    return r ? new WebGLActiveInfo(r.size, r.type, r.name) : null
+    const r = this._progRec(program)
+    if (r) { const a = r.attribs[index >>> 0]; if (a === undefined) { this._error(GL.INVALID_VALUE); return null } return new WebGLActiveInfo(a.size, a.type, a.name) }
+    const n = N.getActiveAttrib(program ? program._name : 0, index)
+    return n ? new WebGLActiveInfo(n.size, n.type, n.name) : null
   }
   getAttribLocation(program, name) {
     this._ensureCurrent()
+    name = String(name)
     if (name === DRAW_ID_ATTRIB) return -1
+    const r = this._progRec(program)
+    if (r) {
+      if (!r.linked) { this._error(GL.INVALID_OPERATION); return -1 }
+      const a = r.attribByName.get(name)
+      return a === undefined ? -1 : a.loc
+    }
     return N.getAttribLocation(program ? program._name : 0, name)
   }
   getTransformFeedbackVarying(program, index) {
     this._ensureCurrent()
-    const r = N.getTransformFeedbackVarying(program ? program._name : 0, index)
-    return r ? new WebGLActiveInfo(r.size, r.type, r.name) : null
+    const r = this._progRec(program)
+    if (r) { const v = r.varyings[index >>> 0]; if (v === undefined) { this._error(GL.INVALID_VALUE); return null } return new WebGLActiveInfo(v.size, v.type, v.name) }
+    const n = N.getTransformFeedbackVarying(program ? program._name : 0, index)
+    return n ? new WebGLActiveInfo(n.size, n.type, n.name) : null
   }
   getAttachedShaders(program) {
     this._ensureCurrent()
@@ -627,8 +752,16 @@ export class WebGL2RenderingContext {
     for (let i = 0; i < names.length; i++) out.push(this._lookup('shader', names[i]))
     return out
   }
-  getShaderInfoLog(shader) { this._ensureCurrent(); return N.getShaderInfoLog(shader ? shader._name : 0) }
-  getProgramInfoLog(program) { this._ensureCurrent(); return N.getProgramInfoLog(program ? program._name : 0) }
+  getShaderInfoLog(shader) {
+    this._ensureCurrent()
+    if (shader && shader._name !== 0 && shader._compiled) return this._shaderInfo(shader).log
+    return N.getShaderInfoLog(shader ? shader._name : 0)
+  }
+  getProgramInfoLog(program) {
+    this._ensureCurrent()
+    const r = program && !program._validated ? this._progRec(program) : null
+    return r ? r.log : N.getProgramInfoLog(program ? program._name : 0)
+  }
   getShaderSource(shader) { return shader ? shader._source : null }
   // A program's uniform locations are read together on its first lookup after a link (one round trip to the GL
   // thread, not one per name: a page asks for every name in turn), then answered from here. A name GL doesn't list
@@ -636,17 +769,13 @@ export class WebGL2RenderingContext {
   getUniformLocation(program, name) {
     this._ensureCurrent()
     if (!program) return null
+    name = String(name)
+    const r = this._progRec(program)
     let loc
-    if (N.getUniformLocations) {
-      let locs = program._uniformLocs
-      if (!locs) {
-        locs = program._uniformLocs = new Map()
-        const flat = N.getUniformLocations(program._name)
-        for (let i = 0; i + 1 < flat.length; i += 2) locs.set(flat[i], flat[i + 1])
-      }
-      loc = locs.get(String(name))
-      if (loc === undefined) loc = -1
-    } else loc = N.getUniformLocation(program._name, String(name))
+    if (r) {  // the program's reflection record (reflection.js): no GL-thread round trip
+      if (!r.linked) { this._error(GL.INVALID_OPERATION); return null }
+      loc = name.startsWith('webgl_') ? -1 : uniformLocation(r, name)
+    } else loc = N.getUniformLocation(program._name, name)
     return loc < 0 ? null : new WebGLUniformLocation(loc, program)
   }
   getUniform(program, location) {
@@ -654,10 +783,70 @@ export class WebGL2RenderingContext {
     if (!program || !location) return null
     return N.getUniform(program._name, location._loc)
   }
-  getUniformIndices(program, names) { this._ensureCurrent(); return program ? N.getUniformIndices(program._name, Array.from(names, String)) : null }
-  getActiveUniforms(program, indices, pname) { this._ensureCurrent(); return program ? N.getActiveUniforms(program._name, Array.from(indices), pname) : null }
-  getActiveUniformBlockParameter(program, idx, pname) { this._ensureCurrent(); return program ? N.getActiveUniformBlockParameter(program._name, idx, pname) : null }
-  getActiveUniformBlockName(program, idx) { this._ensureCurrent(); return program ? N.getActiveUniformBlockName(program._name, idx) : null }
+  getUniformIndices(program, names) {
+    this._ensureCurrent()
+    if (!program) return null
+    const list = Array.from(names, String)
+    const r = this._progRec(program)
+    if (!r) return N.getUniformIndices(program._name, list)
+    const out = new Array(list.length)
+    for (let i = 0; i < list.length; i++) { const k = r.uniformIndexByName.get(list[i]); out[i] = k === undefined ? INVALID_INDEX : k }
+    return out
+  }
+  getActiveUniforms(program, indices, pname) {
+    this._ensureCurrent()
+    if (!program) return null
+    const idx = Array.from(indices, (x) => x >>> 0)
+    const r = this._progRec(program)
+    if (!r) return N.getActiveUniforms(program._name, idx, pname)
+    const field = UNIFORM_FIELD.get(pname)
+    if (field === undefined) { this._error(GL.INVALID_ENUM); return null }
+    for (let i = 0; i < idx.length; i++) if (idx[i] >= r.uniforms.length) { this._error(GL.INVALID_VALUE); return null }
+    return idx.map((i) => r.uniforms[i][field])
+  }
+  getUniformBlockIndex(program, name) {
+    this._ensureCurrent()
+    const r = this._progRec(program)
+    if (!r) return N.getUniformBlockIndex(program ? program._name : 0, String(name))
+    const i = r.blockByName.get(String(name))
+    return i === undefined ? INVALID_INDEX : i
+  }
+  getActiveUniformBlockParameter(program, idx, pname) {
+    this._ensureCurrent()
+    if (!program) return null
+    const r = this._progRec(program)
+    if (!r) return N.getActiveUniformBlockParameter(program._name, idx, pname)
+    const b = r.blocks[idx >>> 0]
+    if (b === undefined) { this._error(GL.INVALID_VALUE); return null }
+    switch (pname) {
+      case GL.UNIFORM_BLOCK_BINDING: return b.binding
+      case GL.UNIFORM_BLOCK_DATA_SIZE: return b.dataSize
+      case GL.UNIFORM_BLOCK_ACTIVE_UNIFORMS: return b.indices.length
+      case GL.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES: return new Uint32Array(b.indices)
+      case GL.UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: return b.refV
+      case GL.UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: return b.refF
+    }
+    this._error(GL.INVALID_ENUM); return null
+  }
+  getActiveUniformBlockName(program, idx) {
+    this._ensureCurrent()
+    if (!program) return null
+    const r = this._progRec(program)
+    if (!r) return N.getActiveUniformBlockName(program._name, idx)
+    const b = r.blocks[idx >>> 0]
+    if (b === undefined) { this._error(GL.INVALID_VALUE); return null }
+    return b.name
+  }
+  uniformBlockBinding(program, idx, binding) {
+    this._ensureCurrent()
+    idx >>>= 0; binding >>>= 0
+    N.uniformBlockBinding(program ? program._name : 0, idx, binding)
+    if (!program || !program._linked) return
+    const r = program._rec
+    if (r !== null) { if (idx < r.blocks.length) r.blocks[idx].binding = binding }
+    else (program._blockBind || (program._blockBind = [])).push([idx, binding])
+  }
+  validateProgram(program) { this._ensureCurrent(); if (program) program._validated = true; N.validateProgram(program ? program._name : 0) }
   transformFeedbackVaryings(program, varyings, mode) { this._ensureCurrent(); N.transformFeedbackVaryings(program ? program._name : 0, Array.from(varyings, String), mode) }
 
   // ---- shaders & programs: the source cache, gl_DrawID and the current program -----------------
@@ -693,15 +882,19 @@ export class WebGL2RenderingContext {
     if (program && shader) program._shaders.delete(shader)
     N.detachShader(program ? program._name : 0, shader ? shader._name : 0)
   }
+  compileShader(shader) {
+    this._ensureCurrent()
+    if (shader && shader._name !== 0) { shader._gen++; shader._compiled = true; shader._info = null }
+    N.compileShader(shader ? shader._name : 0)
+  }
   linkProgram(program) {
     this._ensureCurrent()
     if (!program) return
     let uniform = false, attr = false
     for (const s of program._shaders) if (s._usesDrawId) { if (s._drawIdAttr) attr = true; else uniform = true }
     if (attr) N.bindAttribLocation(program._name, this._mdi.attrib, DRAW_ID_ATTRIB)
-    program._uniformLocs = null  // read again on the next lookup: a link assigns new locations
-    N.linkProgram(program._name)
-    if (attr && !N.getProgramParameter(program._name, GL.LINK_STATUS)) {
+    this._link(program)
+    if (attr && !this._progRec(program).linked) {
       // The hidden attribute costs the program a location: one that needs every location the GPU has (uikit's
       // instanced panel takes 16, all an NVIDIA, llvmpipe or zink context offers; Adreno has 32) cannot link
       // with it, where a browser links it. Its vertex shaders go back to the uniform gl_DrawID (the per-draw
@@ -709,18 +902,21 @@ export class WebGL2RenderingContext {
       for (const s of program._shaders) if (s._drawIdAttr) {
         const r = rewriteDrawId(std140Blocks(s._source), 'uniform')
         s._translated = r.source; s._usesDrawId = r.usesDrawId; s._drawIdAttr = false
-        N.shaderSource(s._name, r.source); N.compileShader(s._name)
+        N.shaderSource(s._name, r.source); this.compileShader(s)
       }
       attr = false; uniform = true
-      N.linkProgram(program._name)
+      this._link(program)
     }
-    program._drawIdLoc = attr ? DRAW_ID_LOC_ATTRIB : uniform ? N.getUniformLocation(program._name, DRAW_ID_UNIFORM) : -1
-    program._hiddenAttr = -1
-    if (attr) {
-      // Hide the attribute from getActiveAttrib / ACTIVE_ATTRIBUTES (link time only, never per frame).
-      const n = N.getProgramParameter(program._name, GL.ACTIVE_ATTRIBUTES) | 0
-      for (let i = 0; i < n; i++) { const r = N.getActiveAttrib(program._name, i); if (r && r.name === DRAW_ID_ATTRIB) { program._hiddenAttr = i; break } }
-    }
+    // The draw-id attribute is hidden from the page by the record (reflection.js); the uniform's location is read
+    // from it when a multi-draw first needs it.
+    program._drawIdLoc = attr ? DRAW_ID_LOC_ATTRIB : uniform ? DRAW_ID_PENDING : -1
+  }
+  deleteProgram(program) {
+    this._ensureCurrent()
+    if (!program || program._name === 0) return
+    if (program._ticket && typeof N.reflectDrop === 'function') N.reflectDrop(program._name)  // a record nobody read
+    N.deleteProgram(program._name)
+    this._release('program', program)
   }
   useProgram(program) {
     this._ensureCurrent()

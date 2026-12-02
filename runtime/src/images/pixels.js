@@ -309,20 +309,22 @@ export function domError(g, name, message) {
   const e = new Error(message); e.name = name; return e
 }
 
-// Promise of { width, height, rgba: Uint8Array, premultiplied: false } for PNG/JPEG bytes,
-// through __native.img.decode (off-thread in the host; a test's fake may answer inline).
-export function decodeBytes(g, bytes) {
+// Promise of { width, height, rgba: Uint8Array, premultiplied, formatted } for PNG/JPEG/WebP/GIF/BMP bytes, through
+// __native.img.decode (on the host's image pool, EXIF orientation applied; a test's fake may answer inline).
+// `options` (createImageBitmap's, image_bitmap.js) are applied by the host on its thread when it can: `formatted`
+// says so (a fake that ignores them leaves it false, and the caller formats the pixels itself).
+export function decodeBytes(g, bytes, options) {
   return new Promise((resolve, reject) => {
     const img = g.__native && g.__native.img
     if (!img || typeof img.decode !== 'function') return reject(domError(g, 'InvalidStateError', 'image decoding is unavailable (__native.img.decode missing)'))
     let done = false
     try {
-      img.decode(bytes, (w, h, rgba, err) => {
+      img.decode(bytes, (w, h, rgba, err, flags) => {
         if (done) return
         done = true
         if (!rgba || !(w > 0) || !(h > 0)) return reject(domError(g, 'InvalidStateError', 'The source image could not be decoded' + (err ? ': ' + err : '')))
-        resolve({ width: w, height: h, rgba: rgba instanceof Uint8Array ? rgba : new Uint8Array(rgba), premultiplied: false })
-      })
+        resolve({ width: w, height: h, rgba: rgba instanceof Uint8Array ? rgba : new Uint8Array(rgba), premultiplied: !!(flags & 1), formatted: !!(options && flags & 2) })
+      }, options)
     } catch (e) { if (!done) { done = true; reject(e) } }
   })
 }

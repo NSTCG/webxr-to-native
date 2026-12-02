@@ -1,0 +1,7 @@
+{
+  "app": { "name": "hello-images", "package": "gg.dmnshd.webxrhost.helloimages" },
+  "mode": "js",
+  "web": { "origin": "https://app.local", "query": "" },
+  "xr": { "autoEnter": false },
+  "debug": { "inspector": true, "port": 9236 }
+}

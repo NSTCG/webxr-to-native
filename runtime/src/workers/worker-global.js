@@ -18,6 +18,9 @@ const g = globalThis; const n = g.__native
 g.__native = { loop: { now: n.now, setTimer: n.setTimer, clearTimer: n.clearTimer, postTask: (cb) => n.setTimer(0, false, cb), onFrame() {}, exit: n.close }, assets: { read: n.assetRead, readText: (p) => { const b = n.assetRead(p); return b == null ? null : new TextDecoder().decode(new Uint8Array(b)) }, exists: (p) => n.assetRead(p) != null, mime: n.assetMime }, net: { fetch: n.fetch }, store: null, storage: n.storage, clone: n.clone ?? ((v) => v), log: n.log, config: { web: { origin: n.origin, remote: n.remote ?? [] } }, info: { userAgent: n.userAgent }, worker: n.worker, blobHooks: n.blobHooks, _raw: n }
 Object.assign(g, ev)
 g.self = g; g.window = undefined
+// SharedArrayBuffer, shared WebAssembly.Memory and WebAssembly.Module cross to and from the page (host/js/worker.cpp)
+// crossOriginIsolated as the page has it: host.json web.crossOriginIsolated, what a site's COOP/COEP headers would say.
+g.isSecureContext = true; g.crossOriginIsolated = n.crossOriginIsolated === true
 g.location = { href: n.url, origin: n.origin, protocol: n.origin.split(':')[0] + ':', host: n.origin.replace(/^https?:\/\//, ''), hostname: n.origin.replace(/^https?:\/\//, '').split(':')[0], pathname: '/', search: '', hash: '', toString: () => n.url }
 g.__hostBaseURL = /^(blob|data):/.test(n.url) ? n.origin + '/' : n.url
 g.navigator = { userAgent: n.userAgent, hardwareConcurrency: 4, language: 'en-US', languages: ['en-US'], onLine: true, platform: 'Linux aarch64' }
@@ -59,7 +62,8 @@ function hostMessage(msg) {
   const e = new ev.MessageEvent('message', { data: msg.data, ports: portsFor(msg.ports) }); target.dispatchEvent(e); if (typeof g.onmessage === 'function') g.onmessage(e)
 }
 n.onMessage(hostMessage)
-g.onmessage = null; g.onerror = null
+g.onmessage = null; g.onerror = null; g.onunhandledrejection = null; g.onrejectionhandled = null
+n.onRejection?.(ev.rejectionHook((e) => { e.target = g; target.dispatchEvent(e); const h = g['on' + e.type]; if (typeof h === 'function') { try { h.call(g, e) } catch (err) { n.log(3, `Uncaught (in on${e.type}) ${err?.stack ?? err}`) } } }))
 g.WorkerGlobalScope = Object; g.DedicatedWorkerGlobalScope = Object
 // Workers of this worker's own (host/js/worker.cpp runs them beside it; they end when it does): the page's Worker class.
 installWorkers(g, { ports: P, baseURL: () => g.__hostBaseURL })

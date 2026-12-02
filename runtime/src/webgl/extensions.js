@@ -3,6 +3,7 @@
 // GLES 3.2) and a FACTORY building the extension object once. An absent GL
 // extension answers null, so three probes and adapts exactly as in a browser.
 import { EXT } from './constants.gen.js'
+import { N as NH } from './methods.gen.js'   // the holder chain (state cache, GL-thread encoders), not the raw native
 
 function withConsts(obj, consts) { if (consts) Object.assign(obj, consts); return obj }
 
@@ -57,7 +58,7 @@ export function buildExtensionTable(ctx) {
     // uniform (location >= 0) or the attribute (-2) set per draw. Lists go to the loop as Int32Arrays.
     const i32 = (l) => Array.isArray(l) ? new Int32Array(l) : l
     const md = ctx._mdi
-    const loc = () => ctx._currentProgram ? ctx._currentProgram._drawIdLoc : -1
+    const loc = () => ctx._currentProgram ? ctx._drawIdLocOf(ctx._currentProgram) : -1
     return {
       multiDrawArraysWEBGL(mode, firsts, firstsOffset, counts, countsOffset, drawcount) {
         const l = loc()
@@ -135,13 +136,14 @@ export function buildExtensionTable(ctx) {
   add('OCULUS_multiview', multiviewGate, multiviewMake)
 
   add('OES_draw_buffers_indexed', () => (has('GL_OES_draw_buffers_indexed') || es32) && typeof N.enableiOES === 'function', () => ({
-    enableiOES(target, index) { N.enableiOES(target, index) },
-    disableiOES(target, index) { N.disableiOES(target, index) },
-    blendEquationiOES(buf, mode) { N.blendEquationiOES(buf, mode) },
-    blendEquationSeparateiOES(buf, modeRGB, modeAlpha) { N.blendEquationSeparateiOES(buf, modeRGB, modeAlpha) },
-    blendFunciOES(buf, src, dst) { N.blendFunciOES(buf, src, dst) },
-    blendFuncSeparateiOES(buf, srcRGB, dstRGB, srcAlpha, dstAlpha) { N.blendFuncSeparateiOES(buf, srcRGB, dstRGB, srcAlpha, dstAlpha) },
-    colorMaskiOES(buf, r, g, b, a) { N.colorMaskiOES(buf, r, g, b, a) },
+    // through the holder: these change per-buffer state the redundant-state cache must forget (state-cache.js)
+    enableiOES(target, index) { NH.enableiOES(target >>> 0, index >>> 0) },
+    disableiOES(target, index) { NH.disableiOES(target >>> 0, index >>> 0) },
+    blendEquationiOES(buf, mode) { NH.blendEquationiOES(buf >>> 0, mode >>> 0) },
+    blendEquationSeparateiOES(buf, modeRGB, modeAlpha) { NH.blendEquationSeparateiOES(buf >>> 0, modeRGB >>> 0, modeAlpha >>> 0) },
+    blendFunciOES(buf, src, dst) { NH.blendFunciOES(buf >>> 0, src >>> 0, dst >>> 0) },
+    blendFuncSeparateiOES(buf, srcRGB, dstRGB, srcAlpha, dstAlpha) { NH.blendFuncSeparateiOES(buf >>> 0, srcRGB >>> 0, dstRGB >>> 0, srcAlpha >>> 0, dstAlpha >>> 0) },
+    colorMaskiOES(buf, r, g, b, a) { NH.colorMaskiOES(buf >>> 0, !!r, !!g, !!b, !!a) },
   }))
   return T
 }

@@ -15,9 +15,11 @@
 #include <GLES3/gl32.h>
 #include <GLES2/gl2ext.h>
 
-// V8 fast API calls (webgl_table.py): the generated CFunction twins take v8::FastApiTypedArray, which V8 13
-// removed. On a newer V8 (the experimental Mac host) only the slow callbacks are installed.
-#if V8_MAJOR_VERSION < 13
+// V8 fast API calls (webgl_table.py emit_fast): the generated CFunction twins take typed arrays as
+// v8::Local<v8::Value> and read them with ArrayBufferView::GetContents, and report errors by throwing through
+// FastApiCallbackOptions::isolate (no fallback to the slow callback): the API of V8 14 and later (Android 14.9,
+// the window hosts' 15.6). V8 13.0 (the Windows host) has no GetContents: only the slow callbacks there.
+#if V8_MAJOR_VERSION >= 14
 #define HOST_FAST_API 1
 #define HOST_FAST(cf) (&cf)
 #else
@@ -225,18 +227,25 @@ inline bool wholeElements(const View& v, size_t bytesPer) {
   if (v.len == 0 || v.len % bytesPer) { synthError(GL_INVALID_VALUE); return false; }
   return true;
 }
-// Fast-API twin of argTyped + window + wholeElements: element span [off, off+len) (len 0 = rest), a
-// non-empty multiple of `per`. false = let the slow callback handle it (and raise the error).
 #if HOST_FAST_API
-template <typename T>
-inline bool fastSpan(const v8::FastApiTypedArray<T>& d, uint32_t off, uint32_t len, size_t per, T*& e, size_t& n) {
-  size_t total = d.length();
-  if (off > total) return false;
-  size_t avail = total - off;
-  n = len ? len : avail;
-  if (n == 0 || n > avail || n % per) return false;
-  T* base; if (!d.getStorageIfAligned(&base)) return false;
-  e = base + off; return true;
+// The typed-array argument of a fast call (argTyped's twin): its bytes, in place for an off-heap store, copied into
+// `storage` for a small on-heap array (V8 keeps typed arrays up to 64 bytes on its heap; GetContents copies those).
+// A bigger on-heap one cannot exist, but if one did it is moved off-heap first (Buffer()) rather than overflowing.
+// The wrong kind throws the slow path's TypeError (V8 14 fast calls may throw; no allocation otherwise).
+constexpr size_t kFastInline = 128;
+inline bool fastTyped(v8::FastApiCallbackOptions& o, v8::Local<v8::Value> v, TA kind, uint8_t* storage, View& out) {
+  const bool ok = kind == TA::Float32Array ? v->IsFloat32Array() : kind == TA::Int32Array ? v->IsInt32Array() : v->IsUint32Array();
+  if (!ok) {
+    v8::HandleScope hs(o.isolate);
+    typeError(o.isolate, kind == TA::Float32Array ? "WebGL: expected a Float32Array" : kind == TA::Int32Array ? "WebGL: expected an Int32Array" : "WebGL: expected a Uint32Array");
+    return false;
+  }
+  v8::Local<v8::ArrayBufferView> view = v.As<v8::ArrayBufferView>();
+  out = View(); out.isNull = false; out.elem = 4;
+  if (!view->HasBuffer() && view->ByteLength() > kFastInline) { v8::HandleScope hs(o.isolate); (void)view->Buffer(); }
+  auto c = view->GetContents({storage, kFastInline});   // v8::MemorySpan (14.9) or std::span (15.6): both have data()/size()
+  out.len = c.size(); out.data = out.len ? c.data() : nullptr;   // detached / out of bounds: zero bytes
+  return true;
 }
 #endif
 
@@ -327,6 +336,14 @@ int generatedFunctionCount();
 // The GL thread's decoder for the generated commands (gl_queue.h): runs one, returns its length in words.
 uint32_t execQueued(const uint32_t* cmd);
 int generatedFastCount();  // entry points with a V8 fast-API C function
+// Driver workarounds the generated calls go through (webgl_table.py: blitFramebuffer's call, AFTER), on the thread
+// that owns the context. Both act on Adreno only (g_adreno: GL_RENDERER says so); elsewhere they are the plain call.
+extern bool g_adreno;
+void blitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter);
+void reattachRenderbuffer();
+// Counters the runtime writes into __native.gl.counters (a Uint32Array over this array; runtime/src/webgl/state-cache.js):
+// [0] GL calls the redundant-state cache skipped. Read on the host thread for the stats line.
+extern uint32_t g_jsCounters[4];
 
 }  // namespace wgl
 // A transform feedback draw with RASTERIZER_DISCARD runs against the default framebuffer instead of the bound one, the

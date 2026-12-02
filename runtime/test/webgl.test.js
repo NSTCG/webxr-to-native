@@ -49,6 +49,8 @@ test('objects wrap GL names; identity, null → 0 and deletion', () => {
   ctx.bindBuffer(ctx.ARRAY_BUFFER, null)
   assert.deepEqual(last(gl, 'bindBuffer'), ['bindBuffer', GL.ARRAY_BUFFER, 0])
   gl.getParameter = (p) => (p === GL.ARRAY_BUFFER_BINDING ? 1 : 0)
+  assert.equal(ctx.getParameter(ctx.ARRAY_BUFFER_BINDING), null, 'a binding the state cache knows (0) is answered from it')
+  ctx.bindBuffer(ctx.ARRAY_BUFFER, b)
   assert.equal(ctx.getParameter(ctx.ARRAY_BUFFER_BINDING), b, 'the binding query hands back the same wrapper')
   assert.equal(ctx.getParameter(ctx.TEXTURE_BINDING_2D), null, 'name 0 is null')
   gl.getParameter = (p) => (p === GL.CURRENT_PROGRAM ? 77 : 0)
@@ -205,7 +207,8 @@ test('a bare driver: multiview gone, msaa-multiview gone, draw-buffers-indexed o
 })
 
 test('shaderSource rewrites gl_DrawID into a uniform, keeps the original for getShaderSource, links the location, and multi-draw carries it', () => {
-  const { gl, ctx } = host({ answers: { uniformLocations: { webgl_gl_DrawID: 12 } } })
+  const { gl, ctx } = host({ answers: { uniformLocations: { webgl_gl_DrawID: 12 }, programParams: { [GL.LINK_STATUS]: 1, [GL.ACTIVE_UNIFORMS]: 1 } } })
+  gl.getActiveUniform = (p, i) => { gl.calls.push(['getActiveUniform', p, i]); return i === 0 ? { size: 1, type: GL.INT, name: 'webgl_gl_DrawID' } : null }
   const vs = ctx.createShader(ctx.VERTEX_SHADER), fs = ctx.createShader(ctx.FRAGMENT_SHADER)
   const src = '#version 300 es\n#extension GL_ANGLE_multi_draw : require\n#define X 1\nprecision highp float;\nin vec3 position;\nuniform mat4 m[32];\nvoid main() { gl_Position = m[gl_DrawID] * vec4(position, 1.0); int gl_DrawIDx = 0; }\n'
   ctx.shaderSource(vs, src)
@@ -228,8 +231,9 @@ test('shaderSource rewrites gl_DrawID into a uniform, keeps the original for get
   const p = ctx.createProgram()
   ctx.attachShader(p, vs); ctx.attachShader(p, fs)
   ctx.linkProgram(p)
+  assert.equal(count(gl, 'getUniformLocation'), 0, 'nothing asked at link: the location comes with the record')
+  assert.equal(ctx._drawIdLocOf(p), 12)
   assert.deepEqual(last(gl, 'getUniformLocation'), ['getUniformLocation', p._name, 'webgl_gl_DrawID'])
-  assert.equal(p._drawIdLoc, 12)
   ctx.useProgram(p)
   const md = ctx.getExtension('WEBGL_multi_draw')
   const firsts = new Int32Array([0, 10, 20]), counts = new Int32Array([3, 0, 6])
@@ -329,24 +333,6 @@ test('__hostWrapTexture hands WebXR a real WebGLTexture for a swapchain name', (
   assert.equal(ctx.getParameter(ctx.TEXTURE_BINDING_2D_ARRAY), t)
 })
 
-test('uniform locations are read once per link when the host batches them', () => {
-  const { g, gl, ctx } = host({ batchUniforms: true, answers: { uniformLocations: { uColor: 3, 'uBones[0]': 5, uBones: 5, 'uBones[1]': 6, uBlockMember: -1 } } })
-  const prog = ctx.createProgram()
-  ctx.linkProgram(prog)
-  const a = ctx.getUniformLocation(prog, 'uColor')
-  assert.ok(a instanceof g.WebGLUniformLocation); assert.equal(a._loc, 3)
-  assert.equal(ctx.getUniformLocation(prog, 'uBones')._loc, 5)
-  assert.equal(ctx.getUniformLocation(prog, 'uBones[1]')._loc, 6)
-  assert.equal(ctx.getUniformLocation(prog, 'missing'), null, 'a name GL does not list is null')
-  assert.equal(ctx.getUniformLocation(prog, 'uBlockMember'), null, 'a block member has no location')
-  assert.equal(count(gl, 'getUniformLocations'), 1, 'one batch read for every name')
-  assert.equal(count(gl, 'getUniformLocation'), 0, 'no per-name round trips')
-  ctx.linkProgram(prog)
-  ctx.getUniformLocation(prog, 'uColor')
-  assert.equal(count(gl, 'getUniformLocations'), 2, 'a new link reads them again')
-  assert.equal(ctx.getUniformLocation(null, 'uColor'), null)
-})
-
 test('object names come from a per-context pool, one round trip per batch', () => {
   const { g, gl, ctx } = host({ namePools: true })
   const buffers = Array.from({ length: 70 }, () => ctx.createBuffer())
@@ -400,6 +386,7 @@ test('a second canvas gets a SECONDARY context: its own FBO as the default frame
   assert.ok(gl.calls.some(c => c[0] === 'isEnabled'), 'the primary state was snapshotted')
   const fboName = sec._fbo._name
   assert.ok(gl.calls.some(c => c[0] === 'framebufferTexture2D' && c[4] === sec._fboTex._name), 'colour attachment on the drawing-buffer texture')
+  sec.bindFramebuffer(sec.FRAMEBUFFER, sec.createFramebuffer())
   gl.calls.length = 0
   sec.bindFramebuffer(sec.FRAMEBUFFER, null)
   assert.deepEqual(gl.calls.at(-1), ['bindFramebuffer', sec.FRAMEBUFFER, fboName], 'null binds the secondary drawing buffer, not FBO 0')
@@ -471,7 +458,9 @@ test('deleting the opaque texture leaves the swapchain image alone', () => {
 test('call path: WebIDL-converted full-arity scalars, typed arrays by identity, a constant native holder', async () => {
   const { gl, ctx } = host({ answers: { uniformLocations: { u: 5 } } })
   const { N } = await import('../src/webgl/methods.gen.js')
-  assert.equal(Object.getPrototypeOf(N), gl, 'N is a fixed holder whose prototype is the native object (TurboFan folds N.x)')
+  const { CACHED, NX } = await import('../src/webgl/state-cache.js')
+  assert.equal(Object.getPrototypeOf(N), CACHED, 'N is a fixed holder (TurboFan folds N.x) in front of the state cache')
+  assert.equal(Object.getPrototypeOf(CACHED), NX); assert.equal(Object.getPrototypeOf(NX), gl, '... whose next holder is the native object')
   ctx.drawElements(4, '6', 0x1403, undefined)
   const d = last(gl, 'drawElements')
   assert.deepEqual(d.slice(0, 4), ['drawElements', 4, 6, 0x1403]); assert.ok(Number.isNaN(d[4]), 'an absent GLintptr goes down as a number (NaN → 0 natively), never undefined')
@@ -678,7 +667,7 @@ test('gl.antialias: a 4x multisampled drawing buffer resolved into the window; o
   const ms = gl.calls.filter(c => c[0] === 'renderbufferStorageMultisample')
   assert.deepEqual(ms.map(c => [c[2], c[3], c[4], c[5]]), [[4, GL.RGBA8, 640, 360], [4, GL.DEPTH24_STENCIL8, 640, 360]], 'colour + depth/stencil, 4 samples (MAX_SAMPLES 8), the canvas size')
   const msaaFbo = ctx._fbo._name, resolveFbo = ctx._resolveFbo._name
-  ctx.bindFramebuffer(GL.FRAMEBUFFER, null)
+  ctx.bindFramebuffer(GL.FRAMEBUFFER, ctx.createFramebuffer()); ctx.bindFramebuffer(GL.FRAMEBUFFER, null)
   assert.deepEqual(gl.calls.at(-1), ['bindFramebuffer', GL.FRAMEBUFFER, msaaFbo], "the page's default framebuffer is the multisampled one")
   draw(); gl.calls.length = 0; ctx.__hostFlatPresent([1280, 720])
   const blits = gl.calls.filter(c => c[0] === 'blitFramebuffer')
@@ -689,8 +678,8 @@ test('gl.antialias: a 4x multisampled drawing buffer resolved into the window; o
   ctx.__hostBeginFlatFrame(); gl.calls.length = 0; ctx.__hostFlatPresent([1280, 720])
   assert.equal(gl.calls.filter(c => c[0] === 'blitFramebuffer').length, 1)
   // readPixels on the default framebuffer reads the resolve
+  ctx.bindFramebuffer(GL.READ_FRAMEBUFFER, null)   // the page reads its default framebuffer (the state cache knows the binding)
   gl.calls.length = 0
-  const answers = { [GL.READ_FRAMEBUFFER_BINDING]: msaaFbo }; const gp = gl.getParameter; gl.getParameter = (p) => p in answers ? answers[p] : gp(p)
   ctx.readPixels(0, 0, 1, 1, GL.RGBA, GL.UNSIGNED_BYTE, new Uint8Array(4))
   const i = gl.calls.findIndex(c => c[0] === 'readPixels')
   assert.deepEqual(gl.calls.slice(0, i).filter(c => c[0] === 'bindFramebuffer').at(-1), ['bindFramebuffer', GL.READ_FRAMEBUFFER, resolveFbo])
