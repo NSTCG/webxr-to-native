@@ -253,7 +253,12 @@ if (release) {
     // never as arguments: an argument shows in `ps` and in the error execFileSync throws when signing fails.
     const pass = env.KEYSTORE_PASS ?? env.KEYSTORE_PASSWORD ?? env.BUBBLEWRAP_KEYSTORE_PASSWORD; const alias = env.KEYSTORE_ALIAS ?? 'android'
     const signEnv = { ...env, WXH_KS_PASS: pass ?? '', WXH_KEY_PASS: env.KEY_PASS ?? env.BUBBLEWRAP_KEY_PASSWORD ?? pass ?? '' }
-    execFileSync(join(bt, 'apksigner'), ['sign', '--ks', ks, '--ks-key-alias', alias, ...(pass ? ['--ks-pass', 'env:WXH_KS_PASS', '--key-pass', 'env:WXH_KEY_PASS'] : []), '--out', signed, aligned], { stdio: 'inherit', env: signEnv })
+    const signArgs = ['sign', '--ks', ks, '--ks-key-alias', alias, ...(pass ? ['--ks-pass', 'env:WXH_KS_PASS', '--key-pass', 'env:WXH_KEY_PASS'] : []), '--out', signed, aligned]
+    // apksigner is a .bat on Windows, which execFile cannot start: run its jar through java instead.
+    if (process.platform === 'win32') {
+      const javaHome = [env.JAVA_HOME, process.env.JAVA_HOME].find(h => h && existsSync(join(h, 'bin', 'java.exe')))
+      execFileSync(javaHome ? join(javaHome, 'bin', 'java.exe') : 'java', ['-jar', join(bt, 'lib', 'apksigner.jar'), ...signArgs], { stdio: 'inherit', env: signEnv })
+    } else execFileSync(join(bt, 'apksigner'), signArgs, { stdio: 'inherit', env: signEnv })
     apk = signed
   }
 }
