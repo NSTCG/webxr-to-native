@@ -67,6 +67,63 @@ void xrImageAcquired(GLuint image) {
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
 }
 PixelStore g_pixelStore;
+bool g_adreno = false;
+
+// ---- Adreno workarounds (from @iwer/native's web/webgl/, MIT, Meta; our code) -------------------------------
+// The attachment type of `attachment` in the framebuffer bound to `target` (GL_NONE: no image). Querying a colour
+// attachment, DEPTH or STENCIL never raises a GL error, so none leaks into the page's getError.
+static GLint attachmentType(GLenum target, GLenum attachment) {
+  GLint t = GL_NONE; glGetFramebufferAttachmentParameteriv(target, attachment, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &t); return t;
+}
+// blitFramebuffer: Adreno's glBlitFramebuffer crashes when an enabled draw buffer of the draw framebuffer has no
+// image (@iwer/native web/webgl/framebuffers.ts blitFramebuffer; the Khronos CTS
+// conformance2/rendering/blitframebuffer-... read-draw-when-missing-image). WebGL 2 makes colour to or from a buffer
+// without an image a no-op, so such draw buffers are set to NONE around the blit (and put back), and a colour blit
+// with nothing to read from or nothing to write to is dropped. Costs a handful of glGets on the GL thread per blit.
+void blitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter) {
+  if (g_adreno && (mask & GL_COLOR_BUFFER_BIT)) {
+    GLint draw = 0, read = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    if (read != 0) { GLint rb = GL_NONE; glGetIntegerv(GL_READ_BUFFER, &rb); if (rb == GL_NONE || attachmentType(GL_READ_FRAMEBUFFER, (GLenum)rb) == GL_NONE) mask &= ~GL_COLOR_BUFFER_BIT; }
+    if ((mask & GL_COLOR_BUFFER_BIT) && draw != 0) {
+      GLint n = 0; glGetIntegerv(GL_MAX_DRAW_BUFFERS, &n); if (n > 16) n = 16;
+      GLenum bufs[16], kept[16]; bool holes = false, any = false;
+      for (GLint i = 0; i < n; ++i) {
+        GLint b = GL_NONE; glGetIntegerv(GL_DRAW_BUFFER0 + i, &b); bufs[i] = (GLenum)b; kept[i] = (GLenum)b;
+        if (b != GL_NONE) { if (attachmentType(GL_DRAW_FRAMEBUFFER, (GLenum)b) == GL_NONE) { holes = true; kept[i] = GL_NONE; } else any = true; }
+      }
+      if (holes && !any) mask &= ~GL_COLOR_BUFFER_BIT;
+      else if (holes) {
+        glDrawBuffers(n, kept);
+        glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+        glDrawBuffers(n, bufs);
+        return;
+      }
+    }
+    if (!mask) return;
+  }
+  glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+}
+// After renderbufferStorage[Multisample][EXT]: Qualcomm drivers keep using a renderbuffer's old storage in a
+// framebuffer it was attached to before the reallocation (crbug.com/696126; @iwer/native web/webgl/framebuffers.ts
+// renderbufferStorage; CTS multisampled-renderbuffer-initialization). It is attached again wherever the bound draw
+// and read framebuffers hold it. (Framebuffers bound elsewhere keep the stale storage, as in Chrome's workaround.)
+void reattachRenderbuffer() {
+  if (!g_adreno) return;
+  GLint rb = 0; glGetIntegerv(GL_RENDERBUFFER_BINDING, &rb); if (!rb) return;
+  GLint draw = 0, read = 0, maxColor = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+  glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &maxColor); if (maxColor > 16) maxColor = 16;
+  const GLenum targets[2] = {GL_DRAW_FRAMEBUFFER, GL_READ_FRAMEBUFFER}; const GLint fbos[2] = {draw, read};
+  for (int t = 0; t < 2; ++t) {
+    if (fbos[t] == 0 || (t == 1 && read == draw)) continue;
+    auto again = [&](GLenum att) {
+      if (attachmentType(targets[t], att) != GL_RENDERBUFFER) return;
+      GLint name = 0; glGetFramebufferAttachmentParameteriv(targets[t], att, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+      if (name == rb) glFramebufferRenderbuffer(targets[t], att, GL_RENDERBUFFER, (GLuint)rb);
+    };
+    for (GLint i = 0; i < maxColor; ++i) again(GL_COLOR_ATTACHMENT0 + i);
+    again(GL_DEPTH_ATTACHMENT); again(GL_STENCIL_ATTACHMENT);
+  }
+}
 
 ExtFns ext;
 GLenum g_synthError = GL_NO_ERROR;
@@ -1242,6 +1299,7 @@ void installWebGL(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Host
   v8::Local<v8::Object> gl = bind::obj(ctx, native, "gl");
   const char* exts = (const char*)glGetString(GL_EXTENSIONS);
   g_glExtensions = exts ? exts : "";
+  { const char* r = (const char*)glGetString(GL_RENDERER); wgl::g_adreno = r && strstr(r, "Adreno") != nullptr; }
   if (g_glExtensions.empty()) HOST_LOGW("installWebGL: no GL extension string (is the EGL context current?)");
   loadExtensions();
   initMultiDraw(svc.config);

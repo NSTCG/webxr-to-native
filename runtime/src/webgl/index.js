@@ -63,6 +63,9 @@ export function install(g) {
       context = new WebGL2RenderingContext(gl, canvas || null, attrs || {}, log, type)
       context._units = unitCount(gl); context._ubos = uboCount(gl)
       context._antialiasCfg = native.config?.gl?.antialias === true  // multisampled drawing buffer when the page asks (context.js)
+      // Adreno starts SAMPLE_COVERAGE_VALUE off GLES's default 1.0 (a coverage-enabled draw drew nothing until the page
+      // called sampleCoverage; @iwer/native web/webgl/core.ts, CTS multisample-with-full-sample-counts): set the default.
+      context.sampleCoverage(1, false)
       current = context
       return context
     }

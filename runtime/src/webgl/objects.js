@@ -32,7 +32,9 @@ export class WebGLVertexArrayObject extends WebGLObject {
   constructor(name) { super(name); this._divMask = 0; this._mdReady = false }
 }
 export class WebGLSampler extends WebGLObject {}
-export class WebGLQuery extends WebGLObject {}
+export class WebGLQuery extends WebGLObject {
+  constructor(name) { super(name); this._activeTarget = 0 }   // the target it is active on (0: none)
+}
 export class WebGLTransformFeedback extends WebGLObject {}
 // A sync's _name is the native handle into the GLsync table (GLsync is a pointer).
 export class WebGLSync extends WebGLObject {}

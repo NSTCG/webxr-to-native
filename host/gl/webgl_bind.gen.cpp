@@ -834,12 +834,12 @@ static void f_renderbufferStorage(const Args& a) {
   GLint p2; if (!wgl::argI32(a, 2, p2)) return;
   GLint p3; if (!wgl::argI32(a, 3, p3)) return;
   if (glq::active() && !glq::onGLThread()) { glq::put(110u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3); return; }
-  glRenderbufferStorage(p0, p1, p2, p3);
+  glRenderbufferStorage(p0, p1, p2, p3); wgl::reattachRenderbuffer();
 }
 #if HOST_FAST_API
 static void ff_renderbufferStorage(v8::Local<v8::Object>, uint32_t p0, uint32_t p1, int32_t p2, int32_t p3) {
   if (glq::active() && !glq::onGLThread()) { glq::put(110u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3); return; }
-  glRenderbufferStorage(p0, p1, p2, p3);
+  glRenderbufferStorage(p0, p1, p2, p3); wgl::reattachRenderbuffer();
 }
 static const v8::CFunction cf_renderbufferStorage = v8::CFunction::Make(ff_renderbufferStorage);
 #endif
@@ -1633,13 +1633,13 @@ static void f_blitFramebuffer(const Args& a) {
   GLenum p9; if (!wgl::argU32(a, 9, p9)) return;
   if (glq::active() && !glq::onGLThread()) { glq::put(153u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4, (uint32_t)p5, (uint32_t)p6, (uint32_t)p7, (uint32_t)p8, (uint32_t)p9); return; }
   ++wgl::drawCalls;
-  glBlitFramebuffer(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9);
+  wgl::blitFramebuffer(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9);
 }
 #if HOST_FAST_API
 static void ff_blitFramebuffer(v8::Local<v8::Object>, int32_t p0, int32_t p1, int32_t p2, int32_t p3, int32_t p4, int32_t p5, int32_t p6, int32_t p7, uint32_t p8, uint32_t p9) {
   if (glq::active() && !glq::onGLThread()) { glq::put(153u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4, (uint32_t)p5, (uint32_t)p6, (uint32_t)p7, (uint32_t)p8, (uint32_t)p9); return; }
   ++wgl::drawCalls;
-  glBlitFramebuffer(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9);
+  wgl::blitFramebuffer(p0, p1, p2, p3, p4, p5, p6, p7, p8, p9);
 }
 static const v8::CFunction cf_blitFramebuffer = v8::CFunction::Make(ff_blitFramebuffer);
 #endif
@@ -1681,12 +1681,12 @@ static void f_renderbufferStorageMultisample(const Args& a) {
   GLint p3; if (!wgl::argI32(a, 3, p3)) return;
   GLint p4; if (!wgl::argI32(a, 4, p4)) return;
   if (glq::active() && !glq::onGLThread()) { glq::put(156u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
-  glRenderbufferStorageMultisample(p0, p1, p2, p3, p4);
+  glRenderbufferStorageMultisample(p0, p1, p2, p3, p4); wgl::reattachRenderbuffer();
 }
 #if HOST_FAST_API
 static void ff_renderbufferStorageMultisample(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, int32_t p3, int32_t p4) {
   if (glq::active() && !glq::onGLThread()) { glq::put(156u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
-  glRenderbufferStorageMultisample(p0, p1, p2, p3, p4);
+  glRenderbufferStorageMultisample(p0, p1, p2, p3, p4); wgl::reattachRenderbuffer();
 }
 static const v8::CFunction cf_renderbufferStorageMultisample = v8::CFunction::Make(ff_renderbufferStorageMultisample);
 #endif
@@ -2677,11 +2677,13 @@ static void f_renderbufferStorageMultisampleEXT(const Args& a) {
   GLint p4; if (!wgl::argI32(a, 4, p4)) return;
   if (glq::active() && !glq::onGLThread()) { glq::put(207u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
   wgl::ext.renderbufferStorageMultisampleEXT(p0, p1, p2, p3, p4);
+  wgl::reattachRenderbuffer();
 }
 #if HOST_FAST_API
 static void ff_renderbufferStorageMultisampleEXT(v8::Local<v8::Object>, uint32_t p0, int32_t p1, uint32_t p2, int32_t p3, int32_t p4) {
   if (glq::active() && !glq::onGLThread()) { glq::put(207u, (uint32_t)p0, (uint32_t)p1, (uint32_t)p2, (uint32_t)p3, (uint32_t)p4); return; }
   wgl::ext.renderbufferStorageMultisampleEXT(p0, p1, p2, p3, p4);
+  wgl::reattachRenderbuffer();
 }
 static const v8::CFunction cf_renderbufferStorageMultisampleEXT = v8::CFunction::Make(ff_renderbufferStorageMultisampleEXT);
 #endif
@@ -3073,7 +3075,7 @@ uint32_t execQueued(const uint32_t* c) {
     case 107: glLinkProgram(c[1]); return 2;  // linkProgram
     case 108: glPixelStorei(c[1], (GLint)c[2]); return 3;  // pixelStorei
     case 109: glPolygonOffset(f[1], f[2]); return 3;  // polygonOffset
-    case 110: glRenderbufferStorage(c[1], c[2], (GLint)c[3], (GLint)c[4]); return 5;  // renderbufferStorage
+    case 110: glRenderbufferStorage(c[1], c[2], (GLint)c[3], (GLint)c[4]); wgl::reattachRenderbuffer(); return 5;  // renderbufferStorage
     case 111: glSampleCoverage(f[1], (GLboolean)c[2]); return 3;  // sampleCoverage
     case 112: glScissor((GLint)c[1], (GLint)c[2], (GLint)c[3], (GLint)c[4]); return 5;  // scissor
     case 113: glStencilFunc(c[1], (GLint)c[2], c[3]); return 4;  // stencilFunc
@@ -3116,10 +3118,10 @@ uint32_t execQueued(const uint32_t* c) {
     case 150: glVertexAttribPointer(c[1], (GLint)c[2], c[3], (GLboolean)c[4], (GLint)c[5], (const void*)(uintptr_t)c[6]); return 7;  // vertexAttribPointer
     case 151: glViewport((GLint)c[1], (GLint)c[2], (GLint)c[3], (GLint)c[4]); return 5;  // viewport
     case 152: glCopyBufferSubData(c[1], c[2], (GLintptr)c[3], (GLintptr)c[4], (GLintptr)c[5]); return 6;  // copyBufferSubData
-    case 153: ++wgl::drawCalls; glBlitFramebuffer((GLint)c[1], (GLint)c[2], (GLint)c[3], (GLint)c[4], (GLint)c[5], (GLint)c[6], (GLint)c[7], (GLint)c[8], c[9], c[10]); return 11;  // blitFramebuffer
+    case 153: ++wgl::drawCalls; wgl::blitFramebuffer((GLint)c[1], (GLint)c[2], (GLint)c[3], (GLint)c[4], (GLint)c[5], (GLint)c[6], (GLint)c[7], (GLint)c[8], c[9], c[10]); return 11;  // blitFramebuffer
     case 154: glFramebufferTextureLayer(c[1], c[2], wgl::xrTex(c[3], c[1], c[2], 1, (GLint)((GLint)c[4]), (GLint)((GLint)c[5])), (GLint)c[4], (GLint)c[5]); return 6;  // framebufferTextureLayer
     case 155: glReadBuffer(c[1]); return 2;  // readBuffer
-    case 156: glRenderbufferStorageMultisample(c[1], (GLint)c[2], c[3], (GLint)c[4], (GLint)c[5]); return 6;  // renderbufferStorageMultisample
+    case 156: glRenderbufferStorageMultisample(c[1], (GLint)c[2], c[3], (GLint)c[4], (GLint)c[5]); wgl::reattachRenderbuffer(); return 6;  // renderbufferStorageMultisample
     case 157: glTexStorage2D(c[1], (GLint)c[2], c[3], (GLint)c[4], (GLint)c[5]); return 6;  // texStorage2D
     case 158: glTexStorage3D(c[1], (GLint)c[2], c[3], (GLint)c[4], (GLint)c[5], (GLint)c[6]); return 7;  // texStorage3D
     case 159: glCopyTexSubImage3D(c[1], (GLint)c[2], (GLint)c[3], (GLint)c[4], (GLint)c[5], (GLint)c[6], (GLint)c[7], (GLint)c[8], (GLint)c[9]); return 10;  // copyTexSubImage3D
@@ -3170,7 +3172,7 @@ uint32_t execQueued(const uint32_t* c) {
     case 204: glBindVertexArray(c[1]); return 2;  // bindVertexArray
     case 205: wgl::ext.framebufferTextureMultiviewOVR(c[1], c[2], wgl::xrTex(c[3], c[1], c[2], 2, (GLint)((GLint)c[4]), (GLint)((GLint)c[5]), (GLint)((GLint)c[6])), (GLint)c[4], (GLint)c[5], (GLint)c[6]); return 7;  // framebufferTextureMultiviewOVR
     case 206: wgl::ext.framebufferTextureMultisampleMultiviewOVR(c[1], c[2], wgl::xrTex(c[3], c[1], c[2], 3, (GLint)((GLint)c[4]), (GLint)((GLint)c[5]), (GLint)((GLint)c[6]), (GLint)((GLint)c[7])), (GLint)c[4], (GLint)c[5], (GLint)c[6], (GLint)c[7]); return 8;  // framebufferTextureMultisampleMultiviewOVR
-    case 207: wgl::ext.renderbufferStorageMultisampleEXT(c[1], (GLint)c[2], c[3], (GLint)c[4], (GLint)c[5]); return 6;  // renderbufferStorageMultisampleEXT
+    case 207: wgl::ext.renderbufferStorageMultisampleEXT(c[1], (GLint)c[2], c[3], (GLint)c[4], (GLint)c[5]); wgl::reattachRenderbuffer(); return 6;  // renderbufferStorageMultisampleEXT
     case 208: wgl::ext.framebufferTexture2DMultisampleEXT(c[1], c[2], c[3], wgl::xrTex(c[4], c[1], c[2], 4, (GLint)(c[3]), (GLint)((GLint)c[5]), (GLint)((GLint)c[6])), (GLint)c[5], (GLint)c[6]); return 7;  // framebufferTexture2DMultisampleEXT
     case 209: wgl::ext.queryCounterEXT(c[1], c[2]); return 3;  // queryCounterEXT
     case 210: wgl::ext.clipControlEXT(c[1], c[2]); return 3;  // clipControlEXT

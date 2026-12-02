@@ -116,6 +116,15 @@
 #ifndef glGetAttachedShaders
 #define glGetAttachedShaders(...) ::host::glq::sync("glGetAttachedShaders", [&]() { return ::glGetAttachedShaders(__VA_ARGS__); })
 #endif
+#ifndef glBlitFramebuffer
+#define glBlitFramebuffer(...) ::host::glq::sync("glBlitFramebuffer", [&]() { return ::glBlitFramebuffer(__VA_ARGS__); })
+#endif
+#ifndef glFramebufferRenderbuffer
+#define glFramebufferRenderbuffer(...) ::host::glq::sync("glFramebufferRenderbuffer", [&]() { return ::glFramebufferRenderbuffer(__VA_ARGS__); })
+#endif
+#ifndef glGetFramebufferAttachmentParameteriv
+#define glGetFramebufferAttachmentParameteriv(...) ::host::glq::sync("glGetFramebufferAttachmentParameteriv", [&]() { return ::glGetFramebufferAttachmentParameteriv(__VA_ARGS__); })
+#endif
 #ifndef glGetAttribLocation
 #define glGetAttribLocation(...) ::host::glq::sync("glGetAttribLocation", [&]() { return ::glGetAttribLocation(__VA_ARGS__); })
 #endif

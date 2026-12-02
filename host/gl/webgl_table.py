@@ -650,6 +650,13 @@ def fast_ctype(k, o):
 # Entry points that draw into a framebuffer: each bumps wgl::drawCalls (the implicit clear follows a drawn frame).
 DRAWS = {'clear', 'drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced', 'drawRangeElements',
          'clearBufferfv', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfi', 'blitFramebuffer'}
+# A statement run after the GL call wherever it runs (decoder, slow and fast direct paths): driver workarounds
+# (webgl_bind.cpp). Reallocating a renderbuffer's storage: Qualcomm keeps the old storage in the bound framebuffers.
+# A hand-written stand-in for the GL call (same arguments), wherever it runs: blitFramebuffer keeps Adreno away from
+# draw buffers without an image.
+CALL_AS = {'blitFramebuffer': 'wgl::blitFramebuffer'}
+AFTER = {'renderbufferStorage': 'wgl::reattachRenderbuffer();', 'renderbufferStorageMultisample': 'wgl::reattachRenderbuffer();',
+         'renderbufferStorageMultisampleEXT': 'wgl::reattachRenderbuffer();'}
 
 
 def emit_fast(row):
@@ -710,9 +717,10 @@ def emit_fast(row):
         w('  %s(p0, p1, (const %s*)v.data);' % (fn, ct))
     elif kind == 'ext':
         w('  wgl::ext.%s(%s);' % (gl[4:], plist))
+        if js in AFTER: w('  ' + AFTER[js])
     else:
-        call = S('%s(%s)' % (gl, plist))
-        if ret == 'v': w('  %s;' % call)
+        call = S('%s(%s)' % (CALL_AS.get(js, gl), plist))
+        if ret == 'v': w('  %s;' % call + ((' ' + AFTER[js]) if js in AFTER else ''))
         elif ret == 'b': w('  return %s != GL_FALSE;' % call)
         elif ret == 'i': w('  return (int32_t)%s;' % call)
         else: w('  return (uint32_t)%s;' % call)
@@ -817,10 +825,11 @@ def emit_queue_decoder():
         vals = xr_wrap(js, [dec_expr(k, o, i + 1) for i, (k, o) in enumerate(argl)])
         n = len(argl)
         pre = '++wgl::drawCalls; ' if js in DRAWS else ''
+        post = (' ' + AFTER[js]) if js in AFTER else ''
         if q == 'plain':
-            w('    case %d: %s%s(%s); return %d;  // %s' % (ops[js], pre, gl, ', '.join(vals), 1 + n, js))
+            w('    case %d: %s%s(%s);%s return %d;  // %s' % (ops[js], pre, CALL_AS.get(js, gl), ', '.join(vals), post, 1 + n, js))
         elif q == 'ext':
-            w('    case %d: %swgl::ext.%s(%s); return %d;  // %s' % (ops[js], pre, gl[4:], ', '.join(vals), 1 + n, js))
+            w('    case %d: %swgl::ext.%s(%s);%s return %d;  // %s' % (ops[js], pre, gl[4:], ', '.join(vals), post, 1 + n, js))
         elif q == 'del':
             w('    case %d: { GLuint name = c[1]; %s(1, &name); return 2; }  // %s' % (ops[js], gl[4:], js))
         elif q == 'uv':
@@ -953,9 +962,10 @@ def emit_cpp():
             b('  %s(p0, p1, (const %s*)v.data);' % (fn, ct))
         elif gl.startswith('ext:'):
             b('  wgl::ext.%s(%s);' % (gl[4:], plist))
+            if js in AFTER: b('  ' + AFTER[js])
         else:
-            call = S('%s(%s)' % (gl, plist))
-            if ret == 'v': b('  %s;' % call)
+            call = S('%s(%s)' % (CALL_AS.get(js, gl), plist))
+            if ret == 'v': b('  %s;' % call + ((' ' + AFTER[js]) if js in AFTER else ''))
             elif ret == 'b': b('  wgl::retB(a, %s != GL_FALSE);' % call)
             elif ret in ('e', 'u') or ret.startswith('o:'): b('  wgl::retU(a, (uint32_t)%s);' % call)
             elif ret == 'i': b('  wgl::retI(a, (int32_t)%s);' % call)

@@ -38,6 +38,7 @@ const GLSL_VERSION_STRING = 'WebGL GLSL ES 3.00 (webxr-host)'
 const UNMASKED_VENDOR_WEBGL = 0x9245, UNMASKED_RENDERER_WEBGL = 0x9246
 const COMPLETION_STATUS_KHR = 0x91B1
 const TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE
+const MAX_VIEWS_OVR = 0x9631
 const DRAW_ID_PENDING = -3   // program._drawIdLoc: the gl_DrawID uniform's location, not read from the record yet
 // getProgramParameter pnames the reflection record answers (the rest go to GL: DELETE_STATUS, VALIDATE_STATUS, ATTACHED_SHADERS).
 const REC_PNAMES = new Set([GL.LINK_STATUS, GL.ACTIVE_ATTRIBUTES, GL.ACTIVE_UNIFORMS, GL.ACTIVE_UNIFORM_BLOCKS, GL.TRANSFORM_FEEDBACK_VARYINGS, GL.TRANSFORM_FEEDBACK_BUFFER_MODE])
@@ -98,6 +99,7 @@ export class WebGL2RenderingContext {
     this._rb = null; this._copyFbo = 0
     this._mdi = new MultiDrawIndirect(native)   // WEBGL_multi_draw as indirect draws; _mdi.attrib = the reserved draw-id attribute (-1: none)
     this._vao = null                           // the bound WebGLVertexArrayObject (null = default VAO), for multidraw.js
+    this._activeQueries = new Map()            // target → the WebGLQuery begun on it (deleteQuery)
   }
 
   // ---- secondary contexts (index.js): the default framebuffer is an FBO sized to the canvas ----
@@ -398,9 +400,39 @@ export class WebGL2RenderingContext {
   }
   bindBufferRange(target, index, buffer, offset, size) {
     this._ensureCurrent()
-    target >>>= 0; index >>>= 0
+    target >>>= 0; index >>>= 0; size = +size
     if (target === GL.UNIFORM_BUFFER && index >= usage.ubos && index < 24) usage.ubos = index + 1
-    N.bindBufferRange(target, index, buffer ? buffer._name : 0, +offset, +size)
+    // WebGL takes any positive uniform range; Adreno rejects some sizes that are not a whole vec4 with INVALID_VALUE
+    // (the bind is lost; @iwer/native web/webgl/buffers.ts bindBufferRange, CTS uniform-block-buffer-size). The
+    // driver gets the size rounded up to 16: the shader reads no further than its block, which fits the asked range.
+    if (target === GL.UNIFORM_BUFFER && buffer && size > 0 && size % 16 !== 0) size = Math.ceil(size / 16) * 16
+    N.bindBufferRange(target, index, buffer ? buffer._name : 0, +offset, size)
+  }
+  // ---- queries: which one is active per target (deleteQuery's Adreno workaround) --------------------------------
+  beginQuery(target, query) {
+    this._ensureCurrent()
+    target >>>= 0
+    N.beginQuery(target, query ? query._name : 0)
+    if (query && query._name !== 0) { query._activeTarget = target; this._activeQueries.set(target, query) }
+  }
+  endQuery(target) {
+    this._ensureCurrent()
+    target >>>= 0
+    const q = this._activeQueries.get(target)
+    if (q) { q._activeTarget = 0; this._activeQueries.delete(target) }
+    N.endQuery(target)
+  }
+  // Deleting an active query ends it (GLES; browsers do so too), but Adreno keeps its target active after
+  // glDeleteQueries and the next beginQuery on it fails (@iwer/native web/webgl/queries.ts deleteQuery, CTS
+  // query.html): the query is ended first.
+  deleteQuery(query) {
+    this._ensureCurrent()
+    if (!query || query._name === 0) return
+    const t = query._activeTarget
+    if (t && this._activeQueries.get(t) === query) { this._activeQueries.delete(t); N.endQuery(t) }
+    query._activeTarget = 0
+    N.deleteQuery(query._name)
+    this._release('query', query)
   }
 
   // ---- object names: handed out from a per-context pool -----------------------------------
@@ -547,6 +579,9 @@ export class WebGL2RenderingContext {
       case UNMASKED_VENDOR_WEBGL: return N.getString(GL.VENDOR)
       case UNMASKED_RENDERER_WEBGL: return N.getString(GL.RENDERER)
       case GL.MAX_VERTEX_ATTRIBS: if (this._mdi.attrib >= 0) return this._mdi.attrib; break   // the last location is the draw-id attribute's
+      // OVR_multiview2: at most 4 views, as Chrome (ANGLE) reports. Adreno says 6, and the CTS multiview strip tests
+      // assume 256 / (2 * views) is whole (@iwer/native web/webgl/core.ts _getLimit).
+      case MAX_VIEWS_OVR: return Math.min(4, N.getParameter(pname) | 0)
     }
     const kind = PARAM_OBJECT_KIND.get(pname)
     const v = N.getParameter(pname)

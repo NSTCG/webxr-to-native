@@ -298,6 +298,19 @@ counts, sets the draw id before each draw — `glUniform1i(drawIdLoc, i)` when
   `g.__hostGL()` and `g.__hostWrapTexture(name)` (used by webxr/ for the
   swapchain images).
 
+## Driver workarounds (WP-28c)
+
+From @iwer/native's `web/webgl/` (MIT, Meta; the code here is ours), each with a comment naming the bug:
+`sampleCoverage(1, false)` when the primary context is made (Adreno's initial SAMPLE_COVERAGE_VALUE is not 1.0;
+index.js); a UNIFORM_BUFFER `bindBufferRange` size rounded up to 16 for the driver (Adreno rejects some others;
+context.js); `deleteQuery` of an active query ends it first (Adreno keeps the target active; context.js);
+`getParameter(MAX_VIEWS_OVR)` at most 4 (as ANGLE; context.js). On the context's thread, Adreno only
+(`wgl::g_adreno`, webgl_bind.cpp): `blitFramebuffer` sets draw buffers without an image to NONE around the blit,
+or drops a colour blit with nothing to read or write (the driver crashes otherwise), and `renderbufferStorage*`
+re-attaches the renderbuffer in the bound draw / read framebuffers (crbug.com/696126: the old storage stays
+attached). The two C++ ones are wired through `webgl_table.py` `CALL_AS` / `AFTER`, so the GL thread's decoder and
+both direct paths take them.
+
 ## Deliberately not done
 
 - No index-range validation on `drawElements` (the browser's

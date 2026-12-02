@@ -336,6 +336,11 @@ int generatedFunctionCount();
 // The GL thread's decoder for the generated commands (gl_queue.h): runs one, returns its length in words.
 uint32_t execQueued(const uint32_t* cmd);
 int generatedFastCount();  // entry points with a V8 fast-API C function
+// Driver workarounds the generated calls go through (webgl_table.py: blitFramebuffer's call, AFTER), on the thread
+// that owns the context. Both act on Adreno only (g_adreno: GL_RENDERER says so); elsewhere they are the plain call.
+extern bool g_adreno;
+void blitFramebuffer(GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter);
+void reattachRenderbuffer();
 // Counters the runtime writes into __native.gl.counters (a Uint32Array over this array; runtime/src/webgl/state-cache.js):
 // [0] GL calls the redundant-state cache skipped. Read on the host thread for the stats line.
 extern uint32_t g_jsCounters[4];
