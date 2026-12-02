@@ -1029,14 +1029,9 @@ export class WebGL2RenderingContext {
   }
   texSubImage3D(target, level, xo, yo, zo, w, h, d, format, type, pixels, srcOffset) {
     this._ensureCurrent()
-    // A carousel scroll: GPU-copy the dest rectangle by (__scrollDx, __scrollDy) and skip the pixel upload.
-    // UNPACK_FLIP_Y stores canvas-top at high texture Y, so the canvas delta is negated in GL space.
-    // False: the copy did not land (no bound texture, incomplete atlas, …); fall through and upload the CPU bitmap.
-    if (isImageSource(pixels) && pixels.__scrollOnly && typeof N.scrollTexSubImage3D === 'function') {
-      const sdx = pixels.__scrollDx | 0
-      const sdy = this._pixel.flipY ? -(pixels.__scrollDy | 0) : (pixels.__scrollDy | 0)
-      if (N.scrollTexSubImage3D(target, level | 0, xo | 0, yo | 0, zo | 0, w | 0, h | 0, sdx, sdy)) return
-    }
+    // A carousel scroll used to GPU-copy this rectangle and skip the upload. On Adreno that copy reports
+    // success without moving the sampled TEXTURE_2D_ARRAY layer, so the middle stayed on the previous frame
+    // while only the edge uploads moved. The CPU bitmap is already shifted; upload that window like any other.
     if (isImageSource(pixels)) {
       pixels = frameSource(pixels); if (pixels === null) return
       const u = prepareImageUpload(this._pixel, pixels, format, type, this._scratch, (m) => this._warn(m), w | 0, h | 0)

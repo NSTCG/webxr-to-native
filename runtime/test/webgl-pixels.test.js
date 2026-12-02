@@ -154,28 +154,16 @@ test('a window of a persistent bitmap uploads that rectangle and does not copy o
   assert.equal(gl.calls.filter(c => c[0] === 'readPixels').length, 0)
 })
 
-test('__scrollOnly GPU-copies the dest rectangle and does not upload pixels', () => {
+test('a scroll window uploads the shifted CPU bitmap instead of skipping it', () => {
   const { gl, ctx } = host()
-  const bitmap = new Uint8Array(4 * 6 * 4)
-  const src = { width: 4, height: 6, __rgba: bitmap, __scrollOnly: true, __scrollDx: 0, __scrollDy: -3 }
-  ctx.texSubImage3D(ctx.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 4, 6, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, src)
-  assert.equal(gl.calls.filter(c => c[0] === 'texSubImage3D').length, 0)
-  assert.deepEqual(last(gl, 'scrollTexSubImage3D').slice(1), [GL.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 4, 6, 0, -3])
-  gl.calls.length = 0
-  ctx.pixelStorei(ctx.UNPACK_FLIP_Y_WEBGL, true)
-  ctx.texSubImage3D(ctx.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 4, 6, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, src)
-  assert.deepEqual(last(gl, 'scrollTexSubImage3D').slice(1), [GL.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 4, 6, 0, 3], 'flipY negates the canvas delta')
-})
-
-test('__scrollOnly uploads pixels when GPU copy returns false', () => {
-  const { gl, ctx } = host()
-  gl.scrollTexSubImage3D = (...args) => { gl.calls.push(['scrollTexSubImage3D', ...args]); return false }
   const bitmap = new Uint8Array(4 * 6 * 4)
   bitmap[0] = 7
   const src = { width: 4, height: 6, __rgba: bitmap, __scrollOnly: true, __scrollDx: 0, __scrollDy: -3 }
   ctx.texSubImage3D(ctx.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 4, 6, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, src)
-  assert.equal(gl.calls.filter(c => c[0] === 'scrollTexSubImage3D').length, 1)
-  assert.equal(gl.calls.filter(c => c[0] === 'texSubImage3D').length, 1)
+  assert.equal(gl.calls.filter(c => c[0] === 'scrollTexSubImage3D').length, 0)
+  const sub = last(gl, 'texSubImage3D')
+  assert.deepEqual(sub.slice(1, 11), [GL.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 4, 6, 1, GL.RGBA, GL.UNSIGNED_BYTE])
+  assert.equal(sub[11][0], 7)
 })
 
 test('bytesPerPixel covers the WebGL2 format/type table', () => {
