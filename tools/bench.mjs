@@ -165,7 +165,9 @@ async function hostRun() {
   // --glthread 0|1: the host's GL thread for this run (a system property the host reads at start, over host.json).
   if (opt('--glthread') !== undefined) sh('shell', 'setprop', 'debug.webxr.glthread', opt('--glthread'))
   sh('shell', 'setprop', 'debug.webxr.glpipeline', opt('--pipeline') ?? 'x')  // --pipeline 0|1: pipelined XR frames (gl.pipeline)
-  // Every bench APK is stopped first: two would fight over the inspector port (9229) the bridge talks to.
+  // Every bench APK is stopped first (one bench app at a time on the headset), and the bridge talks to this one's
+  // inspector socket (tools/inspector-socket.mjs).
+  process.env.HOST_PACKAGE = pkg
   for (const p of sh('shell', 'pm', 'list', 'packages', 'gg.dmnshd.webxrhost.bench').split('\n')) if (p.startsWith('package:')) sh('shell', 'am', 'force-stop', p.slice(8).trim())
   await sleep(500)
   sh('shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1')

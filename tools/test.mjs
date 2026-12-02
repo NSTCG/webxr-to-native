@@ -19,7 +19,7 @@ for (const app of apps) {
   while (Date.now() < deadline) { const log = sh('node', [join(root, 'tools/device.mjs'), 'tail', '400']).stdout; if (/READY|session FOCUSED|frames \d+\/s/.test(log)) { ready = true; break } if (/FATAL|host start failed|Uncaught/.test(log) && !/on purpose/.test(log)) break; spawnSync('node', ['-e', 'setTimeout(()=>{},1000)']) }
   if (!ready) { rows.push([app, 'did not reach READY (headset worn? see device.mjs tail)']); continue }
   spawnSync('node', ['-e', 'setTimeout(()=>{},2000)'])
-  const shot = join(dir, 'last.png'); let s = sh('node', [join(root, 'tools/bridge.mjs'), 'shot', shot]); if (s.status !== 0) s = sh('node', [join(root, 'tools/device.mjs'), 'shot', shot])
+  const shot = join(dir, 'last.png'); let s = sh('node', [join(root, 'tools/bridge.mjs'), 'shot', shot], { env: { ...process.env, HOST_PACKAGE: cfg.app.package } }); if (s.status !== 0) s = sh('node', [join(root, 'tools/device.mjs'), 'shot', shot])
   const expected = join(dir, 'expected.png')
   if (update || !existsSync(expected)) { copyFileSync(shot, expected); rows.push([app, update ? 'expected.png updated' : 'no expected.png: shot saved as baseline (REVIEW IT)']) }
   else { const c = sh('node', [join(root, 'tools/compare.mjs'), shot, expected, '--tolerance', String(cfg.test?.tolerance ?? 0.02)]); rows.push([app, c.status === 0 ? 'ok ' + c.stdout.trim() : 'DIFF ' + c.stdout.trim()]) }

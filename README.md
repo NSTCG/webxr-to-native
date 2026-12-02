@@ -321,8 +321,9 @@ and alpha-blend environment modes (alpha blend is its passthrough), and `XR_EXT_
    `adb -s localhost:5555 shell am start -n <package>/android.app.NativeActivity`.
 
 Use your own adb throughout: `tools/device.mjs`, `--install`/`--run` and `bridge.mjs` use the repository's newer
-adb, which restarts the adb server and drops the forward. For the bridge, forward its port and point it here:
-`adb -s localhost:5555 forward tcp:9240 tcp:9240`, then `HOST_LOCAL=1 HOST_PORT=9240 node tools/bridge.mjs stats`.
+adb, which restarts the adb server and drops the forward. For the bridge, forward a local port to the app's inspector
+socket and point it there: `adb -s localhost:5555 forward tcp:9240 localabstract:webxr_host_<package>_devtools_remote`,
+then `HOST_LOCAL=1 HOST_PORT=9240 node tools/bridge.mjs stats`.
 The session only becomes visible while the headset is worn.
 
 ### Steamworks
@@ -447,9 +448,12 @@ on the headset and on the desktop hosts, which have no camera otherwise.
 
 ## Debugging
 
-The inspector speaks the Chrome DevTools Protocol on `debug.port`. On a Quest, `adb forward tcp:9229 tcp:9229`
-and open `chrome://inspect`: you get the console, sources, breakpoints and CPU profiles of the page's isolate.
-The same port serves the debug bridge:
+The inspector speaks the Chrome DevTools Protocol. On an Android device it listens on the abstract Unix socket
+`webxr_host_<package>_devtools_remote`, not on a TCP port, and only the shell (adb), root and the app itself may
+connect: `chrome://inspect` lists the app over USB by itself, and the tools below `adb forward tcp:9229` to the
+socket for you (`HOST_PACKAGE=<package>` picks the app when several run). You get the console (with live objects
+while DevTools is attached), sources, breakpoints and CPU profiles of the page's isolate. The desktop hosts listen
+on 127.0.0.1:`debug.port`. The same connection serves the debug bridge:
 
 ```sh
 node tools/bridge.mjs eval 'location.href'
@@ -464,8 +468,7 @@ XR frame over 8 ms start to start in parts (the event loop's other work, the wai
 GC) and any single command the GL thread takes longer than that over; `0` turns it off.
 
 `HOST_LOCAL=1` points the bridge and profiler at a host on this machine (macOS, Windows, Linux, the iOS
-simulator). On the Quest a debug build accepts inspector connections from the local network, not only through
-`adb forward`, so don't hand out debug builds.
+simulator). A bridge `eval` of a promise answers when it settles (`timeoutMs`, 30 s by default).
 
 ## Other hosts
 

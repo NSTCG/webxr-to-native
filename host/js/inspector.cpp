@@ -1,5 +1,6 @@
 #include "js/inspector.h"
 #include "core/log.h"
+#include "js/console.h"
 #include "js/engine.h"
 #include <cctype>
 #include <cstring>
@@ -17,6 +18,8 @@ static std::string sockError() { return "winsock error " + std::to_string(WSAGet
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <cstddef>
 #include <unistd.h>
 #include <poll.h>
 #include <cerrno>
@@ -64,13 +67,49 @@ struct Inspector::Channel : public v8_inspector::V8Inspector::Channel {
 Inspector::Inspector(Engine& e, Loop& l) : engine_(e), loop_(l) {}
 Inspector::~Inspector() { stop(); }
 
-bool Inspector::start(int port, const std::string& title, bool loopbackOnly) {
-  port_ = port; title_ = title;
+namespace {
+// The listener: an abstract Unix socket (Linux and Android: sun_path[0] == 0, no file, gone with the process) or TCP.
+int listenUnix(const std::string& name) {
+#ifdef __linux__
+  int fd = (int)socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (fd < 0) return -1;
+  sockaddr_un addr{}; addr.sun_family = AF_UNIX;
+  if (name.size() + 1 > sizeof addr.sun_path) { closeSock(fd); errno = ENAMETOOLONG; return -1; }
+  memcpy(addr.sun_path + 1, name.data(), name.size());
+  socklen_t len = (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+  if (bind(fd, (sockaddr*)&addr, len) < 0 || listen(fd, 4) < 0) { int e = errno; closeSock(fd); errno = e; return -1; }
+  return fd;
+#else
+  (void)name; return -1;
+#endif
+}
+// Who may use the Unix socket: root, the shell (adbd: adb forward and chrome://inspect over USB) and this app.
+bool peerAllowed(int fd, unsigned* uidOut) {
+#if defined(__linux__) && defined(SO_PEERCRED)
+  ucred cred{}; socklen_t len = sizeof cred;
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return false;
+  *uidOut = (unsigned)cred.uid;
+  constexpr uid_t kShellUid = 2000;  // AID_SHELL
+  return cred.uid == 0 || cred.uid == kShellUid || cred.uid == getuid();
+#else
+  (void)fd; *uidOut = 0; return false;
+#endif
+}
+}  // namespace
+
+bool Inspector::start(int port, const std::string& title, bool loopbackOnly, const std::string& abstractSocket, const std::string& package) {
+  port_ = port; title_ = title; socketName_ = abstractSocket; package_ = package;
   v8::Isolate* iso = engine_.isolate(); v8::Isolate::Scope is(iso); v8::HandleScope hs(iso);
   inspector_ = v8_inspector::V8Inspector::create(iso, this);
   v8::Local<v8::Context> ctx = engine_.context();
   const char* name = "webxr-host";
   inspector_->contextCreated(v8_inspector::V8ContextInfo(ctx, 1, v8_inspector::StringView((const uint8_t*)name, strlen(name))));
+  if (!socketName_.empty()) {
+    listenFd_ = listenUnix(socketName_);
+    if (listenFd_ < 0) { HOST_LOGE("inspector: listen on @%s failed: %s", socketName_.c_str(), sockError().c_str()); return false; }
+    running_ = true; thread_ = std::thread([this] { serverThread(); });
+    HOST_LOGI("inspector listening on @%s (chrome://inspect over USB; adb forward tcp:%d localabstract:%s)", socketName_.c_str(), port, socketName_.c_str());
+    return true;
+  }
 #ifdef _WIN32
   { WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa); }
 #endif
@@ -83,13 +122,12 @@ bool Inspector::start(int port, const std::string& title, bool loopbackOnly) {
   sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(loopbackOnly ? INADDR_LOOPBACK : INADDR_ANY); addr.sin_port = htons((uint16_t)port);
   if (bind(listenFd_, (sockaddr*)&addr, sizeof addr) < 0 || listen(listenFd_, 4) < 0) { HOST_LOGE("inspector: bind %d failed: %s", port, sockError().c_str()); closeSock(listenFd_); listenFd_ = -1; return false; }
   running_ = true; thread_ = std::thread([this] { serverThread(); });
-  if (loopbackOnly) HOST_LOGI("inspector listening on 127.0.0.1:%d (chrome://inspect)", port);
-  else HOST_LOGI("inspector listening on %d (adb forward tcp:%d tcp:%d; chrome://inspect)", port, port, port);
+  HOST_LOGI("inspector listening on %s:%d (chrome://inspect)", loopbackOnly ? "127.0.0.1" : "*", port);
   return true;
 }
 
 void Inspector::stop() {
-  running_ = false;
+  running_ = false; if (connected_) consoleInspectorAttached(false);
   if (listenFd_ >= 0) { shutdown(listenFd_, SHUT_RDWR); closeSock(listenFd_); listenFd_ = -1; }
   if (thread_.joinable()) thread_.join();
   session_.reset(); channel_.reset(); inspector_.reset();
@@ -98,15 +136,6 @@ void Inspector::stop() {
 double Inspector::currentTimeMS() { return std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 v8::Local<v8::Context> Inspector::ensureDefaultContextInGroup(int) { return engine_.context(); }
 void Inspector::runIfWaitingForDebugger(int) {}
-
-void Inspector::consoleMessage(int level, const std::string& text) {
-  if (!inspector_ || !session_) return;
-  v8::Isolate* iso = engine_.isolate(); v8::HandleScope hs(iso); v8::Local<v8::Context> ctx = engine_.context();
-  v8::Local<v8::Value> args[1] = {v8::String::NewFromUtf8(iso, text.c_str()).ToLocalChecked()};
-  // Route through console API so DevTools shows it with the right level.
-  v8::Local<v8::Object> con; v8::Local<v8::Value> cv;
-  (void)level; (void)args; (void)ctx; (void)con; (void)cv;  // messages already reach DevTools via V8's console hooks when installed through the inspector; logcat is the fallback.
-}
 
 // ---- pause loop: service the socket on the host thread while JS is paused ----
 void Inspector::runMessageLoopOnPause(int) {
@@ -145,12 +174,26 @@ bool localHost(const std::string& h) {
 
 void Inspector::handleHttp(Conn& c, const std::string& req) {
   std::string line = req.substr(0, req.find("\r\n")); std::string path = line.substr(line.find(' ') + 1); path = path.substr(0, path.find(' '));
-  auto header = [&](const char* k) { std::string key = std::string("\r\n") + k + ": "; size_t p = req.find(key); if (p == std::string::npos) return std::string(); p += key.size(); return req.substr(p, req.find("\r\n", p) - p); };
+  // A header's value by name, matched case-insensitively (RFC 9110; Node's WebSocket sends them lower-case), trimmed.
+  auto header = [&](const char* k) {
+    const size_t kl = strlen(k);
+    for (size_t p = req.find("\r\n"); p != std::string::npos && p + 2 < req.size();) {
+      size_t b = p + 2, e = req.find("\r\n", b); if (e == std::string::npos) e = req.size();
+      size_t c = req.find(':', b);
+      if (c != std::string::npos && c < e && c - b == kl) {
+        bool same = true; for (size_t i = 0; i < kl && same; ++i) same = tolower((unsigned char)req[b + i]) == tolower((unsigned char)k[i]);
+        if (same) { size_t v = c + 1; while (v < e && (req[v] == ' ' || req[v] == '\t')) ++v; size_t w = e; while (w > v && (req[w - 1] == ' ' || req[w - 1] == '\t')) --w; return req.substr(v, w - v); }
+      }
+      p = e == req.size() ? std::string::npos : e;
+    }
+    return std::string();
+  };
   // Only a debugger may connect, not a web page: a browser opens a WebSocket to any port on this machine (or, with
   // DNS rebinding, reads /json), so a request carrying a page's Origin is refused (DevTools sends devtools://,
   // Node-style clients and tools/bridge.mjs none), as is a Host naming anything but an address or localhost.
   const std::string origin = header("Origin"), hostHdr = header("Host");
-  if ((!origin.empty() && origin.rfind("devtools://", 0) != 0) || !localHost(hostHdr)) {
+  // (No page reaches the headset's Unix socket, and chrome://inspect names its USB peer in Host however it likes: no Host check there.)
+  if ((!origin.empty() && origin.rfind("devtools://", 0) != 0) || (socketName_.empty() && !localHost(hostHdr))) {
     HOST_LOGW("inspector: refused a connection (origin '%s', host '%s')", origin.c_str(), hostHdr.c_str());
     const char* resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     send(c.fd, resp, (int)strlen(resp), 0); shutdown(c.fd, SHUT_RDWR); return;
@@ -160,7 +203,7 @@ void Inspector::handleHttp(Conn& c, const std::string& req) {
     std::string accept = b64(Sha1().digest(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
     std::string resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n";
     send(c.fd, resp.data(), resp.size(), 0); c.websocket = true; c.isBridge = path.rfind("/host", 0) == 0;
-    if (!c.isBridge) { devtoolsFd_ = c.fd; connected_ = true;
+    if (!c.isBridge) { devtoolsFd_ = c.fd; connected_ = true; consoleInspectorAttached(true);
       loop_.post([this] { v8::Isolate* iso = engine_.isolate(); v8::Isolate::Scope is(iso); v8::HandleScope hs(iso); channel_ = std::make_unique<Channel>(*this); session_ = inspector_->connect(1, channel_.get(), v8_inspector::StringView()
 #if V8_MAJOR_VERSION >= 11
         , v8_inspector::V8Inspector::kFullyTrusted
@@ -169,11 +212,19 @@ void Inspector::handleHttp(Conn& c, const std::string& req) {
     else HOST_LOGI("inspector: bridge connected");
     return;
   }
+  // Discovery: chrome://inspect asks /json/version then /json/list (over USB on the Unix socket; it keeps only the path
+  // of webSocketDebuggerUrl there, and treats a "node" target as a TCP port, so that one is a "page"); the desktop
+  // hosts' TCP target stays the "node" kind its "Discover network targets" opens in the JS-only frontend.
+  auto jsonStr = [](const std::string& v) { std::string o = "\""; for (char ch : v) { if (ch == '"' || ch == '\\') o += '\\'; if ((unsigned char)ch >= 0x20) o += ch; } return o + "\""; };
+  const bool usb = !socketName_.empty();
+  const std::string ws = "127.0.0.1:" + std::to_string(port_) + "/devtools/page/1";
   std::string body, type = "application/json; charset=UTF-8";
-  if (path.rfind("/json/version", 0) == 0) body = "{\"Browser\":\"webxr-host/0.1\",\"Protocol-Version\":\"1.3\",\"V8-Version\":\"" + std::string(v8::V8::GetVersion()) + "\"}";
+  if (path.rfind("/json/version", 0) == 0) body = "{\"Browser\":\"webxr-host/0.1\",\"Protocol-Version\":\"1.3\",\"V8-Version\":\"" + std::string(v8::V8::GetVersion()) + "\"," +
+    (usb && !package_.empty() ? "\"Android-Package\":" + jsonStr(package_) + "," : std::string()) + "\"webSocketDebuggerUrl\":\"ws://" + ws + "\"}";
+  else if (path.rfind("/json/activate/", 0) == 0) { body = "Target activated"; type = "text/plain"; }
   else if (path.rfind("/json", 0) == 0) {
-    std::string ws = "127.0.0.1:" + std::to_string(port_) + "/devtools/page/1";
-    body = "[{\"description\":\"webxr-host\",\"id\":\"1\",\"title\":\"" + title_ + "\",\"type\":\"node\",\"url\":\"https://app.local/\",\"webSocketDebuggerUrl\":\"ws://" + ws + "\",\"devtoolsFrontendUrl\":\"devtools://devtools/bundled/js_app.html?ws=" + ws + "\"}]";
+    body = "[{\"description\":\"webxr-host\",\"id\":\"1\",\"title\":" + jsonStr(title_) + ",\"type\":\"" + (usb ? "page" : "node") + "\",\"url\":\"https://app.local/\",\"faviconUrl\":\"\",\"webSocketDebuggerUrl\":\"ws://" + ws +
+      "\",\"devtoolsFrontendUrl\":\"devtools://devtools/bundled/" + (usb ? "inspector" : "js_app") + ".html?ws=" + ws + "\"}]";
   } else { body = "webxr-host inspector"; type = "text/plain"; }
   std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: " + type + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
   send(c.fd, resp.data(), resp.size(), 0); shutdown(c.fd, SHUT_RDWR);
@@ -193,11 +244,17 @@ void Inspector::serverThread() {
   while (running_) {
     std::vector<pollfd> pf; pf.push_back({(SOCKET)listenFd_, POLLIN, 0}); for (auto& c : conns) pf.push_back({(SOCKET)c.fd, POLLIN, 0});
     if (poll(pf.data(), (unsigned)pf.size(), 200) <= 0) continue;
-    if (pf[0].revents & POLLIN) { int fd = (int)accept(listenFd_, nullptr, nullptr); if (fd >= 0) { int one = 1; setsockopt(fd, IPPROTO_TCP, 1 /*TCP_NODELAY*/, (const char*)&one, sizeof one); conns.push_back({fd}); } }
+    if (pf[0].revents & POLLIN) {
+      int fd = (int)accept(listenFd_, nullptr, nullptr);
+      if (fd >= 0 && !socketName_.empty()) {
+        unsigned uid = 0; if (!peerAllowed(fd, &uid)) { HOST_LOGW("inspector: refused a connection from uid %u (root, shell and the app only)", uid); closeSock(fd); fd = -1; }
+      } else if (fd >= 0) { int one = 1; setsockopt(fd, IPPROTO_TCP, 1 /*TCP_NODELAY*/, (const char*)&one, sizeof one); }
+      if (fd >= 0) conns.push_back({fd});
+    }
     for (size_t i = 0; i < conns.size(); ++i) {
       if (!(pf[i + 1].revents & (POLLIN | POLLHUP | POLLERR))) continue;
       Conn& c = conns[i]; char buf[65536]; ssize_t n = recv(c.fd, buf, (int)sizeof buf, 0);
-      if (n <= 0) { if (c.fd == devtoolsFd_) { devtoolsFd_ = -1; connected_ = false; paused_ = false; loop_.post([this] { session_.reset(); channel_.reset(); HOST_LOGI("inspector: DevTools disconnected"); }); } closeSock(c.fd); conns.erase(conns.begin() + i); --i; continue; }
+      if (n <= 0) { if (c.fd == devtoolsFd_) { devtoolsFd_ = -1; connected_ = false; paused_ = false; consoleInspectorAttached(false); loop_.post([this] { session_.reset(); channel_.reset(); HOST_LOGI("inspector: DevTools disconnected"); }); } closeSock(c.fd); conns.erase(conns.begin() + i); --i; continue; }
       c.in.append(buf, n);
       if (!c.websocket) { size_t end = c.in.find("\r\n\r\n"); if (end != std::string::npos) { handleHttp(c, c.in.substr(0, end + 4)); c.in.erase(0, end + 4); if (!c.websocket) { closeSock(c.fd); conns.erase(conns.begin() + i); --i; } } continue; }
       // decode frames

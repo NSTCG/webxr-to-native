@@ -176,7 +176,7 @@ bool Host::startJs() {
   modules_.init(&engine_, &svc_, origin);
   if (!glq::active()) egl_.makeCurrent();
   bool ok = engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) {
-    installConsole(ctx, [this](int level, const std::string& m) { bridgeLog(m); if (inspector_) inspector_->consoleMessage(level, m); });
+    installConsole(ctx, [](int, const std::string& m) { bridgeLog(m); });  // DevTools hears V8's console (js/console.h)
     v8::Local<v8::Object> native = installNativeCore(ctx, svc_);
 #ifdef HOST_HAS_MICROPHONE
     installMedia(ctx, native, svc_);  // host.json media.microphone (WP-25); before installAudio, which binds its tracks
@@ -197,10 +197,10 @@ bool Host::startJs() {
   });
   if (!ok) return false;
   bridge_.engine = &engine_;
-  bridge_.pump = [this] { loop_.runOnce(); engine_.pump(); if (xrInstance_) xr_.pollEvents(); if (xrInstance_ && xrActive_ && xr_.sessionRunning()) xrTick(); };
+  bridge_.loop = &loop_;  // eval of a promise replies from the loop when it settles
   bridge_.stats = [this] { char b[512]; snprintf(b, sizeof b, "{\"fps\":%.1f,\"jsMs\":%.2f,\"rate\":%.0f,\"xr\":%s,\"state\":%d,\"timers\":%zu,\"heapMB\":%.1f,\"foveation\":%d,\"perfCpu\":%d,\"perfGpu\":%d,\"gcPre\":%ld,\"gcPost\":%ld,\"glThread\":%s,\"glBusyMs\":%.2f}", fpsNow_, jsAvg_, xrInstance_ ? xr_.refreshRate() : 0.0, (xrInstance_ && xrActive_) ? "true" : "false", xrInstance_ ? (int)xr_.state() : 0, loop_.timerCount(), heapMB(), xrInstance_ ? xr_.foveationLevel() : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_CPU_EXT) : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_GPU_EXT) : -1, gc_.totalPre(), gc_.totalPost(), glq::active() ? "true" : "false", glBusy_); return std::string(b); };
   bridge_.shot = [this](int eye, std::function<void(const std::string&)> reply) { shots_.push_back({eye, std::move(reply)}); };
-  if (config_.at("debug").bo("inspector", true)) { inspector_ = std::make_unique<Inspector>(engine_, loop_); inspector_->bridge = [this](const std::string& req, std::function<void(const std::string&)> reply) { bridgeHandle(bridge_, req, std::move(reply)); }; inspector_->start((int)config_.at("debug").n("port", 9229), config_.at("app").s("name", "webxr-host")); }
+  if (config_.at("debug").bo("inspector", true)) { inspector_ = std::make_unique<Inspector>(engine_, loop_); inspector_->bridge = [this](const std::string& req, std::function<void(const std::string&)> reply) { bridgeHandle(bridge_, req, std::move(reply)); }; inspector_->start((int)config_.at("debug").n("port", 9229), config_.at("app").s("name", "webxr-host"), false, "webxr_host_" + svc_.packageName + "_devtools_remote", svc_.packageName); }  // an abstract Unix socket, never TCP on the device (js/inspector.h)
   std::string prelude;
   if (!assets_.read("host-runtime.js", prelude)) { HOST_LOGE("assets/host-runtime.js missing (run npm run build:runtime)"); return false; }
   HOST_LOGI("prelude %zu bytes; entry %s", prelude.size(), config_.at("web").s("entry", "?").c_str());

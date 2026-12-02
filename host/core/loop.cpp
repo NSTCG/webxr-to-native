@@ -41,9 +41,10 @@ double Loop::nextDeadline() const {
 }
 
 double Loop::runOnce(const std::atomic<bool>* stop) {
-  // Run this pass's tasks off a LOCAL vector: a task that pumps the loop again (the bridge awaiting a
-  // promise) re-enters runOnce, and iterating a member that the nested call swaps re-ran the same task
-  // recursively (459 workers spawned by one eval, then a stack overflow).
+  // Run this pass's tasks off a LOCAL vector: a task that pumps the loop again re-enters runOnce, and
+  // iterating a member that the nested call swaps re-ran the same task recursively (459 workers spawned by
+  // one bridge eval, then a stack overflow, when eval awaited promises that way; it waits on them from the
+  // loop now, js/bridge.cpp, and nothing nests, but a nested pass stays safe).
   std::vector<Task> run; { std::lock_guard<std::mutex> g(mu_); run.swap(posted_); }
   for (auto& t : run) { if (stop && *stop) return nextDeadline(); t(); }
   // Timers: snapshot the due ones so a callback that adds timers does not run them this pass.

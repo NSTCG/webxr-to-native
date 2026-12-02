@@ -1,15 +1,13 @@
 #!/usr/bin/env node
 // profile.mjs <seconds> [out.cpuprofile] [--top N] [--eval '<expr>']: a CPU profile of the host's main isolate
 // over the inspector (CDP Profiler.*), summarised as self time per function and per file. Same port/forward
-// rules as bridge.mjs (HOST_LOCAL=1 for a host on this machine, HOST_PORT). --eval runs an expression through
-// the bridge first (a game's own debug hook) and waits 3 s before sampling. The host's inspector answers
-// the WebSocket handshake itself (no Node WebSocket: it checks Sec-WebSocket-Key case-sensitively).
-import { createConnection } from 'node:net'
-import { randomBytes } from 'node:crypto'
-import { execFileSync, spawnSync } from 'node:child_process'
+// rules as bridge.mjs (HOST_LOCAL=1 for a host on this machine, HOST_PORT, HOST_PACKAGE). --eval runs an
+// expression through the bridge first (a game's own debug hook) and waits 3 s before sampling.
+import { spawnSync } from 'node:child_process'
 import { writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { forwardInspector } from './inspector-socket.mjs'
 
 const args = process.argv.slice(2)
 const opt = (f, d) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : d }
@@ -17,40 +15,18 @@ const pos = args.filter((a, i) => !a.startsWith('--') && (i === 0 || !args[i - 1
 const seconds = Number(pos[0] ?? 10), out = pos[1], top = Number(opt('--top', 30))
 const port = +(process.env.HOST_PORT ?? 9229)
 const adb = process.env.ADB ?? join(dirname(fileURLToPath(import.meta.url)), 'sdk/android/platform-tools/adb')
-if (!process.env.HOST_LOCAL) try { execFileSync(adb, ['forward', `tcp:${port}`, `tcp:${port}`], { stdio: 'ignore' }) } catch {}
+if (!process.env.HOST_LOCAL) forwardInspector(adb, port)
 
-function frame(payload) {
-  const mask = randomBytes(4)
-  const hdr = payload.length < 126 ? Buffer.from([0x81, 0x80 | payload.length]) : payload.length < 65536 ? Buffer.from([0x81, 0xFE, payload.length >> 8, payload.length & 255]) : Buffer.concat([Buffer.from([0x81, 0xFF]), Buffer.from(new BigUint64Array([BigInt(payload.length)]).buffer).reverse()])
-  return Buffer.concat([hdr, mask, Buffer.from(payload.map((b, i) => b ^ mask[i & 3]))])
-}
-
-// One CDP session over a raw WebSocket: send(method, params) → result.
+// One CDP session over Node's WebSocket: send(method, params) → result.
 function cdp(path) {
   return new Promise((resolve, reject) => {
-    const sock = createConnection(port, '127.0.0.1'); let buf = Buffer.alloc(0); let upgraded = false; let id = 0
-    const pending = new Map()
-    const key = randomBytes(16).toString('base64')
-    sock.on('connect', () => sock.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`))
-    sock.on('error', reject)
-    sock.on('data', (d) => {
-      buf = Buffer.concat([buf, d])
-      if (!upgraded) {
-        const i = buf.indexOf('\r\n\r\n'); if (i < 0) return
-        if (!buf.slice(0, i).toString().includes(' 101 ')) return reject(new Error(buf.slice(0, i).toString()))
-        buf = buf.slice(i + 4); upgraded = true
-        resolve({ send: (method, params = {}) => new Promise((res, rej) => { const n = ++id; pending.set(n, { res, rej }); sock.write(frame(Buffer.from(JSON.stringify({ id: n, method, params })))) }), close: () => sock.end() })
-      }
-      for (;;) {
-        if (buf.length < 2) return
-        let len = buf[1] & 127, off = 2
-        if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4 } else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10 }
-        if (buf.length < off + len) return
-        const text = buf.slice(off, off + len).toString(); buf = buf.slice(off + len)
-        let m; try { m = JSON.parse(text) } catch { continue }
-        if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result) }
-      }
-    })
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`); let id = 0; const pending = new Map()
+    ws.onerror = () => reject(new Error(`cannot reach the inspector on 127.0.0.1:${port}`))
+    ws.onopen = () => resolve({ send: (method, params = {}) => new Promise((res, rej) => { const n = ++id; pending.set(n, { res, rej }); ws.send(JSON.stringify({ id: n, method, params })) }), close: () => ws.close() })
+    ws.onmessage = (e) => {
+      let m; try { m = JSON.parse(e.data) } catch { return }
+      if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result) }
+    }
   })
 }
 

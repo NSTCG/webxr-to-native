@@ -90,7 +90,7 @@ bool Host::startJs() {
   modules_.init(&engine_, &svc_, config_.at("web").s("origin", "https://app.local"));
   egl_.makeCurrentPreferred();
   bool ok = engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) {
-    installConsole(ctx, [this](int level, const std::string& m) { bridgeLog(m); if (inspector_) inspector_->consoleMessage(level, m); });
+    installConsole(ctx, [](int, const std::string& m) { bridgeLog(m); });  // DevTools hears V8's console (js/console.h)
     v8::Local<v8::Object> native = installNativeCore(ctx, svc_);
 #ifdef HOST_HAS_MICROPHONE
     installMedia(ctx, native, svc_);  // host.json media.microphone (WP-25); before installAudio, which binds its tracks
@@ -106,7 +106,7 @@ bool Host::startJs() {
   });
   if (!ok) return false;
   bridge_.engine = &engine_;
-  bridge_.pump = [this] { loop_.runOnce(); engine_.pump(); if (xrUp_) xr_.pollEvents(); if (xrUp_ && xrActive_ && xr_.sessionRunning()) xrTick(); };
+  bridge_.loop = &loop_;  // eval of a promise replies from the loop when it settles
   bridge_.stats = [this] { char b[256]; snprintf(b, sizeof b, "{\"fps\":%.1f,\"jsMs\":%.2f,\"rate\":%.0f,\"xr\":%s,\"state\":%d,\"timers\":%zu,\"heapMB\":%.1f,\"emulated\":%s}", fpsNow_, jsAvg_, xr_.refreshRate(), xrActive_ ? "true" : "false", (int)xr_.state(), loop_.timerCount(), heapMB(), kEmulated ? "true" : "false"); return std::string(b); };
   bridge_.shot = [this](int eye, std::function<void(const std::string&)> reply) { shots_.push_back({eye, std::move(reply)}); };
   if (config_.at("debug").bo("inspector", true)) { inspector_ = std::make_unique<Inspector>(engine_, loop_); inspector_->bridge = [this](const std::string& req, std::function<void(const std::string&)> reply) { bridgeHandle(bridge_, req, std::move(reply)); }; inspector_->start((int)config_.at("debug").n("port", 9229), config_.at("app").s("name", "webxr-host"), /*loopbackOnly=*/true); }

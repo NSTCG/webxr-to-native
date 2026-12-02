@@ -1,9 +1,12 @@
 #!/usr/bin/env node
-// Quest device helper: status | install <apk> | run <pkg> | stop <pkg> | log [pkg] | shot <out.png> | crash | forward <port>
+// Quest device helper: status | install <apk> | run <pkg> | stop <pkg> | log [pkg] | shot <out.png> | crash | forward [port [devport]]
+// forward [port] (default 9229): that port to the host app's inspector socket (tools/inspector-socket.mjs; HOST_PACKAGE
+// picks the app); forward <port> <devport>: a plain tcp forward.
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, writeFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { forwardInspector } from './inspector-socket.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const local = join(root, 'tools/sdk/android/platform-tools', process.platform === 'win32' ? 'adb.exe' : 'adb')
@@ -42,6 +45,10 @@ switch (cmd) {
     if (!t) { console.log(adb(['logcat', '-d', '-s', 'DEBUG:V']).split('\n').slice(-80).join('\n')); break }
     console.log(sh(`cat /data/tombstones/${t}`)); break
   }
-  case 'forward': console.log(adb(['forward', `tcp:${rest[0]}`, `tcp:${rest[1] || rest[0]}`])); break
-  default: console.log('usage: device.mjs status|install <apk>|run <pkg>|stop <pkg>|log|tail [n]|shot <out.png>|crash|forward <port> [devport]')
+  case 'forward': {
+    if (rest[1]) { console.log(adb(['forward', `tcp:${rest[0]}`, `tcp:${rest[1]}`])); break }
+    const port = +(rest[0] ?? 9229), name = forwardInspector(ADB, port)
+    console.log(name ? `tcp:${port} -> localabstract:${name}` : 'no host app listening on the device'); break
+  }
+  default: console.log('usage: device.mjs status|install <apk>|run <pkg>|stop <pkg>|log|tail [n]|shot <out.png>|crash|forward [port [devport]]')
 }
