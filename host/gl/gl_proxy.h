@@ -116,6 +116,9 @@
 #ifndef glGetAttachedShaders
 #define glGetAttachedShaders(...) ::host::glq::sync("glGetAttachedShaders", [&]() { return ::glGetAttachedShaders(__VA_ARGS__); })
 #endif
+#ifndef glGetAttribLocation
+#define glGetAttribLocation(...) ::host::glq::sync("glGetAttribLocation", [&]() { return ::glGetAttribLocation(__VA_ARGS__); })
+#endif
 #ifndef glGetBooleani_v
 #define glGetBooleani_v(...) ::host::glq::sync("glGetBooleani_v", [&]() { return ::glGetBooleani_v(__VA_ARGS__); })
 #endif

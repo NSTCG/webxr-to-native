@@ -208,7 +208,7 @@ bool Host::startJs() {
   if (!ok) return false;
   bridge_.engine = &engine_;
   bridge_.loop = &loop_;  // eval of a promise replies from the loop when it settles
-  bridge_.stats = [this] { char b[512]; snprintf(b, sizeof b, "{\"fps\":%.1f,\"jsMs\":%.2f,\"rate\":%.0f,\"xr\":%s,\"state\":%d,\"timers\":%zu,\"heapMB\":%.1f,\"foveation\":%d,\"perfCpu\":%d,\"perfGpu\":%d,\"gcPre\":%ld,\"gcPost\":%ld,\"glThread\":%s,\"glBusyMs\":%.2f}", fpsNow_, jsAvg_, xrInstance_ ? xr_.refreshRate() : 0.0, (xrInstance_ && xrActive_) ? "true" : "false", xrInstance_ ? (int)xr_.state() : 0, loop_.timerCount(), heapMB(), xrInstance_ ? xr_.foveationLevel() : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_CPU_EXT) : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_GPU_EXT) : -1, gc_.totalPre(), gc_.totalPost(), glq::active() ? "true" : "false", glBusy_); return std::string(b); };
+  bridge_.stats = [this] { char b[640]; snprintf(b, sizeof b, "{\"fps\":%.1f,\"jsMs\":%.2f,\"rate\":%.0f,\"xr\":%s,\"state\":%d,\"timers\":%zu,\"heapMB\":%.1f,\"foveation\":%d,\"perfCpu\":%d,\"perfGpu\":%d,\"gcPre\":%ld,\"gcPost\":%ld,\"glThread\":%s,\"glBusyMs\":%.2f,\"firstXrSyncs\":%lld}", fpsNow_, jsAvg_, xrInstance_ ? xr_.refreshRate() : 0.0, (xrInstance_ && xrActive_) ? "true" : "false", xrInstance_ ? (int)xr_.state() : 0, loop_.timerCount(), heapMB(), xrInstance_ ? xr_.foveationLevel() : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_CPU_EXT) : -1, xrInstance_ ? xr_.perfLevel(XR_PERF_SETTINGS_DOMAIN_GPU_EXT) : -1, gc_.totalPre(), gc_.totalPost(), glq::active() ? "true" : "false", glBusy_, firstXrSyncs_); return std::string(b); };
   // The boot timeline (core/boot.h) and the code caches' hits and misses, appended to the stats object.
   bridge_.stats = [this, base = std::move(bridge_.stats)] { std::string j = base(); j.pop_back(); return j + ",\"boot\":" + boot::json() + ",\"codeCache\":" + (codeCache_.enabled() ? codeCache_.statsJson() : std::string("null")) + "}"; };
   bridge_.shot = [this](int eye, std::function<void(const std::string&)> reply) { shots_.push_back({eye, std::move(reply)}); };
@@ -241,7 +241,7 @@ bool Host::xrBegin(const Json& opts, Json& out) {
   // microphone prompt for the seconds it takes Android to answer it.
   if (d.scene && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission) && !sceneAsk_.refusedThisRun()) { scenePermissionAsked_ = true; sceneAsk_.init(&svc_); sceneAsk_.request([](bool) {}); }
   if (!glq::sync("createSwapchain", [&] { return xr_.createSwapchain(d); })) return false;
-  xrActive_ = true;
+  xrActive_ = true; firstXrFrame_ = true;  // firstXrFrameDone logs this session's first frame
   double rate = opts.n("preferredRate", config_.at("xr").n("preferredRate", 0)); if (rate > 0) xr_.requestRefreshRate((float)rate);
   double fov = opts.n("foveation", config_.at("xr").n("foveation", -1)); if (fov >= 0) glq::sync("setFoveation", [&] { xr_.setFoveation((float)fov); });
   out.type = Json::Object;
@@ -448,6 +448,7 @@ void Host::xrTickPipelined() {
   XrFrameInfo f;
   const double tw = loop_.now();
   if (!xr_.waitFrame()) return;
+  if (firstXrFrame_) firstXrSync0_ = glq::syncTotal();
   double t0 = loop_.now(); waitMs_ += t0 - tw;
   xr_.locateWaited(f, tw);
   f.colorTexture = f.shouldRender && xr_.swapchainWidth() > 0 ? wgl::kXrImage : 0; f.imageIndex = 0;
@@ -464,6 +465,7 @@ void Host::xrTickPipelined() {
   gc_.setInFrame(false);
   if (jsUp_) gc_.afterSubmit();
   endMs_ += loop_.now() - t1;
+  firstXrFrameDone();
   stats(&f);
 }
 
@@ -491,6 +493,7 @@ void Host::xrTick() {
   XrFrameInfo f;
   const double tw = loop_.now();
   if (!xr_.waitFrame()) return;
+  if (firstXrFrame_) firstXrSync0_ = glq::syncTotal();
   const bool begun = glq::sync("beginFrame", [&] {
     if (!xr_.beginWaited(f, tw)) return false;
     if (invalidateAcquire_ && f.colorTexture) invalidateAcquired(f);
@@ -518,7 +521,17 @@ void Host::xrTick() {
   if (const uint64_t slow = glq::slowLogUs(); slow && lastFrameStart_ > 0 && (tw - lastFrameStart_) * 1000 >= (double)slow)
     HOST_LOGW("xr frame %.1f ms since the last: between %.1f, wait %.1f, js %.1f, end %.1f, gc %.1f ms", tw - lastFrameStart_, tw - lastFrameEnd_, t0 - tw, t1 - t0, t2 - t1, t3 - t2);
   lastFrameStart_ = tw; lastFrameEnd_ = t3;
+  firstXrFrameDone();
   stats(&f);
+}
+
+// The first XR frame of a session compiles and links most of the page's programs: its sync waits for the GL thread
+// (each a round trip; the reflection record makes them one per program) are logged once.
+void Host::firstXrFrameDone() {
+  if (!firstXrFrame_) return;
+  firstXrFrame_ = false;
+  firstXrSyncs_ = (long long)(glq::syncTotal() - firstXrSync0_);
+  if (glq::active()) HOST_LOGI("first xr frame: %lld gl-thread syncs (%s)", firstXrSyncs_, glq::topSyncs());
 }
 
 // Marks the acquired image's previous contents undefined so the first pass that renders into it skips the tile

@@ -205,7 +205,8 @@ test('a bare driver: multiview gone, msaa-multiview gone, draw-buffers-indexed o
 })
 
 test('shaderSource rewrites gl_DrawID into a uniform, keeps the original for getShaderSource, links the location, and multi-draw carries it', () => {
-  const { gl, ctx } = host({ answers: { uniformLocations: { webgl_gl_DrawID: 12 } } })
+  const { gl, ctx } = host({ answers: { uniformLocations: { webgl_gl_DrawID: 12 }, programParams: { [GL.LINK_STATUS]: 1, [GL.ACTIVE_UNIFORMS]: 1 } } })
+  gl.getActiveUniform = (p, i) => { gl.calls.push(['getActiveUniform', p, i]); return i === 0 ? { size: 1, type: GL.INT, name: 'webgl_gl_DrawID' } : null }
   const vs = ctx.createShader(ctx.VERTEX_SHADER), fs = ctx.createShader(ctx.FRAGMENT_SHADER)
   const src = '#version 300 es\n#extension GL_ANGLE_multi_draw : require\n#define X 1\nprecision highp float;\nin vec3 position;\nuniform mat4 m[32];\nvoid main() { gl_Position = m[gl_DrawID] * vec4(position, 1.0); int gl_DrawIDx = 0; }\n'
   ctx.shaderSource(vs, src)
@@ -228,8 +229,9 @@ test('shaderSource rewrites gl_DrawID into a uniform, keeps the original for get
   const p = ctx.createProgram()
   ctx.attachShader(p, vs); ctx.attachShader(p, fs)
   ctx.linkProgram(p)
+  assert.equal(count(gl, 'getUniformLocation'), 0, 'nothing asked at link: the location comes with the record')
+  assert.equal(ctx._drawIdLocOf(p), 12)
   assert.deepEqual(last(gl, 'getUniformLocation'), ['getUniformLocation', p._name, 'webgl_gl_DrawID'])
-  assert.equal(p._drawIdLoc, 12)
   ctx.useProgram(p)
   const md = ctx.getExtension('WEBGL_multi_draw')
   const firsts = new Int32Array([0, 10, 20]), counts = new Int32Array([3, 0, 6])
@@ -327,24 +329,6 @@ test('__hostWrapTexture hands WebXR a real WebGLTexture for a swapchain name', (
   assert.deepEqual(last(gl, 'framebufferTextureLayer'), ['framebufferTextureLayer', GL.FRAMEBUFFER, GL.COLOR_ATTACHMENT0, 900, 0, 0])
   gl.getParameter = (p) => (p === GL.TEXTURE_BINDING_2D_ARRAY ? 900 : 0)
   assert.equal(ctx.getParameter(ctx.TEXTURE_BINDING_2D_ARRAY), t)
-})
-
-test('uniform locations are read once per link when the host batches them', () => {
-  const { g, gl, ctx } = host({ batchUniforms: true, answers: { uniformLocations: { uColor: 3, 'uBones[0]': 5, uBones: 5, 'uBones[1]': 6, uBlockMember: -1 } } })
-  const prog = ctx.createProgram()
-  ctx.linkProgram(prog)
-  const a = ctx.getUniformLocation(prog, 'uColor')
-  assert.ok(a instanceof g.WebGLUniformLocation); assert.equal(a._loc, 3)
-  assert.equal(ctx.getUniformLocation(prog, 'uBones')._loc, 5)
-  assert.equal(ctx.getUniformLocation(prog, 'uBones[1]')._loc, 6)
-  assert.equal(ctx.getUniformLocation(prog, 'missing'), null, 'a name GL does not list is null')
-  assert.equal(ctx.getUniformLocation(prog, 'uBlockMember'), null, 'a block member has no location')
-  assert.equal(count(gl, 'getUniformLocations'), 1, 'one batch read for every name')
-  assert.equal(count(gl, 'getUniformLocation'), 0, 'no per-name round trips')
-  ctx.linkProgram(prog)
-  ctx.getUniformLocation(prog, 'uColor')
-  assert.equal(count(gl, 'getUniformLocations'), 2, 'a new link reads them again')
-  assert.equal(ctx.getUniformLocation(null, 'uColor'), null)
 })
 
 test('object names come from a per-context pool, one round trip per batch', () => {

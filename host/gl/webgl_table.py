@@ -547,7 +547,6 @@ HAND_NATIVES = [
     ('getAttachedShaders', '(program): number[] (shader names)'),
     ('getUniformLocation', '(program, name): number (-1 = none)'),
     ('genNames', '(kind: "buffer"|"texture"|"vao"|"framebuffer"|"renderbuffer", count): Uint32Array (count names in one GL-thread round trip)'),
-    ('getUniformLocations', '(program): [name, location, ...] (every active uniform in one GL-thread round trip; arrays bare and by element)'),
     ('getUniform', '(program, location): number|boolean|Float32Array|Int32Array|Uint32Array|boolean[]|null'),
     ('getUniformIndices', '(program, names: string[]): number[]'),
     ('getActiveUniforms', '(program, indices: number[], pname): number[]|boolean[]'),
@@ -576,6 +575,11 @@ HAND_NATIVES = [
     ('multiDrawElementsIndirect', '(mode, type, commands: Uint32Array (5 words per draw), drawcount, flags)'),
     ('multiDrawArraysIndirect', '(mode, commands: Uint32Array (4 words per draw), drawcount, flags)'),
     ('multiDrawInfo', '(): number (the reserved draw-id attribute location, -1 = no indirect path)'),
+    ('programInfo', '(program, ticket = 0): the program reflection record as a flat array (reflection.js decodeProgram); waits for the GL thread only when the ticket has not run'),
+    ('reflectProgram', '(program): ticket — records the GL thread collecting that record behind the link (0 with the thread off)'),
+    ('programReady', '(ticket): boolean — the GL thread has linked and collected it (COMPLETION_STATUS_KHR without a wait)'),
+    ('reflectDrop', '(program) — drops a record nobody asked for (deleteProgram)'),
+    ('shaderInfo', '(shader): [compileStatus, log]'),
 ]
 
 CTYPE = {'e': 'GLenum', 'u': 'GLuint', 'i': 'GLint', 'f': 'GLfloat', 'b': 'GLboolean', 'p': 'int64_t', 'ptr': 'int64_t'}

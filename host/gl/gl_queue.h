@@ -103,6 +103,8 @@ void finish();
 // Per-frame counters for the stats line: commands' words recorded, sync calls, the GL thread's busy time.
 struct Stats { uint64_t words = 0, syncs = 0, busyUs = 0, waitUs = 0, wraps = 0, fullWaits = 0; };
 Stats takeStats();
+// Sync calls since start (never reset): the host logs the first XR frame's count (WP-28c).
+uint64_t syncTotal();
 // The most frequent sync callers since the last call ("glGetIntegerv 412, getParameter 30"), for the log.
 const char* topSyncs();
 

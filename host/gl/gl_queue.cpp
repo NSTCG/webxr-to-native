@@ -39,7 +39,7 @@ std::atomic<int> g_tid{0};
 std::atomic<uint32_t>& ctrl(uint32_t i) { return *reinterpret_cast<std::atomic<uint32_t>*>(g_mem + i); }
 
 // Counters: producer-side ones are plain (host thread), consumer-side ones atomic (read from the host thread).
-uint64_t p_syncs = 0, p_wraps = 0, p_fullWaits = 0;
+uint64_t p_syncs = 0, p_wraps = 0, p_fullWaits = 0, p_syncTotal = 0;
 std::atomic<uint64_t> c_busyUs{0}, c_waitUs{0}, c_words{0};
 struct SyncName { const char* name; uint32_t n; };
 SyncName g_names[64];
@@ -234,7 +234,7 @@ void setSlowLogUs(uint64_t us) { g_slowUs.store(us, std::memory_order_relaxed); 
 uint64_t slowLogUs() { return g_slowUs.load(std::memory_order_relaxed); }
 
 void runSync(void (*fn)(void*), void* ctx, const char* what) {
-  ++p_syncs;
+  ++p_syncs; ++p_syncTotal;
   for (auto& s : g_names) { if (s.name == what) { ++s.n; break; } if (!s.name) { s.name = what; s.n = 1; break; } }
   SyncCall c; c.fn = fn; c.ctx = ctx; c.name = what;
   const uint64_t p = (uint64_t)(uintptr_t)&c;
@@ -255,6 +255,8 @@ Stats takeStats() {
   p_syncs = p_wraps = p_fullWaits = 0;
   return s;
 }
+
+uint64_t syncTotal() { return p_syncTotal; }
 
 const char* topSyncs() {
   static char buf[512]; buf[0] = 0; size_t o = 0;

@@ -85,9 +85,12 @@ class Host {
   bool pipeline_ = false;  // gl.pipeline: XR frames recorded one ahead of the GL thread (xrTickPipelined)
   void xrTickPipelined();
   void dispatchReset(const XrFrameInfo& f);  // a recentre's `reset`, on its first frame (host.cpp)
+  void firstXrFrameDone();
   static uint32_t opXrBegin(const uint32_t* c);
   static uint32_t opXrEnd(const uint32_t* c);
   double fpsNow_ = 0, jsAvg_ = 0, glBusy_ = 0; unsigned glCallsFrame_ = 0;
+  // Sync waits for the GL thread during the first XR frame of a session (WP-28c; -1 = none yet), logged and in the bridge's stats.
+  bool firstXrFrame_ = false; uint64_t firstXrSync0_ = 0; long long firstXrSyncs_ = -1;
   bool eglUp_ = false, xrInstance_ = false, xrSession_ = false, xrActive_ = false, resumed_ = false, clearUp_ = false, jsUp_ = false;
   ANativeWindow* window_ = nullptr;
   double statT_ = 0; int frames_ = 0; double lastFlat_ = 0; double jsMs_ = 0, waitMs_ = 0, endMs_ = 0;

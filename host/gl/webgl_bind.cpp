@@ -22,7 +22,9 @@
 #include "core/log.h"
 #include <bit>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "gl/gl_proxy.h"  // last: GL calls below run on the GL thread when the queue is on
 
@@ -311,7 +313,8 @@ void f_getInternalformatParameter(const Args& a) {
 // while the GL thread uploads. Past kQueueInlineMax (a texture at boot, a big buffer) the call runs synchronously
 // instead, zero-copy: the page waits for the GL thread, which reads the page's memory directly.
 enum : uint32_t { kOpBufferData = glq::kFirstHand, kOpBufferSubData, kOpTexImage2D, kOpTexSubImage2D, kOpTexImage3D, kOpTexSubImage3D,
-                  kOpDrawBuffers, kOpInvalidate, kOpInvalidateSub, kOpSaveFb, kOpRestoreFb, kOpMultiDraw, kOpClearFrame };
+                  kOpDrawBuffers, kOpInvalidate, kOpInvalidateSub, kOpSaveFb, kOpRestoreFb, kOpMultiDraw, kOpClearFrame,
+                  kOpReflect, kOpReflectDrop };
 constexpr size_t kQueueInlineMax = 1u << 20;
 inline bool queueing() { return glq::active() && !glq::onGLThread(); }
 // [op, head..., payload bytes rounded up to words]; head[0..] are the caller's words.
@@ -602,39 +605,6 @@ void f_genNames(const Args& a) {
   if (glq::active() && !glq::onGLThread()) glq::sync("genNames", gen); else gen();
   a.GetReturnValue().Set(uintArray(iso, names.data(), (GLsizei)count));
 }
-// getUniformLocations(program): every active uniform's name and location, read together in one round trip to the GL
-// thread (a page asks for each name in turn after a link; one sync each stalled its frame while the GL thread drained
-// the frame before). An array is also listed bare and by each element ("u[0]" → "u", "u[1]", …), as
-// getUniformLocation takes them. Flat [name, location, …]; a uniform-block member's location is -1.
-void f_getUniformLocations(const Args& a) {
-  v8::Isolate* iso = a.GetIsolate();
-  ARG_U32(0, program);
-  std::vector<std::pair<std::string, GLint>> out;
-  auto read = [&] {
-    GLint count = 0, maxLen = 0; glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count); glGetProgramiv(program, GL_ACTIVE_UNIFORM_MAX_LENGTH, &maxLen);
-    std::string buf((size_t)(maxLen > 0 ? maxLen : 1) + 1, '\0');
-    for (GLint i = 0; i < count; i++) {
-      GLsizei len = 0; GLint size = 0; GLenum type = 0;
-      glGetActiveUniform(program, (GLuint)i, (GLsizei)buf.size(), &len, &size, &type, buf.data());
-      std::string name(buf.c_str(), (size_t)(len > 0 ? len : 0));
-      const GLint loc = glGetUniformLocation(program, name.c_str());
-      out.emplace_back(name, loc);
-      if (name.size() > 3 && name.compare(name.size() - 3, 3, "[0]") == 0) {
-        const std::string base = name.substr(0, name.size() - 3);
-        out.emplace_back(base, loc);
-        for (GLint k = 1; k < size; k++) { std::string e = base + "[" + std::to_string(k) + "]"; out.emplace_back(e, glGetUniformLocation(program, e.c_str())); }
-      }
-    }
-  };
-  if (glq::active() && !glq::onGLThread()) glq::sync("getUniformLocations", read); else read();
-  v8::Local<v8::Context> ctx = iso->GetCurrentContext();
-  v8::Local<v8::Array> arr = v8::Array::New(iso, (int)(out.size() * 2));
-  for (size_t i = 0; i < out.size(); i++) {
-    (void)arr->Set(ctx, (uint32_t)(2 * i), bind::str(iso, out[i].first));
-    (void)arr->Set(ctx, (uint32_t)(2 * i + 1), v8::Integer::New(iso, out[i].second));
-  }
-  a.GetReturnValue().Set(arr);
-}
 // getUniform(program, location): the type comes from the active-uniform list (a location
 // has no type query of its own), then the matching glGetUniform*v fills the right container.
 void f_getUniform(const Args& a) {
@@ -733,6 +703,161 @@ void f_transformFeedbackVaryings(const Args& a) {
   std::vector<std::string> names; if (!readStrings(a, 1, names)) return;
   std::vector<const char*> ptrs; for (auto& s : names) ptrs.push_back(s.c_str());
   glTransformFeedbackVaryings(program, (GLsizei)names.size(), names.empty() ? nullptr : ptrs.data(), mode);
+}
+
+// ---- program reflection in one record (runtime/src/webgl/reflection.js decodes it) -------------------------------
+// After a link, everything WebGL can ask about the program (status, log, active attributes, uniforms with the
+// location of every array element, uniform blocks, transform-feedback varyings, the attached shaders' compile status
+// and log) is collected in one go on the thread that owns the context, and context.js answers getProgramParameter,
+// getActiveUniform, getUniformLocation, getAttribLocation, getUniformBlockIndex, ... from it. Before, each of those
+// was a native call, and with the GL thread on each a synchronous wait; three asks ~5 per uniform per program.
+// With the GL thread on, linkProgram also records kOpReflect behind the link: the GL thread collects the record as
+// soon as the link is done, stores it under a ticket, and programInfo(program, ticket) only waits when it is not
+// there yet (one sync per program instead of one per query); programReady(ticket) answers COMPLETION_STATUS_KHR
+// without any wait. Records are built at link time, never per frame.
+struct ReflVar { std::string name; GLint type = 0, size = 0, loc = -1; };
+struct ReflUniform { std::string name; GLint type = 0, size = 0, block = -1, offset = -1, aStride = -1, mStride = -1, rowMajor = 0; std::vector<GLint> locs; };
+struct ReflBlock { std::string name; GLint binding = 0, dataSize = 0, refV = 0, refF = 0; std::vector<GLint> indices; };
+struct ReflShader { GLuint name = 0; GLint ok = 0; std::string log; };
+struct ReflRecord {
+  uint32_t ticket = 0; GLint linked = 0, tfMode = 0; std::string log;
+  std::vector<ReflVar> attribs, varyings; std::vector<ReflUniform> uniforms; std::vector<ReflBlock> blocks; std::vector<ReflShader> shaders;
+};
+std::string programLog(GLuint p) {
+  GLint len = 0; glGetProgramiv(p, GL_INFO_LOG_LENGTH, &len); if (len <= 1) return std::string();
+  std::string s((size_t)len, '\0'); GLsizei got = 0; glGetProgramInfoLog(p, len, &got, s.data()); s.resize(got > 0 ? (size_t)got : 0); return s;
+}
+std::string shaderLog(GLuint s) {
+  GLint len = 0; glGetShaderiv(s, GL_INFO_LOG_LENGTH, &len); if (len <= 1) return std::string();
+  std::string out((size_t)len, '\0'); GLsizei got = 0; glGetShaderInfoLog(s, len, &got, out.data()); out.resize(got > 0 ? (size_t)got : 0); return out;
+}
+// On the context's thread (a GL-thread handler, or inside one glq::sync): the GL calls below run directly there.
+void collectProgram(GLuint p, ReflRecord& r) {
+  r.linked = 0; glGetProgramiv(p, GL_LINK_STATUS, &r.linked);
+  r.log = programLog(p);
+  GLuint sh[8]; GLsizei ns = 0; glGetAttachedShaders(p, 8, &ns, sh);
+  for (GLsizei i = 0; i < ns; ++i) { ReflShader s; s.name = sh[i]; glGetShaderiv(sh[i], GL_COMPILE_STATUS, &s.ok); s.log = shaderLog(sh[i]); r.shaders.push_back(std::move(s)); }
+  if (!r.linked) return;
+  std::string buf;
+  auto name = [&](GLint maxLen) { buf.assign((size_t)(maxLen > 0 ? maxLen : 0) + 1, '\0'); };
+  GLint n = 0, maxLen = 0;
+  glGetProgramiv(p, GL_ACTIVE_ATTRIBUTES, &n); glGetProgramiv(p, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, &maxLen); name(maxLen);
+  for (GLint i = 0; i < n; ++i) {
+    ReflVar v; GLsizei len = 0; GLenum type = 0;
+    glGetActiveAttrib(p, (GLuint)i, (GLsizei)buf.size(), &len, &v.size, &type, buf.data());
+    v.type = (GLint)type; v.name.assign(buf.data(), len > 0 ? (size_t)len : 0); v.loc = glGetAttribLocation(p, v.name.c_str());
+    r.attribs.push_back(std::move(v));
+  }
+  glGetProgramiv(p, GL_ACTIVE_UNIFORMS, &n); glGetProgramiv(p, GL_ACTIVE_UNIFORM_MAX_LENGTH, &maxLen); name(maxLen + 16);
+  if (n > 0) {
+    std::vector<GLuint> idx((size_t)n); for (GLint i = 0; i < n; ++i) idx[(size_t)i] = (GLuint)i;
+    std::vector<GLint> block((size_t)n), offset((size_t)n), aStride((size_t)n), mStride((size_t)n), rowMajor((size_t)n);
+    glGetActiveUniformsiv(p, n, idx.data(), GL_UNIFORM_BLOCK_INDEX, block.data()); glGetActiveUniformsiv(p, n, idx.data(), GL_UNIFORM_OFFSET, offset.data());
+    glGetActiveUniformsiv(p, n, idx.data(), GL_UNIFORM_ARRAY_STRIDE, aStride.data()); glGetActiveUniformsiv(p, n, idx.data(), GL_UNIFORM_MATRIX_STRIDE, mStride.data());
+    glGetActiveUniformsiv(p, n, idx.data(), GL_UNIFORM_IS_ROW_MAJOR, rowMajor.data());
+    for (GLint i = 0; i < n; ++i) {
+      ReflUniform u; GLsizei len = 0; GLenum type = 0;
+      glGetActiveUniform(p, (GLuint)i, (GLsizei)buf.size(), &len, &u.size, &type, buf.data());
+      u.type = (GLint)type; u.name.assign(buf.data(), len > 0 ? (size_t)len : 0);
+      const size_t k = (size_t)i; u.block = block[k]; u.offset = offset[k]; u.aStride = aStride[k]; u.mStride = mStride[k]; u.rowMajor = rowMajor[k];
+      if (u.block < 0) {
+        // Every element's location: GL does not promise consecutive ones, and WebGL's getUniformLocation("a[3]") needs them.
+        u.locs.push_back(glGetUniformLocation(p, u.name.c_str()));
+        const bool isArray = u.name.size() > 3 && u.name.compare(u.name.size() - 3, 3, "[0]") == 0;
+        if (isArray && u.size > 1) {
+          std::string el = u.name.substr(0, u.name.size() - 3);
+          for (GLint e = 1; e < u.size; ++e) u.locs.push_back(glGetUniformLocation(p, (el + "[" + std::to_string(e) + "]").c_str()));
+        }
+      }
+      r.uniforms.push_back(std::move(u));
+    }
+  }
+  glGetProgramiv(p, GL_ACTIVE_UNIFORM_BLOCKS, &n); glGetProgramiv(p, GL_ACTIVE_UNIFORM_BLOCK_MAX_NAME_LENGTH, &maxLen); name(maxLen);
+  for (GLint i = 0; i < n; ++i) {
+    ReflBlock b; GLsizei len = 0; GLint count = 0;
+    glGetActiveUniformBlockName(p, (GLuint)i, (GLsizei)buf.size(), &len, buf.data()); b.name.assign(buf.data(), len > 0 ? (size_t)len : 0);
+    glGetActiveUniformBlockiv(p, (GLuint)i, GL_UNIFORM_BLOCK_BINDING, &b.binding); glGetActiveUniformBlockiv(p, (GLuint)i, GL_UNIFORM_BLOCK_DATA_SIZE, &b.dataSize);
+    glGetActiveUniformBlockiv(p, (GLuint)i, GL_UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER, &b.refV); glGetActiveUniformBlockiv(p, (GLuint)i, GL_UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER, &b.refF);
+    glGetActiveUniformBlockiv(p, (GLuint)i, GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, &count);
+    if (count > 0) { b.indices.resize((size_t)count); glGetActiveUniformBlockiv(p, (GLuint)i, GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES, b.indices.data()); }
+    r.blocks.push_back(std::move(b));
+  }
+  glGetProgramiv(p, GL_TRANSFORM_FEEDBACK_BUFFER_MODE, &r.tfMode);
+  glGetProgramiv(p, GL_TRANSFORM_FEEDBACK_VARYINGS, &n); glGetProgramiv(p, GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH, &maxLen); name(maxLen);
+  for (GLint i = 0; i < n; ++i) {
+    ReflVar v; GLsizei len = 0; GLenum type = 0;
+    glGetTransformFeedbackVarying(p, (GLuint)i, (GLsizei)buf.size(), &len, &v.size, &type, buf.data());
+    v.type = (GLint)type; v.name.assign(buf.data(), len > 0 ? (size_t)len : 0); r.varyings.push_back(std::move(v));
+  }
+}
+// The record as one flat JS array (reflection.js, decodeProgram):
+//   [linked, log, tfMode, nAttribs, nUniforms, nBlocks, nVaryings, nShaders,
+//    attribs:  (name, type, size, location)*,
+//    uniforms: (name, type, size, blockIndex, offset, arrayStride, matrixStride, rowMajor, nLocations, location*)*,
+//    blocks:   (name, binding, dataSize, refVertex, refFragment, nIndices, uniformIndex*)*,
+//    varyings: (name, type, size)*,
+//    shaders:  (shaderName, compileStatus, log)*]
+v8::Local<v8::Value> recordToJs(v8::Isolate* iso, const ReflRecord& r) {
+  std::vector<v8::Local<v8::Value>> v;
+  auto num = [&](double d) { v.push_back(v8::Number::New(iso, d)); };
+  auto str = [&](const std::string& s) { v.push_back(jsStr(iso, s.data(), (int)s.size())); };
+  num(r.linked ? 1 : 0); str(r.log); num(r.tfMode);
+  num((double)r.attribs.size()); num((double)r.uniforms.size()); num((double)r.blocks.size()); num((double)r.varyings.size()); num((double)r.shaders.size());
+  for (auto& a : r.attribs) { str(a.name); num(a.type); num(a.size); num(a.loc); }
+  for (auto& u : r.uniforms) {
+    str(u.name); num(u.type); num(u.size); num(u.block); num(u.offset); num(u.aStride); num(u.mStride); num(u.rowMajor);
+    num((double)u.locs.size()); for (GLint l : u.locs) num(l);
+  }
+  for (auto& b : r.blocks) { str(b.name); num(b.binding); num(b.dataSize); num(b.refV); num(b.refF); num((double)b.indices.size()); for (GLint i : b.indices) num(i); }
+  for (auto& t : r.varyings) { str(t.name); num(t.type); num(t.size); }
+  for (auto& s : r.shaders) { num(s.name); num(s.ok); str(s.log); }
+  return v8::Array::New(iso, v.data(), v.size());
+}
+std::mutex g_reflMu;
+std::unordered_map<GLuint, ReflRecord> g_refl;   // program name -> the record its latest kOpReflect collected (GL thread writes)
+std::atomic<uint32_t> g_reflDone{0};             // ticket of the last kOpReflect the GL thread ran (in queue order)
+uint32_t g_reflIssued = 0;                        // host thread
+uint32_t h_reflect(const uint32_t* c) {  // [op, program, ticket]
+  ReflRecord r; r.ticket = c[2]; collectProgram(c[1], r);
+  { std::lock_guard<std::mutex> l(g_reflMu); g_refl[c[1]] = std::move(r); }
+  g_reflDone.store(c[2], std::memory_order_release);
+  return 3;
+}
+uint32_t h_reflectDrop(const uint32_t* c) { std::lock_guard<std::mutex> l(g_reflMu); g_refl.erase(c[1]); return 2; }  // [op, program]
+// reflectProgram(program): ticket — after linkProgram; 0 with the GL thread off (programInfo then collects inline).
+void f_reflectProgram(const Args& a) {
+  ARG_U32(0, program);
+  if (!queueing()) { wgl::retU(a, 0); return; }
+  const uint32_t t = ++g_reflIssued; glq::put(kOpReflect, program, t); wgl::retU(a, t);
+}
+// programReady(ticket): has the GL thread linked the program and collected its record? (COMPLETION_STATUS_KHR, no wait)
+void f_programReady(const Args& a) { ARG_U32(0, t); wgl::retB(a, t == 0 || g_reflDone.load(std::memory_order_acquire) >= t); }
+// programInfo(program, ticket = 0): the record (above). Waits for the GL thread only when its kOpReflect has not run yet.
+void f_programInfo(const Args& a) {
+  ARG_U32(0, program); GLuint ticket = 0; if (a.Length() > 1 && !wgl::argU32(a, 1, ticket)) return;
+  ReflRecord r; bool got = false;
+  if (ticket && glq::active()) {
+    if (g_reflDone.load(std::memory_order_acquire) < ticket) glq::runSync([](void*) {}, nullptr, "programInfo");
+    std::lock_guard<std::mutex> l(g_reflMu);
+    auto it = g_refl.find(program);
+    if (it != g_refl.end() && it->second.ticket == ticket) { r = std::move(it->second); g_refl.erase(it); got = true; }
+  }
+  if (!got) glq::sync("programInfo", [&] { collectProgram(program, r); });
+  a.GetReturnValue().Set(recordToJs(a.GetIsolate(), r));
+}
+// reflectDrop(program): a deleted program's record that nobody asked for (queued behind its kOpReflect).
+void f_reflectDrop(const Args& a) {
+  ARG_U32(0, program);
+  if (queueing()) glq::put(kOpReflectDrop, program); else { std::lock_guard<std::mutex> l(g_reflMu); g_refl.erase(program); }
+}
+// shaderInfo(shader): [compileStatus, log] in one call (getShaderParameter(COMPILE_STATUS) + getShaderInfoLog).
+void f_shaderInfo(const Args& a) {
+  ARG_U32(0, shader);
+  GLint ok = 0; std::string log;
+  glq::sync("shaderInfo", [&] { glGetShaderiv(shader, GL_COMPILE_STATUS, &ok); log = shaderLog(shader); });
+  v8::Isolate* iso = a.GetIsolate();
+  v8::Local<v8::Value> v[2] = {v8::Number::New(iso, ok ? 1 : 0), jsStr(iso, log.data(), (int)log.size())};
+  a.GetReturnValue().Set(v8::Array::New(iso, v, 2));
 }
 
 // ---- parameter queries ------------------------------------------------------------
@@ -1152,7 +1277,7 @@ void installWebGL(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Host
     {"readPixels", f_readPixels}, {"shaderSource", f_shaderSource}, {"getShaderInfoLog", f_getShaderInfoLog},
     {"getProgramInfoLog", f_getProgramInfoLog}, {"getShaderPrecisionFormat", f_getShaderPrecisionFormat},
     {"getActiveUniform", f_getActiveUniform}, {"getActiveAttrib", f_getActiveAttrib}, {"getAttachedShaders", f_getAttachedShaders},
-    {"getUniformLocation", f_getUniformLocation}, {"getUniformLocations", f_getUniformLocations}, {"genNames", f_genNames}, {"getUniform", f_getUniform}, {"getUniformIndices", f_getUniformIndices},
+    {"getUniformLocation", f_getUniformLocation}, {"genNames", f_genNames}, {"getUniform", f_getUniform}, {"getUniformIndices", f_getUniformIndices},
     {"getActiveUniforms", f_getActiveUniforms}, {"getActiveUniformBlockParameter", f_getActiveUniformBlockParameter},
     {"getActiveUniformBlockName", f_getActiveUniformBlockName}, {"getTransformFeedbackVarying", f_getTransformFeedbackVarying},
     {"transformFeedbackVaryings", f_transformFeedbackVaryings}, {"getTexParameter", f_getTexParameter},
@@ -1163,6 +1288,7 @@ void installWebGL(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Host
     {"multiDrawArraysWEBGL", f_multiDrawArraysWEBGL}, {"multiDrawElementsWEBGL", f_multiDrawElementsWEBGL},
     {"multiDrawArraysInstancedWEBGL", f_multiDrawArraysInstancedWEBGL}, {"multiDrawElementsInstancedWEBGL", f_multiDrawElementsInstancedWEBGL},
     {"multiDrawElementsIndirect", f_multiDrawElementsIndirect}, {"multiDrawArraysIndirect", f_multiDrawArraysIndirect}, {"multiDrawInfo", f_multiDrawInfo}, {"clearDrawingBuffer", f_clearDrawingBuffer}, {"clearFrame", f_clearFrame}, {"drawCount", f_drawCount}, {"debugSlowOps", f_debugSlowOps},
+    {"programInfo", f_programInfo}, {"reflectProgram", f_reflectProgram}, {"programReady", f_programReady}, {"reflectDrop", f_reflectDrop}, {"shaderInfo", f_shaderInfo},
   };
   for (auto& h : hand) wgl::installFn(ctx, gl, h.name, h.cb);
   // The GL thread's decoders, and the ring for the JS encoders (runtime/src/webgl/queue.gen.js).
@@ -1172,7 +1298,7 @@ void installWebGL(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Host
   glq::registerOp(kOpTexImage3D, h_texImage3D); glq::registerOp(kOpTexSubImage3D, h_texSubImage3D);
   glq::registerOp(kOpDrawBuffers, h_drawBuffers); glq::registerOp(kOpInvalidate, h_invalidate); glq::registerOp(kOpInvalidateSub, h_invalidateSub);
   glq::registerOp(kOpSaveFb, h_saveFb); glq::registerOp(kOpRestoreFb, h_restoreFb); glq::registerOp(kOpMultiDraw, h_multiDraw);
-  glq::registerOp(kOpClearFrame, h_clearFrame);
+  glq::registerOp(kOpClearFrame, h_clearFrame); glq::registerOp(kOpReflect, h_reflect); glq::registerOp(kOpReflectDrop, h_reflectDrop);
 
   if (glq::active()) {
     v8::Isolate* iso = isolateOf(ctx);

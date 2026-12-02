@@ -57,7 +57,7 @@ export function buildExtensionTable(ctx) {
     // uniform (location >= 0) or the attribute (-2) set per draw. Lists go to the loop as Int32Arrays.
     const i32 = (l) => Array.isArray(l) ? new Int32Array(l) : l
     const md = ctx._mdi
-    const loc = () => ctx._currentProgram ? ctx._currentProgram._drawIdLoc : -1
+    const loc = () => ctx._currentProgram ? ctx._drawIdLocOf(ctx._currentProgram) : -1
     return {
       multiDrawArraysWEBGL(mode, firsts, firstsOffset, counts, countsOffset, drawcount) {
         const l = loc()

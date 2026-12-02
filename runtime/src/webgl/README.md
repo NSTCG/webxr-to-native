@@ -7,7 +7,7 @@ nothing else should call it. 188 of its functions are generated from the table
 in `host/gl/webgl_table.py` (`webgl_bind.gen.cpp`, committed; re-run
 `python3 host/gl/webgl_table.py` after editing the table, `--check <ndk
 sysroot include dir>` verifies every constant against the Khronos headers) and
-50 are hand-written in `webgl_bind.cpp`; 238 in all, 13 of them extension
+58 are hand-written in `webgl_bind.cpp`; 246 in all, 13 of them extension
 entry points that exist only when the driver has the GL extension.
 
 ## Conventions
@@ -88,7 +88,7 @@ runs on the GL thread synchronously, behind whatever was recorded: correct, but 
 makes its thread wait for the GL thread to catch up. The runtime itself avoids that: the swapchain texture's
 per-frame re-attach saves and restores bindings on the GL thread (`glqSaveFb` / `glqRestoreFb`), and the
 framebuffer bindings JS records are tracked in `FB` (`_boundFb`) rather than read back. `glqSaveFb` /
-`glqRestoreFb` exist only with the thread on. The XR layer's per-frame clear (host.json `xr.clearFrame`,
+`glqRestoreFb` exist only with the thread on. Program reflection is one record per link (below), not a wait per query. The XR layer's per-frame clear (host.json `xr.clearFrame`,
 `webxr/layers.js`) is one hand-written native, `clearFrame(fbo, mask, alpha)`: a queued command whose decoder
 saves masks, scissor and clear values, clears and restores them on the GL thread; inline with the thread off.
 
@@ -152,7 +152,30 @@ multiDrawElementsInstancedWEBGL(mode, counts, countsOffset, type, offsets, offse
 multiDrawElementsIndirect(mode, type, commands: Uint32Array (5 words per draw), drawcount, flags)
 multiDrawArraysIndirect(mode, commands: Uint32Array (4 words per draw), drawcount, flags)
 multiDrawInfo(): number                             (reserved draw-id attribute location; -1 = no indirect path)
+reflectProgram(program): ticket                     after linkProgram: the GL thread collects the record behind the link (0 = thread off)
+programReady(ticket): boolean                       the GL thread has linked it and collected the record (no wait)
+programInfo(program, ticket = 0): flat array        the reflection record (layout below); waits once if its ticket has not run
+reflectDrop(program)                                a deleted program's record nobody read
+shaderInfo(shader): [compileStatus, log]
 ```
+
+**Program reflection** (`reflection.js`, WP-28c). Everything WebGL can ask about a linked program comes in one
+record: `[linked, log, tfMode, nAttribs, nUniforms, nBlocks, nVaryings, nShaders, attribs (name, type, size,
+location)*, uniforms (name, type, size, blockIndex, offset, arrayStride, matrixStride, rowMajor, nLocations,
+location*)*, blocks (name, binding, dataSize, refVertex, refFragment, nIndices, uniformIndex*)*, varyings (name, type,
+size)*, shaders (shaderName, compileStatus, log)*]`, one location per array element (`getUniformLocation("a[3]")`).
+`context.js` answers `getProgramParameter` (LINK_STATUS, ACTIVE_*, TRANSFORM_FEEDBACK_*, COMPLETION_STATUS_KHR),
+`getActiveUniform`, `getActiveAttrib`, `getUniformLocation`, `getAttribLocation`, `getUniformIndices`,
+`getActiveUniforms`, `getUniformBlockIndex`, `getActiveUniformBlock{Parameter,Name}`, `getTransformFeedbackVarying`,
+`getProgramInfoLog` and, for the attached shaders, `getShaderParameter(COMPILE_STATUS)` / `getShaderInfoLog` from it,
+with no native call; out-of-range indices are a JS-side INVALID_VALUE. The record is fetched on the first query after
+a link and dropped by the next link or `deleteProgram`; `uniformBlockBinding` updates it. With the GL thread on,
+`linkProgram` queues `kOpReflect` right behind the link, so the record is usually ready when asked for (at most one
+wait per program, where three's walk over a program used to cost ~5 waits per uniform), and COMPLETION_STATUS_KHR is
+`programReady(ticket)`, never a wait. Names starting with `webgl_` (the gl_DrawID emulation) are hidden from every
+list. DELETE_STATUS, VALIDATE_STATUS, ATTACHED_SHADERS, `getUniform`, `getAttachedShaders`, `getFragDataLocation`
+still ask GL; so does the info log after `validateProgram`. The host logs the first XR frame's syncs
+(`first xr frame: N gl-thread syncs (callers)`; the bridge's `stats` has `firstXrSyncs`).
 
 Multi-draw has two paths. **Indirect** (GL_EXT_multi_draw_indirect +
 GL_EXT_base_instance, ES 3.1; host.json `gl.multiDrawIndirect`, default on):
