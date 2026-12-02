@@ -115,8 +115,19 @@ Steady frames allocate nothing on the host side; IWER's host path allocates abou
   them, before that frame's callbacks. A frame the anchor cannot be located in leaves the space where it was.
 - Input: controllers are Touch (`oculus-touch-v3`, the registry's fallback profiles); the trigger and grip press
   at 0.7 and let go at 0.6, as Quest Browser's. Hands take Quest Browser's gamepad layout (IWER): 0 the index
-  pinch, 4 the menu gesture. The vision gaze pinch reaches the page as the right hand's tracked-pointer
+  pinch, 4 the menu gesture. In a session without `hand-tracking` a tracked hand is still listed, as a pointer
+  (`XRHostInputMode.HandPointer`, IWER 2.9): the hand profiles and gamepad, the aim ray, the palm as grip, no
+  `hand`; IWER 2.8 dropped it, so such a session had no input at all with the controllers down. The vision gaze pinch reaches the page as the right hand's tracked-pointer
   controller with no grip while that hand shows nothing else (IWER's host input has no transient-pointer yet).
+
+## IWER 2.9 (2.9.2)
+
+2.9.0's host contract only adds optional members (`XRHostBackend` anchor, depth, hit-test-scene and content-layer
+hooks, `XRHostInputMode.HandPointer`); nothing this folder used changed. What a page sees differently: `XRRay`,
+the hit-test interfaces, `XRAnchor` / `XRAnchorSet` and `XRWebGLDepthInformation` are globals, and every anchor
+call on a session without the `anchors` feature rejects with `NotSupportedError` (2.8 settled emulated ones).
+IWER hit-tests the planes and meshes `getPlanes` / `getMeshes` return, also in a session without plane or mesh
+detection, once the session has a hit-test source.
 
 ## Behaviour that changed with IWER (2026-11-10)
 

@@ -265,7 +265,9 @@ test('reset: a native reset event fires on every live reference space', async ()
 
 test('every XR class is on the global and DOMPointReadOnly is provided when missing', () => {
   const h = harness()
-  for (const n of ['XRSystem', 'XRSession', 'XRFrame', 'XRReferenceSpace', 'XRBoundedReferenceSpace', 'XRRigidTransform', 'XRView', 'XRViewerPose', 'XRInputSource', 'XRHand', 'XRJointSpace', 'XRJointPose', 'XRWebGLLayer', 'XRWebGLBinding', 'XRProjectionLayer', 'XRInputSourceEvent', 'XRInputSourcesChangeEvent', 'XRSessionEvent', 'XRReferenceSpaceEvent']) {
+  for (const n of ['XRSystem', 'XRSession', 'XRFrame', 'XRReferenceSpace', 'XRBoundedReferenceSpace', 'XRRigidTransform', 'XRView', 'XRViewerPose', 'XRInputSource', 'XRHand', 'XRJointSpace', 'XRJointPose', 'XRWebGLLayer', 'XRWebGLBinding', 'XRProjectionLayer', 'XRInputSourceEvent', 'XRInputSourcesChangeEvent', 'XRSessionEvent', 'XRReferenceSpaceEvent',
+    // IWER 2.9 host mode: hit test, anchors, depth
+    'XRRay', 'XRHitTestSource', 'XRHitTestResult', 'XRTransientInputHitTestSource', 'XRTransientInputHitTestResult', 'XRAnchor', 'XRAnchorSet', 'XRWebGLDepthInformation']) {
     assert.equal(typeof h.g[n], 'function', n)
   }
   assert.ok('createProjectionLayer' in h.g.XRWebGLBinding.prototype)

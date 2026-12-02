@@ -67,12 +67,33 @@ test('input sources: controllers appear once tracked, switch to hands, and back'
   assert.equal(s.inputSources.length, 0)
 })
 
-test('hands never appear without the hand-tracking feature', async () => {
+test('without the hand-tracking feature a tracked hand is a pointer: hand profiles and gamepad, aim ray, palm grip, pinch selects, no joints', async () => {
   const h = harness()
-  const { s, changes } = await session(h, { optionalFeatures: ['local-floor'] })
-  setHand(h.input, 0); setHand(h.input, 1)
+  const { s, changes, events } = await session(h, { optionalFeatures: ['local-floor'] })
+  const floor = await s.requestReferenceSpace('local-floor')
+  setHand(h.input, 1, { grip: [0.3, 1.0, -0.4] })
+  h.input[1 * I.STRIDE + I.AIM_POS + 2] = -0.5  // the aim apart from the grip
   h.tick()
-  assert.equal(changes.length, 0)
+  assert.deepEqual(changes.map((c) => c.added), [['right:ctrl']])
+  const src = s.inputSources[0]
+  assert.equal(src.hand ?? null, null)
+  assert.equal(src.targetRayMode, 'tracked-pointer')
+  assert.deepEqual(src.profiles, ['oculus-hand', 'generic-hand', 'generic-hand-select', 'generic-trigger'])
+  assert.equal(src.gamepad.mapping, 'xr-standard')
+  assert.equal(src.gamepad.buttons.length, 10)
+  let ray, grip
+  s.requestAnimationFrame((t, f) => { ray = f.getPose(src.targetRaySpace, floor).transform.position; grip = f.getPose(src.gripSpace, floor).transform.position })
+  h.tick()
+  near(ray.z, -0.5); near(grip.x, 0.3); near(grip.z, -0.4)
+  setHand(h.input, 1, { grip: [0.3, 1.0, -0.4], pinching: 1, pinchStrength: 1 })
+  h.tick()
+  setHand(h.input, 1, { grip: [0.3, 1.0, -0.4] })
+  h.tick()
+  assert.deepEqual(events, ['selectstart:right', 'select:right', 'selectend:right'])
+  // the hand goes: the pointer goes with it
+  clearHand(h.input, 1)
+  h.tick()
+  assert.deepEqual(changes[1].removed, ['right:ctrl'])
   assert.equal(s.inputSources.length, 0)
 })
 

@@ -1,4 +1,4 @@
-IWER, the Immersive Web Emulation Runtime 2.8.0 (npm iwer; the WebXR implementation in host-runtime.js)
+IWER, the Immersive Web Emulation Runtime 2.9.2 (npm iwer; the WebXR implementation in host-runtime.js)
 https://github.com/meta-quest/immersive-web-emulation-runtime
 Licence: MIT
 
