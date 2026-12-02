@@ -61,7 +61,7 @@ function launch({ disk = { text: null }, assets = {}, on = true } = {}) {
     let handler = null
     const raw = { init: structuredClone(opts.init), postMessage: (m, bufs) => { const c = structuredClone(m, { transfer: bufs }); hop(() => hostCb(id, c)) }, onMessage: (f) => { handler = f } }
     const portsFor = (ids) => ids.map((pid) => ({ postMessage: (d) => raw.postMessage({ __port: pid, data: d, ports: [] }) }))
-    installScope(w, { native: raw, target, hostMessage: () => {}, portsFor, transferPort: (p) => p._id })
+    installScope(w, { native: raw, target, hostMessage: () => {}, portsFor, postWithPorts: (ports, f) => f(ports.map((p) => p._id)) })
     try { new Function('self', src)(w) } catch (e) { hop(() => errCb(id, String(e))) }
     return { w, deliver: (m) => handler(m) }
   }

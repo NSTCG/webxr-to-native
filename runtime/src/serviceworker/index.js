@@ -212,7 +212,6 @@ export function install(g, { workers } = {}) {
   const transferOf = (opts) => { const list = Array.isArray(opts) ? opts : opts?.transfer ?? []; return { buffers: list.filter((t) => t instanceof ArrayBuffer), ports: list.filter((t) => t instanceof g.MessagePort) } }
   // A transferred port of a channel made in this page: its entangled peer, which stays here, talks to the service
   // worker from now on (workbox-window's messageSW keeps port1 and transfers port2; workers/ports.js).
-  const exportPort = (p, thread) => workers.transferPort(p, thread)
   class ServiceWorker extends EventTarget {
     constructor(t, v) { illegal(t); super(); this[V] = v; this._state = v.state; this.onstatechange = null; this.onerror = null }
     get scriptURL() { return this[V].scriptURL }
@@ -220,7 +219,7 @@ export function install(g, { workers } = {}) {
     postMessage(data, opts) {
       const v = this[V]; if (v.state === 'redundant') return
       const t = transferOf(opts); v.start(); if (!v.thread) return
-      v.send({ __sw: 'message', data, ports: t.ports.map((p) => exportPort(p, v.thread)), client: client() }, t.buffers)
+      workers.postWithPorts(v.thread, t.ports, (ids) => v.send({ __sw: 'message', data, ports: ids, client: client() }, t.buffers))
     }
   }
   class NavigationPreloadManager {

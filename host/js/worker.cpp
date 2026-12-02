@@ -147,6 +147,8 @@ v8::MaybeLocal<v8::Module> workerResolve(v8::Local<v8::Context> ctx, v8::Local<v
   return workerLoadModule(iso, ctx, resolveUrl(Engine::toStdString(iso, spec), ref), nullptr);
 }
 
+void installBlobStore(v8::Local<v8::Context> ctx, v8::Local<v8::Object> w);  // below: blob: URLs of scripts
+
 // ---- worker-global natives (installed in the worker isolate) ----
 struct WorkerCtx {
   Worker* w; v8::Global<v8::Function> onmessage; v8::Global<v8::Context> ctx; v8::Global<v8::Function> childMessage, childError;
@@ -206,7 +208,12 @@ void wClose(const v8::FunctionCallbackInfo<v8::Value>& a) { auto* wc = (WorkerCt
 void wFetch(const v8::FunctionCallbackInfo<v8::Value>& a) {
   // Workers fetch over the host http pool; the reply hops back through the worker's loop.
   auto* wc = (WorkerCtx*)externalValue(host::callbackData(a)); v8::Isolate* iso = a.GetIsolate(); if (!a[4]->IsFunction()) return bind::throwType(iso, "fetch(method,url,headers,body,cb)");
-  HttpRequest req; req.method = bind::string(a, 0); req.url = bind::string(a, 1); if (a[3]->IsString()) req.body = bind::string(a, 3); else { auto b = bind::bytes(a[3]); if (b.ok) req.body.assign((const char*)b.data, b.len); }
+  HttpRequest req; req.method = bind::string(a, 0); req.url = bind::string(a, 1);
+  if (a[2]->IsArray()) {  // [[name, value], ...], as the page's netFetch (js/natives.cpp)
+    v8::Local<v8::Context> ctx = iso->GetCurrentContext(); auto arr = a[2].As<v8::Array>();
+    for (uint32_t i = 0; i < arr->Length(); ++i) { v8::Local<v8::Value> kv; if (!arr->Get(ctx, i).ToLocal(&kv) || !kv->IsArray()) continue; auto p = kv.As<v8::Array>(); v8::Local<v8::Value> k, v; if (p->Get(ctx, 0).ToLocal(&k) && p->Get(ctx, 1).ToLocal(&v)) req.headers.push_back({Engine::toStdString(iso, k), Engine::toStdString(iso, v)}); }
+  }
+  if (a[3]->IsString()) req.body = bind::string(a, 3); else { auto b = bind::bytes(a[3]); if (b.ok) req.body.assign((const char*)b.data, b.len); }
   // The reply hops to this worker's loop only if the worker is still there (Alive); the callback stays in this worker's
   // table, so it is used and released on this thread, or dropped with the table before the isolate goes.
   const uint32_t rid = wc->nextFetch++; wc->fetches.emplace(rid, v8::Global<v8::Function>(iso, a[4].As<v8::Function>()));
@@ -260,7 +267,7 @@ void Worker::run() {
     bind::fn(ctx, n, "now", wNow); bind::fn(ctx, n, "log", wLog); bind::fn(ctx, n, "assetRead", wAssetRead); bind::fn(ctx, n, "assetMime", wAssetMime); bind::fn(ctx, n, "close", wClose, ext); bind::fn(ctx, n, "fetch", wFetch, ext);
     v8::Local<v8::Object> nested = bind::obj(ctx, n, "worker");
     bind::fn(ctx, nested, "spawn", wSpawn, ext); bind::fn(ctx, nested, "post", wPost, ext); bind::fn(ctx, nested, "terminate", wTerminate, ext);
-    bind::fn(ctx, nested, "onMessage", wChildMessage, ext); bind::fn(ctx, nested, "onError", wChildError, ext);
+    bind::fn(ctx, nested, "onMessage", wChildMessage, ext); bind::fn(ctx, nested, "onError", wChildError, ext); installBlobStore(ctx, nested);
     bind::setNum(ctx, n, "workerId", id); clone::install(ctx, n);
     bind::setStr(ctx, n, "url", url); bind::setStr(ctx, n, "origin", g_svc->config->at("web").s("origin", "https://app.local")); bind::setStr(ctx, n, "userAgent", "webxr-host worker");
     {  // web.remote: the same-origin prefixes fetched from the network, as in the page (fetch/index.js)
@@ -304,11 +311,13 @@ void Worker::run() {
     while (!stop) {
       std::vector<Msg> in; { std::lock_guard<std::mutex> g(mu); in.swap(inbox); }
       for (auto& m : in) {
+        if (stop) break;  // terminate() or close(): the rest of the inbox is not run
         if (wc.onmessage.IsEmpty()) continue; v8::HandleScope h2(iso); v8::TryCatch t2(iso); v8::Local<v8::Value> v;
         if (deserialize(iso, ctx, m).ToLocal(&v)) { v8::Local<v8::Value> argv[1] = {v}; (void)wc.onmessage.Get(iso)->Call(ctx, ctx->Global(), 1, argv); }
         if (t2.HasCaught() && !t2.HasTerminated()) errorUp(this, Engine::toStdString(iso, t2.Exception())); iso->PerformMicrotaskCheckpoint();
       }
-      double next = loop.runOnce(); iso->PerformMicrotaskCheckpoint();
+      if (stop) break;
+      double next = loop.runOnce(&stop); iso->PerformMicrotaskCheckpoint();
       while (v8::platform::PumpMessageLoop(Engine::platform(), iso, v8::platform::MessageLoopBehavior::kDoNotWait)) {}
       bool more; { std::lock_guard<std::mutex> g(mu); more = !inbox.empty(); }
       if (!more && !stop) { double wait = next < 0 ? 2 : std::min(next, 2.0); std::this_thread::sleep_for(std::chrono::microseconds((int)(wait * 1000))); }
@@ -324,6 +333,25 @@ void Worker::run() {
   iso->Dispose(); iso = nullptr;
   done = true;
 }
+
+// ---- blob: URLs of scripts, shared by every realm ----
+// A browser's workers share their origin's blob URL store: a page mints a URL for a worker script and posts it to a
+// worker, which starts a worker of its own from it (Emscripten's and ffmpeg.wasm's thread pools). Here each realm has
+// its own store (fetch/index.js), so the bytes of script blobs (fetch/index.js decides which) are also kept here, by
+// URL, until revokeObjectURL: blobPut(url, bytes), blobGet(url) -> ArrayBuffer | null, blobDel(url).
+std::mutex g_blobMu; std::map<std::string, std::string> g_blobUrls;
+void blobPut(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  bind::Bytes b = bind::bytes(a[1]); if (!b.ok) return;
+  std::lock_guard<std::mutex> g(g_blobMu); g_blobUrls[bind::string(a, 0)].assign((const char*)b.data, b.len);
+}
+void blobGet(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  v8::Isolate* iso = a.GetIsolate(); std::lock_guard<std::mutex> g(g_blobMu);
+  auto it = g_blobUrls.find(bind::string(a, 0)); if (it == g_blobUrls.end()) { a.GetReturnValue().SetNull(); return; }
+  auto store = v8::ArrayBuffer::NewBackingStore(iso, it->second.size()); if (!it->second.empty()) memcpy(store->Data(), it->second.data(), it->second.size());
+  a.GetReturnValue().Set(v8::ArrayBuffer::New(iso, std::move(store)));
+}
+void blobDel(const v8::FunctionCallbackInfo<v8::Value>& a) { std::lock_guard<std::mutex> g(g_blobMu); g_blobUrls.erase(bind::string(a, 0)); }
+void installBlobStore(v8::Local<v8::Context> ctx, v8::Local<v8::Object> w) { bind::fn(ctx, w, "blobPut", blobPut); bind::fn(ctx, w, "blobGet", blobGet); bind::fn(ctx, w, "blobDel", blobDel); }
 
 // ---- host-side __native.worker ----
 constexpr size_t kMaxWorkers = 64;  // each isolate reserves a 4 GB pointer cage; a runaway spawn loop must fail loudly, not abort in Isolate::New
@@ -392,6 +420,7 @@ void shutdownWorkers() {
 void installWorkers(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostServices& svc) {
   g_svc = &svc; v8::Local<v8::Object> w = bind::obj(ctx, native, "worker");
   bind::fn(ctx, w, "spawn", spawn); bind::fn(ctx, w, "post", post); bind::fn(ctx, w, "terminate", terminate); bind::fn(ctx, w, "onMessage", onMessage); bind::fn(ctx, w, "onError", onError);
+  installBlobStore(ctx, w);
   if (svc.config->at("web").bo("serviceWorker", false)) { v8::Local<v8::Object> r = bind::obj(ctx, w, "registry"); bind::fn(ctx, r, "load", registryLoad); bind::fn(ctx, r, "save", registrySave); }
 }
 

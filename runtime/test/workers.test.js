@@ -5,7 +5,7 @@ import { install as installFetch } from '../src/fetch/index.js'
 import { install as installWorkers } from '../src/workers/index.js'
 test('Worker wraps __native.worker and routes messages/ports', async () => {
   const spawned = []; let hostCb = null; const posted = []
-  const g = Object.create(null); g.__native = fakeNative({ worker: { spawn: (src, url, mod) => { spawned.push({ src, url, mod }); return 7 }, post: (id, msg, bufs) => posted.push({ id, msg, bufs }), terminate: () => {}, onMessage: (cb) => { hostCb = cb }, onError: () => {} }, assets: { read: () => null, readText: (p) => p === 'w.js' ? 'self.onmessage = e => postMessage(e.data * 2)' : null, exists: () => true, mime: () => 'text/javascript' } })
+  const g = Object.create(null); g.__native = fakeNative({ worker: { spawn: (src, url, mod) => { spawned.push({ src, url, mod }); return 7 }, post: (id, msg, bufs) => { if (msg.data === 'unclonable') throw new Error('DataCloneError'); posted.push({ id, msg, bufs }) }, terminate: () => {}, onMessage: (cb) => { hostCb = cb }, onError: () => {} }, assets: { read: () => null, readText: (p) => p === 'w.js' ? 'self.onmessage = e => postMessage(e.data * 2)' : null, exists: () => true, mime: () => 'text/javascript' } })
   g.Promise = Promise; installCore(g); installFetch(g); installWorkers(g)
   const w = new g.Worker('/w.js'); assert.equal(spawned[0].url, 'https://app.local/w.js'); assert.match(spawned[0].src, /onmessage/)
   const buf = new ArrayBuffer(8); w.postMessage({ a: 1 }, [buf]); assert.equal(posted[0].id, 7); assert.deepEqual(posted[0].msg.data, { a: 1 }); assert.equal(posted[0].bufs[0], buf)
@@ -14,12 +14,18 @@ test('Worker wraps __native.worker and routes messages/ports', async () => {
   const ch = new g.MessageChannel(); w.postMessage('p', [ch.port2]); const pid = posted[1].msg.ports[0]; assert.ok(pid)
   const onPort = new Promise(r => ch.port1.onmessage = (e) => r(e.data)); hostCb(7, { __port: pid, data: 'via port', ports: [] }); assert.equal(await onPort, 'via port')
   ch.port1.postMessage('to worker'); assert.equal(JSON.stringify(posted[2].msg), JSON.stringify({ __port: pid, data: 'to worker', ports: [] }))
+  // a message whose clone throws hands no port over: the same port goes with the next message, and port1 talks to the worker
+  const ch3 = new g.MessageChannel(); const before = posted.length
+  assert.throws(() => w.postMessage('unclonable', [ch3.port2])); assert.equal(posted.length, before)
+  w.postMessage('again', [ch3.port2]); const pid3 = posted[posted.length - 1].msg.ports[0]
+  ch3.port1.postMessage('after'); assert.equal(JSON.stringify(posted[posted.length - 1].msg), JSON.stringify({ __port: pid3, data: 'after', ports: [] }))
+  assert.throws(() => w.postMessage('twice', [ch3.port1, ch3.port1]), /DataCloneError|listed twice/)
   // a message for a port the worker sends, arriving before the message that announces the port, waits for it
   hostCb(7, { __port: 41, data: 'ahead', ports: [] }); const ahead = new Promise(r => { w.onmessage = (e) => { e.ports[0].onmessage = (m) => r(m.data) } })
   hostCb(7, { __msg: 1, data: 'port', ports: [41] }); assert.equal(await ahead, 'ahead')
   // a message port1 posted just before port2 was transferred follows port2 to the worker
-  const ch2 = new g.MessageChannel(); ch2.port1.postMessage('early'); w.postMessage('p2', [ch2.port2]); const pid2 = posted[3].msg.ports[0]
-  await new Promise(r => setTimeout(r, 5)); assert.equal(JSON.stringify(posted[4].msg), JSON.stringify({ __port: pid2, data: 'early', ports: [] }))
+  const ch2 = new g.MessageChannel(); ch2.port1.postMessage('early'); w.postMessage('p2', [ch2.port2]); const at = posted.length, pid2 = posted[at - 1].msg.ports[0]
+  await new Promise(r => setTimeout(r, 5)); assert.equal(JSON.stringify(posted[at].msg), JSON.stringify({ __port: pid2, data: 'early', ports: [] }))
   // blob worker source
   const b = new g.Blob(['postMessage(1)'], { type: 'text/javascript' }); new g.Worker(g.URL.createObjectURL(b)); assert.equal(spawned[1].src, 'postMessage(1)')
 })

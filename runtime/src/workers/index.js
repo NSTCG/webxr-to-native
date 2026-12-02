@@ -25,7 +25,9 @@ export function install(g, nested) {
       const href = new g.URL(String(url), nested ? nested.baseURL() : g.location.href).href; const isModule = opts.type === 'module'
       let src
       if (raw) src = raw.src
-      else if (href.startsWith('blob:')) { const b = g.__hostLookupObjectURL(href); if (!b) throw new g.DOMException(`Worker: unknown blob ${href}`, 'NetworkError'); src = new g.TextDecoder().decode(b._bytes()) }
+      else if (href.startsWith('blob:')) {  // this realm's, or a script blob another realm minted (W.blobGet: host/js/worker.cpp)
+        const b = g.__hostLookupObjectURL(href), shared = b ? null : W.blobGet?.(href.split('#')[0]); if (!b && !shared) throw new g.DOMException(`Worker: unknown blob ${href}`, 'NetworkError')
+        src = new g.TextDecoder().decode(b ? b._bytes() : new Uint8Array(shared)) }
       else if (href.startsWith('data:')) { const m = /^data:[^,]*?(;base64)?,(.*)$/s.exec(href); src = m[1] ? g.atob(m[2]) : decodeURIComponent(m[2]) }
       else { const origin = g.location.origin; if (!href.startsWith(origin + '/')) throw new g.DOMException('Worker: cross-origin script', 'SecurityError')
         const sw = g[SW_HOOK]; if (sw && sw.controlled(href)) { this._viaServiceWorker(sw, href, isModule); return }
@@ -43,7 +45,7 @@ export function install(g, nested) {
       }, (e) => { n.log(2, `Worker ${href}: ${e?.message ?? e}`); this._early = null; this.dispatchEvent(new g.Event('error')) })
     }
     _send(data, buffers) { if (this._early) { this._early.push([data, buffers]); return } if (this._id == null) return; if (dbg) dbg('<-', this._id, data); W.post(this._id, data, buffers) }
-    postMessage(data, transfer) { const t = split(transfer); this._send({ __msg: 1, data, ports: t.ports.map((p) => p._transfer(this._link)) }, t.buffers) }
+    postMessage(data, transfer) { const t = split(transfer); P.post(this._link, t.ports, (ids) => this._send({ __msg: 1, data, ports: ids }, t.buffers)) }
     terminate() { if (this._id == null) { this._early = null; return } W.terminate(this._id); workers.delete(this._id) }
     _onNative(msg) {
       if (dbg) dbg('->', this._id, msg)
@@ -66,7 +68,7 @@ export function install(g, nested) {
       return w
     },
     // The service-worker registry's port traffic with that thread (serviceworker/index.js).
-    transferPort: (p, w) => p._transfer(w._link),
+    postWithPorts: (w, ports, sendWith) => P.post(w._link, ports, sendWith),
     portFrom: (w, id) => P.fromLink(w._link, id),
   }
 }

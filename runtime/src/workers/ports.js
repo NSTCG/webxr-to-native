@@ -14,8 +14,9 @@
 //   - When the port already talks over a link (it came from another realm), it stays here as a relay between the two
 //     links: a page's port that a worker hands on to a nested worker reaches the page, and a nested worker's port
 //     handed up reaches the nested worker. A relay transfers the ArrayBuffers of what came over a link (its own clone) instead of copying them.
-//   - Messages that were queued on it, or are still on their way to it, follow it. They may reach the far side
-//     before the message that announces the port does: the link holds them until it does (route, fromLink).
+//   - Messages that were queued on it, or are still on their way to it, follow it, after the message that carries
+//     it. One still in flight on another link may yet arrive first: the link holds it until the port does.
+//   - Nothing is handed over until the message carrying the port has been cloned and sent (post).
 export function makePorts(g) {
   const transferList = (transfer) => Array.isArray(transfer) ? transfer : transfer?.transfer ?? []
   // The ArrayBuffers in a relayed message (its own, and those under its typed arrays), to move rather than copy. Only
@@ -35,7 +36,19 @@ export function makePorts(g) {
     }
     walk(data); return [...out]
   }
-  const send = (link, data, ports, buffers) => link.dest.send({ __port: link.id, data, ports: ports.map((p) => p._transfer(link.dest)) }, buffers)
+  // Sends a message carrying `ports` over link `dest`: sendWith(ids) does the send (the clone, which may throw). Ports
+  // are handed over only once it has succeeded, so a DataCloneError leaves every one of them as it was.
+  const post = (dest, ports, sendWith) => {
+    const seen = new Set()
+    for (const p of ports) {
+      if (p._relay || p._closed || seen.has(p)) throw new g.DOMException('A MessagePort could not be cloned because it was already transferred, closed or listed twice.', 'DataCloneError')
+      seen.add(p)
+    }
+    const ids = ports.map(() => dest.alloc())
+    sendWith(ids)
+    ports.forEach((p, i) => p._handOver(dest, ids[i]))
+  }
+  const send = (link, data, ports, buffers) => post(link.dest, ports, (ids) => link.dest.send({ __port: link.id, data, ports: ids }, buffers))
   const OWNED = Symbol('owned')
   const CLOSED = { _receive() {} }  // a closed port's id: what still comes for it is dropped, not held
 
@@ -69,10 +82,8 @@ export function makePorts(g) {
       if (!this._started && !this._onmessage) { this._queue.push(e); return }
       this.dispatchEvent(e)
     }
-    // Send this port over link `dest`: answers its id there.
-    _transfer(dest) {
-      if (this._relay || this._closed) throw new g.DOMException('A MessagePort could not be cloned because it was already transferred or closed.', 'DataCloneError')
-      const id = dest.alloc()
+    // This port went over link `dest` as `id` (post): its peer, or the link it came from, talks there from now on.
+    _handOver(dest, id) {
       if (this._peer) {
         const peer = this._peer; this._peer = null; peer._peer = null
         peer._link = { dest, id }; dest.inbound.set(id, peer)
@@ -82,7 +93,6 @@ export function makePorts(g) {
       }
       this._relay = { dest, id }
       const q = this._queue; this._queue = []; for (const e of q) send(this._relay, e.data, e.ports, e[OWNED] ? buffersIn(e.data) : [])
-      return id
     }
   }
   class MessageChannel {
@@ -109,5 +119,5 @@ export function makePorts(g) {
     else { let q = dest.early.get(msg.__port); if (!q) dest.early.set(msg.__port, q = []); q.push([msg.data, ports]) }
     return true
   }
-  return { MessagePort, MessageChannel, link, fromLink, route, transferList }
+  return { MessagePort, MessageChannel, link, fromLink, route, post, transferList }
 }

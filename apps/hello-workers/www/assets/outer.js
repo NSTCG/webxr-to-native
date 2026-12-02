@@ -24,6 +24,14 @@ const ops = {
     const c = structuredClone({ m: new Map([['k', 1]]), d: new Date(5), u: new Uint8Array([7]), b: new Blob(['blob'], { type: 'text/x-b' }) })
     return { value: { map: c.m instanceof Map && c.m.get('k') === 1, date: c.d instanceof Date && +c.d === 5, bytes: c.u instanceof Uint8Array && c.u[0] === 7, blob: c.b instanceof Blob && c.b.type === 'text/x-b' && (await c.b.text()) === 'blob' } }
   },
+  foreignBlob: async (url) => {  // a blob: URL the page minted, posted here as a string (Emscripten's thread pool)
+    const w = new Worker(url); const v = await once(w); w.terminate(); return { value: v }
+  },
+  terminateBusy: async () => {  // 20 queued jobs of 100 ms: terminate() ends the one running and runs none of the rest
+    const src = URL.createObjectURL(new Blob(["onmessage = () => { postMessage('job'); const t = Date.now(); while (Date.now() - t < 100) {} }"], { type: 'text/javascript' }))
+    const w = new Worker(src); const started = once(w); for (let i = 0; i < 20; i++) w.postMessage(i)
+    await started; const t = performance.now(); w.terminate(); return { value: Math.round(performance.now() - t) }
+  },
   closers: async () => {  // one-shot workers that close themselves: more of them than the host's limit of live workers
     const src = URL.createObjectURL(new Blob(['postMessage(1); close()'], { type: 'text/javascript' })); let n = 0
     for (let i = 0; i < 70; i++) { const w = new Worker(src); await once(w); n++ }

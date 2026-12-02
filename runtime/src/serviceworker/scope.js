@@ -3,7 +3,7 @@
 // (install, activate with waitUntil; fetch with respondWith; message) and turns the page's answers into
 // self.registration, self.serviceWorker, self.clients and skipWaiting. io: the worker prelude's internals
 // (workers/worker-global.js): native (its __native, with init.serviceWorker from the spawn), target, hostMessage,
-// portsFor, transferPort. Requests the service worker makes itself go to the assets or the network, never back to it.
+// portsFor, postWithPorts. Requests the service worker makes itself go to the assets or the network, never back to it.
 export function installScope(g, io) {
   const n = io.native, init = n.init?.serviceWorker
   if (!init) return
@@ -12,7 +12,7 @@ export function installScope(g, io) {
   target._window = g  // dom-lite's dispatch: listeners run with this = self, and self.on<type> handlers are called
   const post = (msg, buffers) => n.postMessage(msg, buffers ?? [])
   // A transferred port goes to the page through the prelude (workers/ports.js): the peer of one made here talks to the page.
-  const transferOf = (opts) => { const list = Array.isArray(opts) ? opts : opts?.transfer ?? []; return { buffers: list.filter((t) => t instanceof ArrayBuffer), ports: list.filter((t) => t instanceof g.MessagePort).map(io.transferPort) } }
+  const transferOf = (opts) => { const list = Array.isArray(opts) ? opts : opts?.transfer ?? []; return { buffers: list.filter((t) => t instanceof ArrayBuffer), ports: list.filter((t) => t instanceof g.MessagePort) } }
   const illegal = (t) => { if (t !== INTERNAL) throw new TypeError('Illegal constructor') }
 
   // ---------------------------------------------------------------------------------------------- events
@@ -87,7 +87,7 @@ export function installScope(g, io) {
   }
   class Client {
     constructor(t, s) { illegal(t); this.id = s.id; this.url = s.url; this.type = s.type; this.frameType = s.frameType; this.lifecycleState = 'active' }
-    postMessage(data, opts) { const t = transferOf(opts); post({ __sw: 'post', client: this.id, data, ports: t.ports }, t.buffers) }
+    postMessage(data, opts) { const t = transferOf(opts); io.postWithPorts(t.ports, (ids) => post({ __sw: 'post', client: this.id, data, ports: ids }, t.buffers)) }
   }
   class WindowClient extends Client {
     constructor(t, s) { super(t, s); this.visibilityState = s.visibilityState; this.focused = s.focused; this.ancestorOrigins = [] }

@@ -36,6 +36,11 @@ r = await ask('relay', null, [ch.port2]); const got = await relayed
 check("the page's MessagePort, handed on to a nested worker, reaches it", got === 'via port', show({ ...r, got }))
 r = await ask('clone'); const cv = r.value ?? {}
 check('structuredClone in a worker keeps Maps, Dates, typed arrays and Blobs', cv.map && cv.date && cv.bytes && cv.blob, show(r))
+const pageUrl = URL.createObjectURL(new Blob(['postMessage("from the page\'s blob")'], { type: 'text/javascript' }))
+r = await ask('foreignBlob', pageUrl)
+check("a nested worker starts from a blob: URL the page minted", r.value === "from the page's blob", show(r))
+r = await ask('terminateBusy')
+check('terminate() does not wait for the jobs still queued', r.value < 150, show(r))
 r = await ask('closers')
 check('workers that close themselves leave the host room for more', r.value === 70, show(r))
 r = await ask('fetchTerminate')

@@ -36,7 +36,7 @@ g.ImageData = makeImageData(g)  // the MSDF worker posts its atlas back as one
 installStorage(g)  // IndexedDB + Cache API, as in the page (only with __native.storage: host.json storage)
 // importScripts: same-origin assets, blob: URLs minted in this worker (three-mesh-bvh / troika rehydrate their module source that way) and data: URLs.
 const scriptSource = (href) => {
-  if (href.startsWith('blob:')) { const b = lookupObjectURL(href); return b ? new g.TextDecoder().decode(b._bytes()) : null }
+  if (href.startsWith('blob:')) { const b = lookupObjectURL(href), shared = b ? null : n.worker?.blobGet?.(href.split('#')[0]); return b ? new g.TextDecoder().decode(b._bytes()) : shared ? new g.TextDecoder().decode(new Uint8Array(shared)) : null }
   if (href.startsWith('data:')) { const m = /^data:[^,]*?(;base64)?,(.*)$/s.exec(href); return m ? (m[1] ? atob(m[2]) : decodeURIComponent(m[2])) : null }
   return href.startsWith(n.origin + '/') ? g.__native.assets.readText(href.slice(n.origin.length + 1).split(/[?#]/)[0]) : null
 }
@@ -47,10 +47,10 @@ const target = new ev.EventTarget()
 const P = makePorts(g)
 const parent = P.link((m, b) => n.postMessage(m, b ?? []), 'worker')
 const { MessagePort, MessageChannel } = P
-const transferPort = (p) => p._transfer(parent)
+const postWithPorts = (ports, sendWith) => P.post(parent, ports, sendWith)
 g.MessagePort = MessagePort; g.MessageChannel = MessageChannel
 g.addEventListener = (...a) => target.addEventListener(...a); g.removeEventListener = (...a) => target.removeEventListener(...a); g.dispatchEvent = (e) => target.dispatchEvent(e)
-g.postMessage = (data, transfer) => { const list = P.transferList(transfer); const bufs = list.filter(t => t instanceof ArrayBuffer); const ps = list.filter(t => t instanceof MessagePort).map(transferPort); n.postMessage({ __msg: 1, data, ports: ps }, bufs) }
+g.postMessage = (data, transfer) => { const list = P.transferList(transfer); const bufs = list.filter(t => t instanceof ArrayBuffer); postWithPorts(list.filter(t => t instanceof MessagePort), (ids) => n.postMessage({ __msg: 1, data, ports: ids }, bufs)) }
 g.close = () => n.close()
 const portsFor = (ids) => (ids ?? []).map((id) => P.fromLink(parent, id))
 function hostMessage(msg) {
@@ -65,4 +65,4 @@ installWorkers(g, { ports: P, baseURL: () => g.__hostBaseURL })
 // What a worker flavour bundled on top of this prelude takes over (the service worker scope, runtime/src/serviceworker):
 // the raw natives, the global's event target, this prelude's message handling, the ports that arrive with a message
 // and how a port is sent to the parent.
-export const internals = { native: n, target, hostMessage, portsFor, transferPort }
+export const internals = { native: n, target, hostMessage, portsFor, postWithPorts }
