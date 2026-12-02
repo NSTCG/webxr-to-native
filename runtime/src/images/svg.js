@@ -349,8 +349,9 @@ export function svgSource(g, bytes, width, height) {
 }
 
 // decodeBytes for any picture: an SVG is normalised first, and its result carries `svg` (svgSource) for rescaling.
-export function decodeImage(g, bytes) {
-  if (!isSvg(bytes)) return decodeBytes(g, bytes)
+// `options`: createImageBitmap's, for the host to apply while it decodes (pixels.js decodeBytes); not for SVG.
+export function decodeImage(g, bytes, options) {
+  if (!isSvg(bytes)) return decodeBytes(g, bytes, options)
   const doc = normalizeSvg(g, bytes)
   return decodeBytes(g, doc).then(px => { px.svg = svgSource(g, doc, px.width, px.height); return px })
 }

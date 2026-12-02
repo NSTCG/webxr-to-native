@@ -32,7 +32,7 @@ std::string Assets::mime(const std::string& p) {
   if (e == "js" || e == "mjs") return "text/javascript"; if (e == "wasm") return "application/wasm"; if (e == "json") return "application/json";
   if (e == "html") return "text/html"; if (e == "css") return "text/css"; if (e == "txt") return "text/plain"; if (e == "glb") return "model/gltf-binary";
   if (e == "gltf") return "model/gltf+json"; if (e == "ktx2") return "image/ktx2"; if (e == "png") return "image/png"; if (e == "jpg" || e == "jpeg") return "image/jpeg";
-  if (e == "webp") return "image/webp"; if (e == "svg") return "image/svg+xml"; if (e == "ogg") return "audio/ogg"; if (e == "mp3") return "audio/mpeg"; if (e == "wav") return "audio/wav";
+  if (e == "webp") return "image/webp"; if (e == "gif") return "image/gif"; if (e == "bmp") return "image/bmp"; if (e == "svg") return "image/svg+xml"; if (e == "ogg") return "audio/ogg"; if (e == "mp3") return "audio/mpeg"; if (e == "wav") return "audio/wav";
   if (e == "webm") return "video/webm"; if (e == "weba") return "audio/webm"; if (e == "opus") return "audio/ogg";
   if (e == "ttf") return "font/ttf"; if (e == "woff2") return "font/woff2"; if (e == "bin") return "application/octet-stream";
   return "application/octet-stream";

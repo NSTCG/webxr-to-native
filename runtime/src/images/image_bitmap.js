@@ -1,12 +1,17 @@
 // ImageBitmap + createImageBitmap. A bitmap is width, height and `__rgba`
 // (top-down RGBA8), with imageOrientation and premultiplyAlpha APPLIED at
 // creation, as the browser does, so texImage2D's upload is a straight copy.
+// imageOrientation (HTML: 'from-image' | 'flipY'; 'none' was renamed 'from-image'
+// and is accepted as that, as Chrome does: MDN still describes it as EXIF ignored,
+// Chrome 14x shows an Exif-6 JPEG rotated under 'none'): both apply the EXIF
+// orientation, flipY then flips (apps/hello-images checks it, 21/21 in Chrome). A Blob is decoded with the crop, resize, flip and premultiply done
+// on the host's image pool (pixels.js decodeBytes), not here.
 import { crop, domError, flipRows, isBlobLike, premultiply, scaleNearest } from './pixels.js'
 import { decodeImage } from './svg.js'
 
 const KEY = Symbol('ImageBitmap.create')
 
-const ORIENTATIONS = ['none', 'flipY', 'from-image']
+const ORIENTATIONS = ['from-image', 'flipY', 'none']  // the first is the default
 const PREMULTIPLY = ['none', 'premultiply', 'default']
 const COLORSPACE = ['none', 'default']
 const QUALITY = ['low', 'medium', 'high', 'pixelated']
@@ -27,10 +32,11 @@ export function makeImageBitmap(g) {
   // Internal: a bitmap over pixels the caller already owns (no copy).
   function newBitmap(width, height, rgba, premultiplied) { return new ImageBitmap(KEY, width, height, rgba, premultiplied) }
 
-  // { width, height, rgba, premultiplied } for any accepted source, as a promise.
-  function pixelsOf(image) {
+  // { width, height, rgba, premultiplied, formatted? } for any accepted source, as a promise. A Blob's bytes go to
+  // the host with `native` (createImageBitmap's options as the host reads them) and come back formatted.
+  function pixelsOf(image, native) {
     if (image === null || image === undefined) return Promise.reject(new TypeError('createImageBitmap: the source is not an image'))
-    if (isBlobLike(image)) return Promise.resolve(image.arrayBuffer()).then(buf => decodeImage(g, new Uint8Array(buf)))
+    if (isBlobLike(image)) return Promise.resolve(image.arrayBuffer()).then(buf => decodeImage(g, new Uint8Array(buf), native))
     if (image instanceof ImageBitmap) {
       if (!image.__rgba) return Promise.reject(domError(g, 'InvalidStateError', 'createImageBitmap: the ImageBitmap is closed'))
       return Promise.resolve({ width: image.width, height: image.height, rgba: image.__rgba, premultiplied: image.__premultiplied })
@@ -87,13 +93,19 @@ export function makeImageBitmap(g) {
       if (sw < 0) { sx += sw; sw = -sw }
       if (sh < 0) { sy += sh; sh = -sh }
     }
-    return pixelsOf(image).then(src => {
+    // orientation: 'none' is 'from-image' (renamed in HTML), so only flipY differs.
+    const hostOpts = { orientation: orientation === 'flipY' ? 1 : 0, quality: QUALITY.indexOf(quality), premultiply: premul === 'premultiply' }
+    if (sw !== undefined) hostOpts.crop = [sx, sy, sw, sh]
+    if (resizeW !== undefined) hostOpts.resizeWidth = resizeW
+    if (resizeH !== undefined) hostOpts.resizeHeight = resizeH
+    return pixelsOf(image, hostOpts).then(src => {
+      if (src.formatted) return new ImageBitmap(KEY, src.width, src.height, src.rgba, src.premultiplied)  // the host's own buffer
       let { width, height, rgba } = src
       if (sw !== undefined) { rgba = crop(rgba, width, height, sx, sy, sw, sh); width = sw; height = sh }
       else rgba = rgba.slice()  // a bitmap never aliases its source
       if (resizeW !== undefined || resizeH !== undefined) {
-        const nw = resizeW !== undefined ? resizeW : Math.max(1, Math.round(resizeH * width / height))
-        const nh = resizeH !== undefined ? resizeH : Math.max(1, Math.round(resizeW * height / width))
+        const nw = resizeW !== undefined ? resizeW : Math.max(1, Math.ceil(resizeH * width / height))  // rounded up, as the spec says
+        const nh = resizeH !== undefined ? resizeH : Math.max(1, Math.ceil(resizeW * height / width))
         if (nw !== width || nh !== height) {
           const native = g.__native && g.__native.img
           if (quality !== 'pixelated' && native && typeof native.resize === 'function') {
