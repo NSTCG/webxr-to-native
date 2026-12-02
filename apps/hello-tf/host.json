@@ -1,0 +1,7 @@
+{
+  "app": { "name": "hello-tf", "package": "gg.dmnshd.webxrhost.hellotf" },
+  "mode": "js",
+  "web": { "origin": "https://app.local", "query": "" },
+  "xr": { "autoEnter": true, "preferredRate": 72, "foveation": 1 },
+  "debug": { "inspector": true, "port": 9241 }
+}
