@@ -7,9 +7,15 @@
 #endif
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <algorithm>
 
 namespace host {
+
+// XR_KHR_convert_timespec_time without XR_USE_TIMESPEC (openxr_platform.h is included by the header, shared with
+// the window hosts' implementations): its one entry point this file uses.
+static const char* kTimespecExt = "XR_KHR_convert_timespec_time";
+typedef XrResult(XRAPI_PTR* PfnTimeToTimespec)(XrInstance, XrTime, struct timespec*);
 
 const char* xrResultName(XrInstance inst, XrResult r) {
   static char buf[XR_MAX_RESULT_STRING_SIZE];
@@ -52,6 +58,9 @@ bool OpenXrDevice::createInstance(android_app* app) {
   opt(XR_EXT_LOCAL_FLOOR_EXTENSION_NAME, extLocalFloor_);
 #ifdef __ANDROID__
   opt(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME, extThread_);
+#endif
+#ifndef _WIN32
+  opt(kTimespecExt, extTimespec_);
 #endif
   opt(XR_FB_FOVEATION_EXTENSION_NAME, extFoveation_);
   bool fovCfg = false; opt(XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME, fovCfg);
@@ -137,6 +146,7 @@ bool OpenXrDevice::createInstance(android_app* app) {
   HOST_LOGI("recommended eye buffer %dx%d (max %ux%u), samples %u", recW_, recH_, viewConfigs_[0].maxImageRectWidth, viewConfigs_[0].maxImageRectHeight, viewConfigs_[0].recommendedSwapchainSampleCount);
 
   if (extThread_) xrGetInstanceProcAddr(instance_, "xrSetAndroidApplicationThreadKHR", &pfnSetThread_);
+  if (extTimespec_ && XR_FAILED(xrGetInstanceProcAddr(instance_, "xrConvertTimeToTimespecTimeKHR", &pfnTimeToTimespec_))) pfnTimeToTimespec_ = nullptr;
   if (extRefresh_) {
     xrGetInstanceProcAddr(instance_, "xrEnumerateDisplayRefreshRatesFB", (PFN_xrVoidFunction*)&pfnEnumRates_);
     xrGetInstanceProcAddr(instance_, "xrGetDisplayRefreshRateFB", (PFN_xrVoidFunction*)&pfnGetRate_);
@@ -459,6 +469,12 @@ bool OpenXrDevice::beginWaited(XrFrameInfo& out, double loopNowMs) {
   return true;
 }
 
+void OpenXrDevice::setClockOrigin(double loopNowMs) {
+  clockOriginMs_ = (double)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 1e6 - loopNowMs;
+  clockOrigin_ = true;
+  HOST_LOGI("display time: %s", pfnTimeToTimespec_ ? "XrTime on the loop clock (XR_KHR_convert_timespec_time)" : "now + one period (no XR_KHR_convert_timespec_time)");
+}
+
 static double xrNowMs() { return (double)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 1000.0; }
 
 bool OpenXrDevice::beginOnly() {
@@ -474,8 +490,15 @@ void OpenXrDevice::locateWaited(XrFrameInfo& out, double loopNowMs) {
   const double tC = xrNowMs();
   perfFrame(frameState_.predictedDisplayTime, frameState_.predictedDisplayPeriod);
   out.displayTime = frameState_.predictedDisplayTime; out.shouldRender = frameState_.shouldRender;
-  // Map the predicted time onto the loop clock: now + (predicted - now_xr). xrConvertTime is an extension; approximate with the period.
-  out.displayTimeMs = loopNowMs + frameState_.predictedDisplayPeriod / 1e6;
+  // The predicted display time on the loop's clock (performance.now), what a browser hands rAF: XrTime converted to
+  // CLOCK_MONOTONIC where the runtime can, else now + one period. Never equal to or before the last one handed out.
+  double ms = loopNowMs + frameState_.predictedDisplayPeriod / 1e6;
+  if (pfnTimeToTimespec_ && clockOrigin_) {
+    struct timespec ts {};
+    if (XR_SUCCEEDED(((PfnTimeToTimespec)pfnTimeToTimespec_)(instance_, frameState_.predictedDisplayTime, &ts))) ms = (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6 - clockOriginMs_;
+  }
+  if (lastDisplayMs_ >= 0 && !(ms > lastDisplayMs_)) ms = lastDisplayMs_ + 0.001;
+  out.displayTimeMs = lastDisplayMs_ = ms;
   XrSpace base = baseSpace();
   XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO}; li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO; li.displayTime = out.displayTime; li.space = base;
   XrViewState vs{XR_TYPE_VIEW_STATE}; XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}}; uint32_t nv = 0;

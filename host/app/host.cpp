@@ -88,6 +88,7 @@ bool Host::startXrInstance() {
   xr_.setRenderModels(config_.at("xr").bo("renderModels", false));
   xr_.setSharedSpaces(config_.at("xr").bo("sharedSpaces", false));
   if (!xr_.createInstance(app_)) return false;
+  xr_.setClockOrigin(loop_.now());
   { const Json& x = config_.at("xr"); const Json& p = x.at("perf"); PerfConfig pc;
     std::string lvl = p.s("start", "sustained_high");
     pc.startLevel = lvl == "boost" ? XR_PERF_SETTINGS_LEVEL_BOOST_EXT : lvl == "sustained_low" ? XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT : lvl == "power_savings" ? XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT : XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
