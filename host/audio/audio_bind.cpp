@@ -154,6 +154,13 @@ void scheduleParam(const Args& a) {
   int op = bind::i32(a, 2); if (op < 0 || op > 3) { a.GetReturnValue().Set(false); return; }
   c->schedule(slot, idx, (EvType)op, bind::num(a, 3), bind::num(a, 4), bind::num(a, 5)); a.GetReturnValue().Set(true);
 }
+// scheduleCurve(node, name, Float32Array, startTime, duration): setValueCurveAtTime, the values copied (the runtime
+// checked the spec's errors; the graph refuses an overlap anyway).
+void scheduleCurve(const Args& a) {
+  ContextBase* c; uint32_t slot; int idx; if (!paramOf(a, 0, 1, &c, &slot, &idx) || a.Length() < 5 || !a[2]->IsFloat32Array()) { a.GetReturnValue().Set(false); return; }
+  bind::Bytes b = bind::bytes(a[2]); if (!b.ok || b.len < 2 * sizeof(float)) { a.GetReturnValue().Set(false); return; }
+  c->scheduleCurve(slot, idx, (const float*)b.data, (uint32_t)(b.len / sizeof(float)), bind::num(a, 3), bind::num(a, 4)); a.GetReturnValue().Set(true);
+}
 void cancelScheduled(const Args& a) { ContextBase* c; uint32_t slot; int idx; if (paramOf(a, 0, 1, &c, &slot, &idx)) c->cancel(slot, idx, bind::num(a, 2)); }
 void cancelAndHold(const Args& a) { ContextBase* c; uint32_t slot; int idx; if (paramOf(a, 0, 1, &c, &slot, &idx)) c->cancelHold(slot, idx, bind::num(a, 2)); }
 void start(const Args& a) { uint32_t slot; ContextBase* c = g->ctxOf(H(a, 0), &slot); if (c) c->start(slot, bind::num(a, 1), bind::num(a, 2), bind::num(a, 3)); }
@@ -312,7 +319,7 @@ void installAudio(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Host
   bind::fn(ctx, o, "disconnect", disconnect); bind::fn(ctx, o, "disconnectParam", disconnectParam);
   bind::fn(ctx, o, "setProp", setProp); bind::fn(ctx, o, "getProp", getProp);
   bind::fn(ctx, o, "setParam", setParam); bind::fn(ctx, o, "paramValue", paramValue);
-  bind::fn(ctx, o, "scheduleParam", scheduleParam); bind::fn(ctx, o, "cancelScheduled", cancelScheduled); bind::fn(ctx, o, "cancelAndHold", cancelAndHold);
+  bind::fn(ctx, o, "scheduleParam", scheduleParam); bind::fn(ctx, o, "scheduleCurve", scheduleCurve); bind::fn(ctx, o, "cancelScheduled", cancelScheduled); bind::fn(ctx, o, "cancelAndHold", cancelAndHold);
   bind::fn(ctx, o, "start", start); bind::fn(ctx, o, "stop", stop); bind::fn(ctx, o, "onEnded", onEnded); bind::fn(ctx, o, "setBuffer", setBuffer);
   bind::fn(ctx, o, "createBuffer", createBuffer); bind::fn(ctx, o, "bufferInfo", bufferInfo); bind::fn(ctx, o, "channelData", channelData);
   bind::fn(ctx, o, "releaseBuffer", releaseBuffer); bind::fn(ctx, o, "detach", detach);

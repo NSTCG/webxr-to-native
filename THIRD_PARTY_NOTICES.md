@@ -39,12 +39,14 @@ the matching texts from `licenses/` in a `LICENSES/` folder.
 | [V8](https://v8.dev) | Android 14.9.207.39 (NativeScript's build); macOS/Linux Homebrew 15.6; Windows NuGet 13.0.245.25; iOS/visionOS 15.6.75.19 from source, or npm `v8-ios` 11.110.1 | BSD-3-Clause, with fdlibm and Strongtalk notices | `tools/setup*.sh` | all |
 | Code built into V8: Abseil, Dragonbox, fast_float, FP16, Highway, inspector_protocol, LLVM libc, PartitionAlloc, rapidhash, simdutf, SipHash, UTF-8 decoder, zlib | as pinned by V8 | Apache-2.0, BSL-1.0, MIT, BSD-3-Clause, BSD-2-Clause, CC0-1.0, Zlib | inside V8 | all |
 | [ICU](https://icu.unicode.org) | as built with V8 (Android: 77.1) | Unicode-3.0 | inside V8 / `icudtl.dat` | macOS, Windows, Linux, iOS, visionOS; Android games with `js.intl` |
-| [stb](https://github.com/nothings/stb) (image, image_write, vorbis, truetype) | commit `f0569113` | MIT OR Unlicense | `tools/setup.sh` | all |
+| [stb](https://github.com/nothings/stb) (image, image_write, truetype) | commit `f0569113` | MIT OR Unlicense | `tools/setup.sh` | all |
 | [nanosvg](https://github.com/memononen/nanosvg) | commit `239e102e` | Zlib | `tools/setup.sh` | games with `web.svg` |
 | [SQLite](https://sqlite.org) | 3.54.1 | blessing (public domain) | `tools/setup-storage.sh`, on first need | games with `storage.indexedDB` or `storage.cache` |
 | [libvpx](https://chromium.googlesource.com/webm/libvpx) (VP8 and VP9 decoders) | Android 1.17.0; macOS/Linux the system's (Homebrew, the distribution) | BSD-3-Clause, with a patent grant | Android: `tools/setup-video.sh`, on first need; macOS/Linux: pkg-config | games with `video.elements` |
 | [dr_mp3](https://github.com/mackron/dr_libs) | 0.7.4 | Unlicense OR MIT-0 | `tools/setup.sh` | all |
 | [Opus](https://opus-codec.org) (decoder) | 1.5.2 | BSD-3-Clause | `tools/setup.sh` | all |
+| [libogg](https://xiph.org/ogg/) | 1.3.6 | BSD-3-Clause | `tools/setup-vorbis.sh` (run by `tools/setup.sh`) | all |
+| [libvorbis](https://xiph.org/vorbis/) with libvorbisfile (decoder) | 1.3.7 | BSD-3-Clause | `tools/setup-vorbis.sh` (run by `tools/setup.sh`) | all |
 | [libwebp](https://chromium.googlesource.com/webm/libwebp) (decoder) | 1.5.0 | BSD-3-Clause, with a patent grant | `tools/setup.sh` | all |
 | [Khronos OpenXR loader](https://github.com/KhronosGroup/OpenXR-SDK) | 1.1.49 | Apache-2.0 | Maven Central AAR | Quest |
 | Meta Platform SDK loader (`libovrplatformloader.so`, from `com.meta.horizon.platform.ovr:android-platform-sdk`) | 77.0.1 | [Meta Platform Technologies SDK License Agreement](https://developer.oculus.com/licenses/oculussdk/) (not open source) | Maven Central AAR, `tools/setup.sh` | Quest games with `app.metaAppId` |

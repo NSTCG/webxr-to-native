@@ -101,6 +101,10 @@ class OpenXrDevice {
   // thread when the previous frame's commands and submit have run.
   bool beginOnly();
   void locateWaited(XrFrameInfo& out, double loopNowMs);
+  // The host loop's clock (performance.now): call once with loop.now(); XrFrameInfo::displayTimeMs is then the
+  // predicted display time converted onto it through XR_KHR_convert_timespec_time (CLOCK_MONOTONIC, which the loop's
+  // steady_clock is), else approximated as now + one period. Strictly increasing either way.
+  void setClockOrigin(double loopNowMs);
   void acquire(XrFrameInfo& out);
   void endFrame(const XrFrameInfo& f, bool submit);
 
@@ -220,6 +224,7 @@ class OpenXrDevice {
   XrViewConfigurationView viewConfigs_[2];
   XrCompositionLayerProjectionView projViews_[2];
   bool extThread_ = false; PFN_xrVoidFunction pfnSetThread_ = nullptr;
+  bool extTimespec_ = false; PFN_xrVoidFunction pfnTimeToTimespec_ = nullptr; double clockOriginMs_ = 0; bool clockOrigin_ = false; double lastDisplayMs_ = -1;
   bool extRefresh_ = false, extFoveation_ = false, extHand_ = false, extColorSpace_ = false, extHandAim_ = false, extSwapUpdate_ = false;
   PFN_xrEnumerateDisplayRefreshRatesFB pfnEnumRates_ = nullptr;
   PFN_xrGetDisplayRefreshRateFB pfnGetRate_ = nullptr;

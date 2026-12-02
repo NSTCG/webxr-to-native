@@ -52,15 +52,14 @@ void Http::worker() {
   }
 }
 
-// Redirects come back as responses (the session follows none) and are followed here one hop at a time, each
-// target checked against network.allow (and kept to http/https), as mac/http_curl.cpp does. A 303, or a 301/302
-// answering a POST, goes on as a GET without the body; 307/308 keep the method and body.
+// Redirects come back as responses (the session follows none) and are followed here one hop at a time through
+// Http::redirect (net/http_common.cpp), as net/http_curl.cpp does.
 HttpResponse Http::perform(JNIEnv*, const HttpRequest& r) {
   HttpResponse out;
   if (!g_session) { out.error = "WinHTTP unavailable"; return out; }
-  std::string url = r.url, method = r.method; bool sendBody = !r.body.empty();
+  std::string url = r.url, method = r.method; bool sendBody = !r.body.empty(), dropAuth = false;
   for (int hop = 0; ; ++hop) {
-    out = HttpResponse{};
+    out = HttpResponse{}; out.url = url;
     std::wstring wurl = wide(url);
     URL_COMPONENTS uc{}; uc.dwStructSize = sizeof uc; uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUrlPathLength = uc.dwExtraInfoLength = (DWORD)-1;
     if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc) || (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS)) { out.error = "unsupported URL: " + url; return out; }
@@ -72,7 +71,7 @@ HttpResponse Http::perform(JNIEnv*, const HttpRequest& r) {
     HINTERNET req = WinHttpOpenRequest(conn, wide(method).c_str(), path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
     if (!req) { out.error = lastError("open request"); WinHttpCloseHandle(conn); return out; }
     { std::lock_guard<std::mutex> g(mu_); if (stop_) { WinHttpCloseHandle(req); WinHttpCloseHandle(conn); out.error = "cancelled"; return out; } inflight_.push_back(req); }  // shutdown closes it, which fails the calls below
-    std::wstring headers; for (auto& h : r.headers) headers += wide(h.first) + L": " + wide(h.second) + L"\r\n";
+    std::wstring headers; for (auto& h : r.headers) if (sendsHeader(h.first, dropAuth)) headers += wide(h.first) + L": " + wide(h.second) + L"\r\n";
     const bool sent = WinHttpSendRequest(req, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(), headers.empty() ? 0 : (DWORD)-1,
                                          sendBody ? (LPVOID)r.body.data() : WINHTTP_NO_REQUEST_DATA, sendBody ? (DWORD)r.body.size() : 0, sendBody ? (DWORD)r.body.size() : 0, 0);
     std::string next;
@@ -126,9 +125,7 @@ HttpResponse Http::perform(JNIEnv*, const HttpRequest& r) {
     bool mine; { std::lock_guard<std::mutex> g(mu_); auto it = std::find(inflight_.begin(), inflight_.end(), (void*)req); mine = it != inflight_.end(); if (mine) inflight_.erase(it); }
     if (mine) WinHttpCloseHandle(req); WinHttpCloseHandle(conn);  // not mine: shutdown closed it
     if (!out.error.empty() || next.empty()) return out;
-    if (hop >= 10) { out.error = "too many redirects"; return out; }
-    if (!allowed(next)) { out = HttpResponse{}; out.error = "redirect blocked by network.allow: " + next; return out; }
-    if (out.status == 303 || ((out.status == 301 || out.status == 302) && method == "POST")) { method = "GET"; sendBody = false; }
+    if (!redirect(hop, r.url, next, out.status, method, sendBody, dropAuth, out)) return out;
     url = next;
   }
 }

@@ -97,11 +97,14 @@ bool RealtimeContext::openStream(double preferredRate) {
   b.setDirection(oboe::Direction::Output)->setPerformanceMode(oboe::PerformanceMode::LowLatency)
    ->setSharingMode(oboe::SharingMode::Shared)->setFormat(oboe::AudioFormat::Float)->setChannelCount(2)
    ->setUsage(oboe::Usage::Game)->setFormatConversionAllowed(true)->setChannelConversionAllowed(true)
-   ->setSampleRate((int32_t)graph_->sampleRate())->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium)
-   ->setDataCallback(this)->setErrorCallback(this);
+   ->setSampleRate((int32_t)graph_->sampleRate())->setSampleRateConversionQuality(oboe::SampleRateConversionQuality::Medium);
   (void)preferredRate;
+  // A fresh callbacks object per stream: a late error from a stream let go of cannot touch this context.
+  auto cb = std::make_shared<OboeCallbacks>(); cb->owner.store(this);
+  b.setDataCallback(cb)->setErrorCallback(cb);
   oboe::Result r = b.openStream(stream_);
-  if (r != oboe::Result::OK) { HOST_LOGE("audio: openStream failed: %s", oboe::convertToText(r)); stream_.reset(); return false; }
+  if (r != oboe::Result::OK) { HOST_LOGE("audio: openStream failed: %s", oboe::convertToText(r)); cb->detach(); stream_.reset(); return false; }
+  callbacks_ = cb;
   HOST_LOGI("audio: stream %d Hz, %d ch, burst %d, %s", stream_->getSampleRate(), stream_->getChannelCount(), stream_->getFramesPerBurst(),
             stream_->getAudioApi() == oboe::AudioApi::AAudio ? "AAudio" : "OpenSLES");
   return true;
@@ -267,7 +270,7 @@ bool RealtimeContext::issue(const Command& c) {
   // No callback is draining: there is no stream, pauseOutput stopped it, or suspend() stopped it (Howler
   // auto-suspends after 30 s of silence). Applying here keeps the edits; queueing them would fill the ring and
   // then sleep this thread on every one (a frame of parameter automation becomes hundreds of milliseconds).
-  if (!hasDevice_ || paused_.load() || !running_.load()) {
+  if (!hasDevice_ || needReopen_.load() || paused_.load() || !running_.load()) {  // needReopen_: the stream died (its callback is out)
     Command q; while (cmds_.pop(q)) graph_->apply(q);
     graph_->apply(c); return true;
   }
@@ -293,12 +296,16 @@ bool RealtimeContext::issue(const Command& c) {
 }
 
 bool RealtimeContext::resume() {
+  if (closed_) return false;
+  wantRunning_ = true;
+  if (!hasDevice_) return true;  // starts once tick() has the device back
 #ifdef __ANDROID__
   if (!stream_) return false;
   oboe::Result r = stream_->requestStart();
   // Already started: resume() after a stall recovery, or a second resume(), is not a failure.
   if (r == oboe::Result::ErrorInvalidState && stream_->getState() == oboe::StreamState::Started) { running_.store(true); return true; }
-  if (r != oboe::Result::OK) { HOST_LOGW("audio: requestStart: %s", oboe::convertToText(r)); return false; }
+  // A stream that died without an error callback (disconnected while paused): reopened by tick(), started then.
+  if (r != oboe::Result::OK) { HOST_LOGW("audio: requestStart: %s; reopening", oboe::convertToText(r)); needReopen_.store(true); return true; }
   running_.store(true); return true;
 #elif defined(__APPLE__)
   if (!unit_ || AudioOutputUnitStart((AudioComponentInstance)unit_) != noErr) return false;
@@ -315,6 +322,9 @@ bool RealtimeContext::resume() {
 #endif
 }
 bool RealtimeContext::suspend() {
+  if (closed_) return false;
+  wantRunning_ = false;
+  if (!hasDevice_) return true;
 #ifdef __ANDROID__
   if (!stream_) return false;
   // requestPause is asynchronous: the callback can still be inside the graph. Stop it draining first (issue()
@@ -341,6 +351,7 @@ void RealtimeContext::close() {
   for (size_t i = 0; i < g_live.size(); ++i) if (g_live[i] == this) { g_live.erase(g_live.begin() + (long)i); break; }
 #ifdef __ANDROID__
   if (stream_) { stream_->stop(); stream_->close(); stream_.reset(); }
+  if (callbacks_) { callbacks_->detach(); callbacks_.reset(); }  // Oboe's error thread may still hold them
 #elif defined(__APPLE__)
   if (unit_) { AudioOutputUnitStop((AudioComponentInstance)unit_); AudioUnitUninitialize((AudioComponentInstance)unit_); AudioComponentInstanceDispose((AudioComponentInstance)unit_); unit_ = nullptr; }
 #elif defined(_WIN32)
@@ -352,12 +363,42 @@ void RealtimeContext::close() {
   Command c; while (cmds_.pop(c)) graph_->apply(c);
 }
 
+void RealtimeContext::dropStream() {
+#ifdef __ANDROID__
+  // Oboe closed it before onErrorAfterClose; a callback that already started is out once inRender_ clears.
+  for (int i = 0; i < 2000 && inRender_.load(); i++) std::this_thread::sleep_for(std::chrono::microseconds(50));
+  if (callbacks_) { callbacks_->detach(); callbacks_.reset(); }
+  if (stream_) { stream_->close(); stream_.reset(); }
+#endif
+  // Windows and Linux: openStream closes what is left of the old client first.
+}
+
+// Host thread: a lost or missing device is reopened with backoff (50 ms doubling to 2 s), forever until it comes back
+// or the context closes; meanwhile issue() applies the page's edits here. Started again if the page wants it running.
 void RealtimeContext::tick() {
-  if (needReopen_.exchange(false) && !closed_) {
-    HOST_LOGI("audio: reopening stream after device error");
-    hasDevice_ = openStream(preferredRate_);
-    if (hasDevice_ && running_.load()) resume();
+  if (closed_) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (needReopen_.load()) {
+    HOST_LOGW("audio: output stream lost; reopening");
+    hasDevice_ = false; running_.store(false);
+    dropStream();
+    Command q; while (cmds_.pop(q)) graph_->apply(q);  // what the dead callback never applied, before anything new
+    needReopen_.store(false);
+    backoff_.reset(); reopenAt_ = now;
   }
+  if (hasDevice_ || now < reopenAt_) return;
+  hasDevice_ = openStream(preferredRate_);
+  if (!hasDevice_) {
+    const uint32_t ms = backoff_.nextMs();
+    reopenAt_ = now + std::chrono::milliseconds(ms);
+    if (backoff_.attempts <= 7 || backoff_.attempts % 30 == 0) HOST_LOGW("audio: no output stream (attempt %u); next try in %u ms", backoff_.attempts, ms);
+    return;
+  }
+  HOST_LOGI("audio: output stream open after %u failed attempt(s)", backoff_.attempts);
+  backoff_.reset();
+  if (!wantRunning_) return;
+  if (paused_.load()) running_.store(true);  // resumeOutput() starts it when the page shows again
+  else resume();
 }
 
 void RealtimeContext::renderInto(float* out, int32_t numFrames) {
@@ -375,17 +416,25 @@ void RealtimeContext::renderInto(float* out, int32_t numFrames) {
 }
 
 #ifdef __ANDROID__
-oboe::DataCallbackResult RealtimeContext::onAudioReady(oboe::AudioStream* stream, void* audioData, int32_t numFrames) {
-  (void)stream;
+oboe::DataCallbackResult RealtimeContext::onAudioReady(void* audioData, int32_t numFrames) {
   inRender_.store(1);  // before reading paused_/running_ (both seq_cst): suspend/pauseOutput either sees this or we see their flag
   if (paused_.load() || !running_.load()) memset(audioData, 0, (size_t)numFrames * 2 * sizeof(float));  // the stream is stereo float (create())
   else renderInto((float*)audioData, numFrames);
   inRender_.store(0);
   return oboe::DataCallbackResult::Continue;
 }
-void RealtimeContext::onErrorAfterClose(oboe::AudioStream*, oboe::Result error) {
+void RealtimeContext::onStreamError(oboe::Result error) {
   HOST_LOGW("audio: stream error %s", oboe::convertToText(error));
   needReopen_.store(true);
+}
+oboe::DataCallbackResult OboeCallbacks::onAudioReady(oboe::AudioStream*, void* audioData, int32_t numFrames) {
+  RealtimeContext* o = owner.load(std::memory_order_acquire);  // set before the stream started, cleared only after it closed
+  if (!o) { memset(audioData, 0, (size_t)numFrames * 2 * sizeof(float)); return oboe::DataCallbackResult::Stop; }
+  return o->onAudioReady(audioData, numFrames);
+}
+void OboeCallbacks::onErrorAfterClose(oboe::AudioStream*, oboe::Result error) {
+  std::lock_guard<std::mutex> l(mu);
+  if (RealtimeContext* o = owner.load()) o->onStreamError(error);
 }
 #endif
 

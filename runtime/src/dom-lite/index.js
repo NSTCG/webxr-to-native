@@ -45,6 +45,7 @@ export class DOMRect extends DOMRectReadOnly {}
 export { DOMException } from './globals.js'
 import { DOMException, installAbort } from './globals.js'
 import { installInput } from './input.js'
+import { installCrypto } from './crypto.js'
 
 let elSeq = 0
 export class Node extends ev.EventTarget {
@@ -479,8 +480,7 @@ export function install(g) {
   const cfg = n.config ?? {}; const origin = g.origin; const query = cfg.web?.query ? (cfg.web.query[0] === '?' ? cfg.web.query : '?' + cfg.web.query) : ''
   g.location = new Location(origin + '/' + query)
   g.localStorage = new Storage(n.store); g.sessionStorage = new Storage(memStore())
-  g.crypto = g.crypto ?? {}; if (!g.crypto.getRandomValues) g.crypto.getRandomValues = (a) => { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256) & (a.BYTES_PER_ELEMENT === 1 ? 255 : a.BYTES_PER_ELEMENT === 2 ? 65535 : 0xFFFFFFFF); return a }
-  if (!g.crypto.randomUUID) g.crypto.randomUUID = () => { const b = g.crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}` }
+  installCrypto(g, n)  // the OS CSPRNG (crypto.js)
   installAbort(g)
   g.reportError = ev.reportError
   // navigator

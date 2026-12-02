@@ -47,18 +47,17 @@ void Http::worker() {
   }
 }
 
-// One hop at a time, as mac/http_curl.cpp: every redirect target must pass network.allow (and stay on http/https).
-// A 303, or a 301/302 answering a POST, goes on as a GET without the body; 307/308 keep the method and body.
+// One hop at a time through Http::redirect (net/http_common.cpp), as net/http_curl.cpp does.
 HttpResponse Http::perform(JNIEnv*, const HttpRequest& r) {
   HttpResponse out;
-  std::string url = r.url, method = r.method; bool sendBody = !r.body.empty();
+  std::string url = r.url, method = r.method; bool sendBody = !r.body.empty(), dropAuth = false;
   for (int hop = 0; ; ++hop) {
-    out = HttpResponse{};
+    out = HttpResponse{}; out.url = url;
     NSURL* u = [NSURL URLWithString:[NSString stringWithUTF8String:url.c_str()]];
     if (!u || !([u.scheme isEqualToString:@"https"] || [u.scheme isEqualToString:@"http"])) { out.error = "unsupported URL: " + url; return out; }
     NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:u];
     req.HTTPMethod = [NSString stringWithUTF8String:method.c_str()];
-    for (auto& h : r.headers) [req setValue:[NSString stringWithUTF8String:h.second.c_str()] forHTTPHeaderField:[NSString stringWithUTF8String:h.first.c_str()]];
+    for (auto& h : r.headers) if (sendsHeader(h.first, dropAuth)) [req setValue:[NSString stringWithUTF8String:h.second.c_str()] forHTTPHeaderField:[NSString stringWithUTF8String:h.first.c_str()]];
     if (sendBody) req.HTTPBody = [NSData dataWithBytes:r.body.data() length:r.body.size()];
     __block NSData* data = nil; __block NSURLResponse* resp = nil; __block NSError* err = nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -78,9 +77,7 @@ HttpResponse Http::perform(JNIEnv*, const HttpRequest& r) {
     NSURL* nextUrl = [NSURL URLWithString:loc relativeToURL:u];
     if (!nextUrl) return out;
     std::string next = nextUrl.absoluteURL.absoluteString.UTF8String;
-    if (hop >= 10) { out.error = "too many redirects"; return out; }
-    if (!allowed(next)) { out = HttpResponse{}; out.error = "redirect blocked by network.allow: " + next; return out; }
-    if (out.status == 303 || ((out.status == 301 || out.status == 302) && method == "POST")) { method = "GET"; sendBody = false; }
+    if (!redirect(hop, r.url, next, out.status, method, sendBody, dropAuth, out)) return out;
     url = next;
   }
 }

@@ -226,8 +226,8 @@ void wFetch(const v8::FunctionCallbackInfo<v8::Value>& a) {
       v8::Local<v8::Context> c = wc->ctx.Get(iso); v8::Context::Scope cs(c); v8::TryCatch tc(iso);
       auto store = v8::ArrayBuffer::NewBackingStore(iso, rr->body.size()); memcpy(store->Data(), rr->body.data(), rr->body.size());
       v8::Local<v8::Array> hdrs = v8::Array::New(iso, (int)rr->headers.size()); for (size_t i = 0; i < rr->headers.size(); ++i) { auto p = v8::Array::New(iso, 2); p->Set(c, 0, bind::str(iso, rr->headers[i].first)).Check(); p->Set(c, 1, bind::str(iso, rr->headers[i].second)).Check(); hdrs->Set(c, (uint32_t)i, p).Check(); }
-      v8::Local<v8::Value> argv[5] = {v8::Number::New(iso, rr->status), bind::str(iso, rr->statusText), hdrs, v8::ArrayBuffer::New(iso, std::move(store)), rr->error.empty() ? v8::Local<v8::Value>(v8::Null(iso)) : v8::Local<v8::Value>(bind::str(iso, rr->error))};
-      (void)fn->Call(c, c->Global(), 5, argv); if (tc.HasCaught() && !tc.HasTerminated()) errorUp(w, Engine::toStdString(iso, tc.Exception())); iso->PerformMicrotaskCheckpoint();
+      v8::Local<v8::Value> argv[6] = {v8::Number::New(iso, rr->status), bind::str(iso, rr->statusText), hdrs, v8::ArrayBuffer::New(iso, std::move(store)), rr->error.empty() ? v8::Local<v8::Value>(v8::Null(iso)) : v8::Local<v8::Value>(bind::str(iso, rr->error)), bind::str(iso, rr->url)};  // url: the one that answered (redirects)
+      (void)fn->Call(c, c->Global(), 6, argv); if (tc.HasCaught() && !tc.HasTerminated()) errorUp(w, Engine::toStdString(iso, tc.Exception())); iso->PerformMicrotaskCheckpoint();
     });
   });
 }
@@ -269,6 +269,7 @@ void Worker::run() {
     bind::fn(ctx, nested, "spawn", wSpawn, ext); bind::fn(ctx, nested, "post", wPost, ext); bind::fn(ctx, nested, "terminate", wTerminate, ext);
     bind::fn(ctx, nested, "onMessage", wChildMessage, ext); bind::fn(ctx, nested, "onError", wChildError, ext); installBlobStore(ctx, nested);
     bind::setNum(ctx, n, "workerId", id); clone::install(ctx, n);
+    bind::fn(ctx, n, "randomFill", nativeRandomFill);  // crypto, as on the page (js/natives.h)
     bind::setStr(ctx, n, "url", url); bind::setStr(ctx, n, "origin", g_svc->config->at("web").s("origin", "https://app.local")); bind::setStr(ctx, n, "userAgent", "webxr-host worker");
     {  // web.remote: the same-origin prefixes fetched from the network, as in the page (fetch/index.js)
       const Json& remote = g_svc->config->at("web").at("remote");
