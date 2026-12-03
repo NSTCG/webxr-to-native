@@ -528,6 +528,65 @@ test('destination-over draws under what is there: a panel ground behind its text
   assert.deepEqual(px(c.__rgba, 8, 6, 2), [127, 0, 128, 255], 'a path under a half-transparent pixel stays behind it')
 })
 
+test('a linear gradient rect filled from a column table matches the per-pixel fill, destination-out included', () => {
+  const g = freshGlobal()
+  const paint = (whole) => {
+    const c = new g.OffscreenCanvas(40, 4), ctx = c.getContext('2d')
+    ctx.fillStyle = '#3080c0'; ctx.fillRect(0, 0, 40, 4)
+    const grad = ctx.createLinearGradient(0, 0, 40, 0)
+    grad.addColorStop(0, 'rgba(255,255,255,1)'); grad.addColorStop(0.3, 'rgba(255,255,255,0)')
+    grad.addColorStop(0.7, 'rgba(255,255,255,0)'); grad.addColorStop(1, 'rgba(255,255,255,1)')
+    ctx.globalCompositeOperation = 'destination-out'; ctx.fillStyle = grad
+    if (whole) ctx.fillRect(0, 0, 40, 4)   // 160 px: the column table
+    else for (let x = 0; x < 40; x++) ctx.fillRect(x, 0, 1, 4)   // 4 px each: the per-pixel fill
+    return [...c.__rgba]
+  }
+  assert.deepEqual(paint(true), paint(false))
+})
+
+test('__shiftRect memmoves overlapping rows inside a rect', () => {
+  const g = freshGlobal()
+  const c = new g.OffscreenCanvas(4, 4)
+  const ctx = c.getContext('2d')
+  ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 4, 1)
+  ctx.fillStyle = '#00ff00'; ctx.fillRect(0, 1, 4, 1)
+  const moved = ctx.__shiftRect(0, 0, 4, 4, 0, 1)
+  assert.deepEqual(moved, { x: 0, y: 0, w: 4, h: 4, dx: 0, dy: 1 })
+  assert.deepEqual(px(c.__rgba, 4, 0, 1), [255, 0, 0, 255])
+  assert.deepEqual(px(c.__rgba, 4, 0, 2), [0, 255, 0, 255])
+})
+
+test('__shiftRect clips a device rect that sticks out of the canvas instead of failing', () => {
+  const g = freshGlobal()
+  const c = new g.OffscreenCanvas(4, 4)
+  const ctx = c.getContext('2d')
+  ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 4, 1)
+  ctx.translate(1, 1)
+  const moved = ctx.__shiftRect(0, 0, 4, 4, 0, 1)
+  assert.deepEqual(moved, { x: 1, y: 1, w: 3, h: 3, dx: 0, dy: 1 })
+  assert.deepEqual(px(c.__rgba, 4, 0, 0), [255, 0, 0, 255])
+})
+
+test('drawImage viewport fade multiplies source alpha along an axis, same as destination-out of a linear mask', () => {
+  const g = freshGlobal()
+  const src = new g.OffscreenCanvas(4, 4)
+  src.getContext('2d').fillStyle = '#ff0000'
+  src.getContext('2d').fillRect(0, 0, 4, 4)
+  const faded = new g.OffscreenCanvas(4, 4), fctx = faded.getContext('2d')
+  fctx.__viewportFade = { vertical: true, x: 0, y: 0, w: 4, h: 4, startFade: 0.25, endFade: 0.75 }
+  fctx.drawImage(src, 0, 0)
+  // Pixel-centre t of row 0 is 0.125; keep = 0.125/0.25 = 0.5 → alpha 128 onto a cleared canvas.
+  assert.deepEqual(px(faded.__rgba, 4, 0, 0), [255, 0, 0, 128])
+  assert.deepEqual(px(faded.__rgba, 4, 2, 1), [255, 0, 0, 255])
+  const punched = new g.OffscreenCanvas(4, 4), pctx = punched.getContext('2d')
+  pctx.fillStyle = '#ff0000'; pctx.fillRect(0, 0, 4, 4)
+  const grad = pctx.createLinearGradient(0, 0, 0, 4)
+  grad.addColorStop(0, 'rgba(255,255,255,1)'); grad.addColorStop(0.25, 'rgba(255,255,255,0)')
+  grad.addColorStop(0.75, 'rgba(255,255,255,0)'); grad.addColorStop(1, 'rgba(255,255,255,1)')
+  pctx.globalCompositeOperation = 'destination-out'; pctx.fillStyle = grad; pctx.fillRect(0, 0, 4, 4)
+  assert.deepEqual([...faded.__rgba], [...punched.__rgba])
+})
+
 test('canvas 2d: stroke draws a line of lineWidth, round caps, the stroke colour', async () => {
   const { makeCanvas } = await import('../src/images/canvas2d.js')
   const g = { document: null }; const { HTMLCanvasElement } = makeCanvas(g, { EventTargetBase: class {}, ImageData: class { constructor(d, w, h) { this.data = d; this.width = w; this.height = h } }, ImageBitmap: class {}, newBitmap: () => null, warnOnce: () => {}, defer: (f) => f() })

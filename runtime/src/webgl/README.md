@@ -240,13 +240,22 @@ counts, sets the draw id before each draw — `glUniform1i(drawIdLoc, i)` when
   `UNPACK_PREMULTIPLY_ALPHA_WEBGL` premultiplies RGBA/UNSIGNED_BYTE (all
   three ever asks for); `UNPACK_COLORSPACE_CONVERSION_WEBGL` is a no-op;
   `UNPACK_ALIGNMENT` / `ROW_LENGTH` / `SKIP_*` pass through and are read to
-  lay rows out as GL will. Not applied to 3D uploads or when `SKIP_*` is
-  non-zero (the source is passed as is). **Image sources**: any object with
+  lay rows out as GL will. Not applied to typed-array 3D uploads or when `SKIP_*` is
+  non-zero (the source is passed as is). An image source, including a 3D one, is flipped:
+  Wonderland's texture-array upload sets `UNPACK_FLIP_Y_WEBGL`. **Image sources**: any object with
   numeric `width`, `height` and `__rgba` (a `Uint8Array` or `ArrayBuffer` of
   `width * height * 4` bytes, top-down RGBA8 — bottom-up when
   `__rgbaBottomUp` is true — straight alpha unless `__premultiplied` is true)
   — what WP-05's `ImageBitmap`, `ImageData`, `HTMLImageElement` and canvas
-  carry; an ImageData-shaped `data` is the fallback. A secondary WebGL
+  carry; an ImageData-shaped `data` is the fallback. A window of a larger
+  persistent bitmap sets `__rowStride` (pixels per row) and `__originX` /
+  `__originY`, with `width` × `height` the rectangle: a straight RGBA8 upload
+  is that bitmap plus `UNPACK_ROW_LENGTH` / `UNPACK_SKIP_*`, and a flip copies
+  only the rectangle.   `__scrollOnly` with `__scrollDx` / `__scrollDy` GPU-copies the
+  destination rectangle inside the bound texture (a carousel scroll of last frame) and
+  skips the pixel upload when the copy returns true; false falls through to the CPU
+  bitmap so a failed atlas copy cannot freeze the tile. With `UNPACK_FLIP_Y` the canvas
+  delta is negated. A secondary WebGL
   canvas's `__rgba` is a readback (GL's bottom-up rows, in a buffer its
   context reuses), so flipY=true uploads it without any flip; `__rgba` is
   read once per upload. texImage2D / texSubImage2D of a secondary WebGL
