@@ -115,6 +115,57 @@ test('image sources: width/height from the source, flip and premultiply applied,
   assert.deepEqual(last(gl, 'texImage3D').slice(1, 10), [GL.TEXTURE_2D_ARRAY, 0, GL.RGBA, 2, 2, 1, 0, GL.RGBA, GL.UNSIGNED_BYTE])
 })
 
+test('a window of a persistent bitmap uploads that rectangle and does not copy or read the rest back', () => {
+  const { gl, ctx } = host()
+  // 4×3 bitmap. The dirty rectangle is the middle 2×2.
+  const bitmap = new Uint8Array(4 * 3 * 4)
+  const put = (x, y, rgba) => bitmap.set(rgba, (y * 4 + x) * 4)
+  put(1, 1, [1, 2, 3, 4]); put(2, 1, [5, 6, 7, 8]); put(1, 2, [9, 10, 11, 12]); put(2, 2, [13, 14, 15, 16])
+  const view = { width: 2, height: 2, __rgba: bitmap, __rowStride: 4, __originX: 1, __originY: 1 }
+  const before = bitmap.slice()
+  ctx.texSubImage3D(ctx.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 2, 2, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, view)
+  const sub = last(gl, 'texSubImage3D')
+  assert.deepEqual(sub.slice(1, 11), [GL.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 2, 2, 1, GL.RGBA, GL.UNSIGNED_BYTE])
+  assert.equal(sub[11], bitmap, 'the upload is the persistent bitmap, not a copy')
+  assert.deepEqual(Array.from(bitmap), Array.from(before))
+  const stores = gl.calls.filter(c => c[0] === 'pixelStorei')
+  assert.deepEqual(stores.slice(0, 5), [
+    ['pixelStorei', GL.UNPACK_ROW_LENGTH, 4],
+    ['pixelStorei', GL.UNPACK_SKIP_PIXELS, 1],
+    ['pixelStorei', GL.UNPACK_SKIP_ROWS, 1],
+    ['pixelStorei', GL.UNPACK_SKIP_IMAGES, 0],
+    ['pixelStorei', GL.UNPACK_IMAGE_HEIGHT, 0],
+  ])
+  assert.deepEqual(stores.slice(5), [
+    ['pixelStorei', GL.UNPACK_ROW_LENGTH, 0],
+    ['pixelStorei', GL.UNPACK_SKIP_PIXELS, 0],
+    ['pixelStorei', GL.UNPACK_SKIP_ROWS, 0],
+    ['pixelStorei', GL.UNPACK_SKIP_IMAGES, 0],
+    ['pixelStorei', GL.UNPACK_IMAGE_HEIGHT, 0],
+  ])
+  // Wonderland sets UNPACK_FLIP_Y and uploads the same window: only those four pixels move, rows reversed.
+  gl.calls.length = 0
+  ctx.pixelStorei(ctx.UNPACK_FLIP_Y_WEBGL, true)
+  ctx.texSubImage3D(ctx.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 2, 2, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, view)
+  const flipped = last(gl, 'texSubImage3D')
+  assert.notEqual(flipped[11], bitmap)
+  assert.deepEqual(Array.from(flipped[11]), [9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8])
+  assert.deepEqual(Array.from(bitmap), Array.from(before), 'the bitmap is still the caller\'s')
+  assert.equal(gl.calls.filter(c => c[0] === 'readPixels').length, 0)
+})
+
+test('a scroll window uploads the shifted CPU bitmap instead of skipping it', () => {
+  const { gl, ctx } = host()
+  const bitmap = new Uint8Array(4 * 6 * 4)
+  bitmap[0] = 7
+  const src = { width: 4, height: 6, __rgba: bitmap, __scrollOnly: true, __scrollDx: 0, __scrollDy: -3 }
+  ctx.texSubImage3D(ctx.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 4, 6, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, src)
+  assert.equal(gl.calls.filter(c => c[0] === 'scrollTexSubImage3D').length, 0)
+  const sub = last(gl, 'texSubImage3D')
+  assert.deepEqual(sub.slice(1, 11), [GL.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 4, 6, 1, GL.RGBA, GL.UNSIGNED_BYTE])
+  assert.equal(sub[11][0], 7)
+})
+
 test('bytesPerPixel covers the WebGL2 format/type table', () => {
   assert.equal(bytesPerPixel(GL.RGBA, GL.UNSIGNED_BYTE), 4)
   assert.equal(bytesPerPixel(GL.RGB, GL.UNSIGNED_BYTE), 3)

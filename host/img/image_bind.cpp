@@ -1,4 +1,5 @@
 // __native.img: decode / encodePng / resize over host/img/decode.cpp.
+// fillRect / clearRect / shiftRect / blit / compositeMask / fillSolid over host/img/raster.cpp (the canvas pixel loops).
 //   decode(bytes, cb(width, height, rgba: ArrayBuffer | null, error: string | null, flags), options?)
 //     PNG/JPEG/WebP/GIF/BMP → RGBA8, top-down rows, EXIF orientation applied. Decoded on the image pool (two
 //     threads, at most 256 MiB of pixels in flight) straight from the bytes' backing store, which the job keeps
@@ -33,6 +34,7 @@
 
 #include "core/log.h"
 #include "img/decode.h"
+#include "img/raster.h"
 #ifdef HOST_HAS_CANVAS_TEXT
 #include "img/text.h"
 #endif
@@ -296,6 +298,71 @@ void TextRaster(const v8::FunctionCallbackInfo<v8::Value>& a) {
 
 }  // namespace
 
+// Canvas 2D pixel loops (img/raster.cpp). False means the runtime keeps its JavaScript path.
+void FillRect(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  bind::Bytes d = a.Length() > 0 ? bind::bytes(a[0]) : bind::Bytes{};
+  const bool ok = d.ok && img::fillRect(d.data, d.len, bind::i32(a, 1), bind::i32(a, 2), bind::i32(a, 3), bind::i32(a, 4), bind::i32(a, 5),
+                                         bind::num(a, 6), bind::num(a, 7), bind::num(a, 8), bind::num(a, 9), bind::i32(a, 10));
+  a.GetReturnValue().Set(ok);
+}
+void ClearRect(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  bind::Bytes d = a.Length() > 0 ? bind::bytes(a[0]) : bind::Bytes{};
+  a.GetReturnValue().Set(d.ok && img::clearRect(d.data, d.len, bind::i32(a, 1), bind::i32(a, 2), bind::i32(a, 3), bind::i32(a, 4), bind::i32(a, 5)));
+}
+void ShiftRect(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  bind::Bytes d = a.Length() > 0 ? bind::bytes(a[0]) : bind::Bytes{};
+  a.GetReturnValue().Set(d.ok && img::shiftRect(d.data, d.len, bind::i32(a, 1), bind::i32(a, 2), bind::i32(a, 3), bind::i32(a, 4),
+                                                 bind::i32(a, 5), bind::i32(a, 6), bind::i32(a, 7), bind::i32(a, 8)));
+}
+void Blit(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  bind::Bytes d = a.Length() > 0 ? bind::bytes(a[0]) : bind::Bytes{};
+  bind::Bytes s = a.Length() > 3 ? bind::bytes(a[3]) : bind::Bytes{};
+  bind::Bytes m = a.Length() > 21 && a[21]->IsUint8Array() ? bind::bytes(a[21]) : bind::Bytes{};
+  bind::Bytes fade = a.Length() > 26 && a[26]->IsUint8Array() ? bind::bytes(a[26]) : bind::Bytes{};
+  const bool ok = d.ok && s.ok && img::blit(d.data, d.len, bind::i32(a, 1), bind::i32(a, 2), s.data, s.len, bind::i32(a, 4), bind::i32(a, 5),
+                                             bind::num(a, 6), bind::num(a, 7), bind::num(a, 8), bind::num(a, 9), bind::num(a, 10), bind::num(a, 11), bind::num(a, 12), bind::num(a, 13),
+                                             bind::num(a, 14, 1), bind::i32(a, 15), bind::boolean(a, 16), bind::i32(a, 17), bind::i32(a, 18), bind::i32(a, 19), bind::i32(a, 20),
+                                             m.ok ? m.data : nullptr, m.ok ? m.len : 0, bind::i32(a, 22), bind::i32(a, 23), bind::i32(a, 24), bind::i32(a, 25),
+                                             fade.ok ? fade.data : nullptr, fade.ok ? fade.len : 0, bind::i32(a, 27), bind::i32(a, 28));
+  a.GetReturnValue().Set(ok);
+}
+// fillRectLut(dst, dstW, x0, y0, x1, y1, lut: Float64Array, entries, perColumn, mode)
+void FillRectLut(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  bind::Bytes d = a.Length() > 0 ? bind::bytes(a[0]) : bind::Bytes{};
+  bind::Bytes l = a.Length() > 6 && a[6]->IsFloat64Array() ? bind::bytes(a[6]) : bind::Bytes{};
+  const int n = bind::i32(a, 7);
+  if (!d.ok || !l.ok || n < 0 || l.len < (size_t)n * 4 * sizeof(double)) { a.GetReturnValue().Set(false); return; }
+  a.GetReturnValue().Set(img::fillRectLut(d.data, d.len, bind::i32(a, 1), bind::i32(a, 2), bind::i32(a, 3), bind::i32(a, 4), bind::i32(a, 5),
+                                          reinterpret_cast<const double*>(l.data), (size_t)n, bind::boolean(a, 8), bind::i32(a, 9)));
+}
+void CompositeMask(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  bind::Bytes d = a.Length() > 0 ? bind::bytes(a[0]) : bind::Bytes{};
+  bind::Bytes c = a.Length() > 2 ? bind::bytes(a[2]) : bind::Bytes{};
+  const bool ok = d.ok && c.ok && img::compositeMask(d.data, d.len, bind::i32(a, 1), c.data, c.len, bind::i32(a, 3), bind::i32(a, 4), bind::i32(a, 5),
+                                                      bind::i32(a, 6), bind::i32(a, 7), bind::i32(a, 8), bind::i32(a, 9),
+                                                      bind::num(a, 10), bind::num(a, 11), bind::num(a, 12), bind::num(a, 13), bind::i32(a, 14));
+  a.GetReturnValue().Set(ok);
+}
+// fillSolid(dst, dstW, dstH, xy, subs, nPoints, nSubs, evenodd, aa, r, g, b, a, mode, boxX0, boxY0, boxX1, boxY1, clips, nClips)
+void FillSolid(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  bind::Bytes d = a.Length() > 0 ? bind::bytes(a[0]) : bind::Bytes{};
+  bind::Bytes xy = a.Length() > 3 && a[3]->IsFloat64Array() ? bind::bytes(a[3]) : bind::Bytes{};
+  bind::Bytes subs = a.Length() > 4 && a[4]->IsInt32Array() ? bind::bytes(a[4]) : bind::Bytes{};
+  bind::Bytes clips = a.Length() > 18 && a[18]->IsInt32Array() ? bind::bytes(a[18]) : bind::Bytes{};
+  const int nPoints = bind::i32(a, 5), nSubs = bind::i32(a, 6), nClips = bind::i32(a, 19);
+  if (!d.ok || (nPoints > 0 && (!xy.ok || xy.len < (size_t)nPoints * 2 * sizeof(double))) || (nSubs > 0 && (!subs.ok || subs.len < (size_t)nSubs * 2 * sizeof(int32_t)))) {
+    a.GetReturnValue().Set(false); return;
+  }
+  if (nClips > 0 && (!clips.ok || clips.len < (size_t)nClips * 4 * sizeof(int32_t))) { a.GetReturnValue().Set(false); return; }
+  const bool ok = img::fillSolid(d.data, d.len, bind::i32(a, 1), bind::i32(a, 2),
+                                  nPoints ? reinterpret_cast<const double*>(xy.data) : nullptr, nPoints,
+                                  nSubs ? reinterpret_cast<const int*>(subs.data) : nullptr, nSubs,
+                                  bind::boolean(a, 7), bind::boolean(a, 8), bind::num(a, 9), bind::num(a, 10), bind::num(a, 11), bind::num(a, 12), bind::i32(a, 13),
+                                  bind::i32(a, 14), bind::i32(a, 15), bind::i32(a, 16), bind::i32(a, 17),
+                                  nClips ? reinterpret_cast<const int*>(clips.data) : nullptr, nClips);
+  a.GetReturnValue().Set(ok);
+}
+
 void installImages(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostServices& svc) {
   v8::Isolate* iso = isolateOf(ctx);
   v8::Local<v8::Object> img = bind::obj(ctx, native, "img");
@@ -303,6 +370,13 @@ void installImages(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Hos
   bind::fn(ctx, img, "decode", Decode, data);
   bind::fn(ctx, img, "encodePng", EncodePng);
   bind::fn(ctx, img, "resize", Resize);
+  bind::fn(ctx, img, "fillRect", FillRect);
+  bind::fn(ctx, img, "clearRect", ClearRect);
+  bind::fn(ctx, img, "shiftRect", ShiftRect);
+  bind::fn(ctx, img, "blit", Blit);
+  bind::fn(ctx, img, "fillRectLut", FillRectLut);
+  bind::fn(ctx, img, "compositeMask", CompositeMask);
+  bind::fn(ctx, img, "fillSolid", FillSolid);
   static const Json none;
   const Json& web = svc.config ? svc.config->at("web") : none;
 

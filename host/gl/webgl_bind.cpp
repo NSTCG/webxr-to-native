@@ -372,7 +372,7 @@ void f_getInternalformatParameter(const Args& a) {
 // instead, zero-copy: the page waits for the GL thread, which reads the page's memory directly.
 enum : uint32_t { kOpBufferData = glq::kFirstHand, kOpBufferSubData, kOpTexImage2D, kOpTexSubImage2D, kOpTexImage3D, kOpTexSubImage3D,
                   kOpDrawBuffers, kOpInvalidate, kOpInvalidateSub, kOpSaveFb, kOpRestoreFb, kOpMultiDraw, kOpClearFrame,
-                  kOpReflect, kOpReflectDrop };
+                  kOpReflect, kOpReflectDrop, kOpScrollTex };
 constexpr size_t kQueueInlineMax = 1u << 20;
 inline bool queueing() { return glq::active() && !glq::onGLThread(); }
 // [op, head..., payload bytes rounded up to words]; head[0..] are the caller's words.
@@ -496,6 +496,160 @@ void f_texImage3D(const Args& a) {
   }
   glTexImage3D(target, level, ifmt, w, h, d, border, fmt, type, px.ptr);
 }
+// Copy an overlapping rectangle inside the currently bound 2D / 2D-array texture (a carousel scroll of last
+// frame's atlas tile). glCopyImageSubData on Adreno can return NO_ERROR without moving the sampled 2D-array
+// layer, and JS then skipped the pixel upload — frozen middle. The copy is copyTexSubImage through an FBO:
+// array layer (or 2D) → 2D scratch of the atlas's own internal format (copyTexSubImage refuses an sRGB ↔ linear
+// pair) → back into the dest. False: JS still uploads the CPU bitmap.
+struct ScrollScratch {
+  GLuint tex2d = 0, fbo = 0, atlasFbo = 0;
+  GLint ifmt = 0;
+  GLsizei w = 0, h = 0;
+};
+ScrollScratch g_scroll;
+int g_scrollLogs = 0;
+
+GLenum scrollBindPname(GLenum target) {
+  if (target == GL_TEXTURE_2D_ARRAY) return GL_TEXTURE_BINDING_2D_ARRAY;
+  if (target == GL_TEXTURE_3D) return GL_TEXTURE_BINDING_3D;
+  return GL_TEXTURE_BINDING_2D;
+}
+
+void filterScratch2D() {
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+void attachScroll(GLenum fbTarget, GLenum texTarget, GLuint tex, GLint level, GLint z) {
+  if (texTarget == GL_TEXTURE_2D) glFramebufferTexture2D(fbTarget, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, level);
+  else glFramebufferTextureLayer(fbTarget, GL_COLOR_ATTACHMENT0, tex, level, z);
+}
+
+void ensureScrollFbo() {
+  if (!g_scroll.fbo) {
+    glGenFramebuffers(1, &g_scroll.fbo);
+    glGenFramebuffers(1, &g_scroll.atlasFbo);
+  }
+}
+
+GLint sizedInternal(GLint ifmt) {
+  switch (ifmt) {
+    case 0: case GL_RGBA: case GL_RGBA8: return GL_RGBA8;
+    case GL_RGB: case GL_RGB8: return GL_RGB8;
+    case GL_SRGB: case GL_SRGB8: return GL_SRGB8;
+    default: return ifmt;
+  }
+}
+
+void ensureScroll2D(GLint ifmt, GLsizei w, GLsizei h) {
+  if (w < 1) w = 1;
+  if (h < 1) h = 1;
+  ifmt = sizedInternal(ifmt);
+  if (g_scroll.tex2d && g_scroll.ifmt == ifmt && g_scroll.w >= w && g_scroll.h >= h) return;
+  GLint prev = 0;
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+  const GLsizei nw = g_scroll.w > w ? g_scroll.w : w;
+  const GLsizei nh = g_scroll.h > h ? g_scroll.h : h;
+  if (g_scroll.tex2d) glDeleteTextures(1, &g_scroll.tex2d);
+  glGenTextures(1, &g_scroll.tex2d);
+  glBindTexture(GL_TEXTURE_2D, g_scroll.tex2d);
+  filterScratch2D();
+  glTexStorage2D(GL_TEXTURE_2D, 1, (GLenum)ifmt, nw, nh);
+  glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
+  g_scroll.ifmt = ifmt;
+  g_scroll.w = nw;
+  g_scroll.h = nh;
+}
+
+void drainErrors() { for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++) {} }
+
+bool copyTexScroll(GLuint tex, GLenum target, GLint level, GLint z,
+                   GLint srcX, GLint srcY, GLint dstX, GLint dstY, GLsizei cw, GLsizei ch) {
+  GLint prevDraw = 0, prevRead = 0, prevTex2D = 0, prevTex = 0;
+  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDraw);
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex2D);
+  glGetIntegerv(scrollBindPname(target), &prevTex);
+  GLint ifmt = 0;
+  glBindTexture(target, tex);
+  glGetTexLevelParameteriv(target, level, GL_TEXTURE_INTERNAL_FORMAT, &ifmt);
+  drainErrors();
+  ensureScrollFbo();
+  ensureScroll2D(ifmt, cw, ch);
+  const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+  if (scissor) glDisable(GL_SCISSOR_TEST);
+  drainErrors();
+
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, g_scroll.atlasFbo);
+  attachScroll(GL_READ_FRAMEBUFFER, target, tex, level, z);
+  bool ok = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  if (ok) {
+    glBindTexture(GL_TEXTURE_2D, g_scroll.tex2d);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, srcX, srcY, cw, ch);
+    ok = glGetError() == GL_NO_ERROR;
+  }
+  if (ok) {
+    attachScroll(GL_READ_FRAMEBUFFER, target, 0, 0, 0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_scroll.fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_scroll.tex2d, 0);
+    ok = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  }
+  if (ok) {
+    glBindTexture(target, tex);
+    if (target == GL_TEXTURE_2D) glCopyTexSubImage2D(GL_TEXTURE_2D, level, dstX, dstY, 0, 0, cw, ch);
+    else glCopyTexSubImage3D(target, level, dstX, dstY, z, 0, 0, cw, ch);
+    ok = glGetError() == GL_NO_ERROR;
+  }
+
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevRead);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)prevDraw);
+  glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex2D);
+  glBindTexture(target, (GLuint)prevTex);
+  if (scissor) glEnable(GL_SCISSOR_TEST);
+  return ok;
+}
+
+bool scrollBoundTex(GLenum target, GLint level, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLint dx, GLint dy) {
+  if ((!dx && !dy) || w <= 0 || h <= 0) return false;
+  const int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+  if (adx >= w || ady >= h) return false;
+  if (target != GL_TEXTURE_2D && target != GL_TEXTURE_2D_ARRAY && target != GL_TEXTURE_3D) return false;
+  GLint tex = 0;
+  glGetIntegerv(scrollBindPname(target), &tex);
+  if (!tex) {
+    if (g_scrollLogs < 8) { HOST_LOGW("scrollTexSubImage3D: no texture bound"); g_scrollLogs++; }
+    return false;
+  }
+  const GLint srcX = x + (dx > 0 ? 0 : adx);
+  const GLint srcY = y + (dy > 0 ? 0 : ady);
+  const GLint dstX = x + (dx > 0 ? adx : 0);
+  const GLint dstY = y + (dy > 0 ? ady : 0);
+  const GLsizei cw = w - adx, ch = h - ady;
+
+  const bool ok = copyTexScroll((GLuint)tex, target, level, z, srcX, srcY, dstX, dstY, cw, ch);
+  if (g_scrollLogs < 8) {
+    HOST_LOGI("scrollTexSubImage3D: %s %dx%d by (%d,%d) z=%d dest=(%d,%d) fmt=0x%x",
+              ok ? "ok" : "fail", (int)cw, (int)ch, dx, dy, z, x, y, (unsigned)g_scroll.ifmt);
+    g_scrollLogs++;
+  }
+  return ok;
+}
+
+uint32_t h_scrollTex(const uint32_t* c) {  // [op, target, level, x, y, z, w, h, dx, dy]
+  scrollBoundTex(c[1], (GLint)c[2], (GLint)c[3], (GLint)c[4], (GLint)c[5], (GLsizei)c[6], (GLsizei)c[7], (GLint)c[8], (GLint)c[9]);
+  return 10;
+}
+void f_scrollTexSubImage3D(const Args& a) {
+  ARG_U32(0, target); ARG_I32(1, level); ARG_I32(2, x); ARG_I32(3, y); ARG_I32(4, z); ARG_I32(5, w); ARG_I32(6, h); ARG_I32(7, dx); ARG_I32(8, dy);
+  // Sync so the atlas bind already in the ring has run, and JS can fall through to a pixel upload on failure.
+  const bool ok = glq::sync("scrollTexSubImage3D", [&] {
+    return scrollBoundTex(target, level, x, y, z, w, h, dx, dy);
+  });
+  wgl::retB(a, ok);
+}
+
 // texSubImage3D(target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, pixels | pboOffset | null, srcOffset = 0)
 void f_texSubImage3D(const Args& a) {
   ARG_U32(0, target); ARG_I32(1, level); ARG_I32(2, x); ARG_I32(3, y); ARG_I32(4, z); ARG_I32(5, w); ARG_I32(6, h); ARG_I32(7, d); ARG_U32(8, fmt); ARG_U32(9, type);
@@ -1331,6 +1485,7 @@ void installWebGL(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Host
     {"getIndexedParameter", f_getIndexedParameter}, {"getInternalformatParameter", f_getInternalformatParameter},
     {"bufferData", f_bufferData}, {"bufferSubData", f_bufferSubData}, {"getBufferSubData", f_getBufferSubData},
     {"texImage2D", f_texImage2D}, {"texSubImage2D", f_texSubImage2D}, {"texImage3D", f_texImage3D}, {"texSubImage3D", f_texSubImage3D},
+    {"scrollTexSubImage3D", f_scrollTexSubImage3D},
     {"compressedTexImage2D", f_compressedTexImage2D}, {"compressedTexSubImage2D", f_compressedTexSubImage2D},
     {"compressedTexImage3D", f_compressedTexImage3D}, {"compressedTexSubImage3D", f_compressedTexSubImage3D},
     {"readPixels", f_readPixels}, {"shaderSource", f_shaderSource}, {"getShaderInfoLog", f_getShaderInfoLog},
@@ -1355,6 +1510,7 @@ void installWebGL(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, Host
   glq::registerOp(kOpBufferData, h_bufferData); glq::registerOp(kOpBufferSubData, h_bufferSubData);
   glq::registerOp(kOpTexImage2D, h_texImage2D); glq::registerOp(kOpTexSubImage2D, h_texSubImage2D);
   glq::registerOp(kOpTexImage3D, h_texImage3D); glq::registerOp(kOpTexSubImage3D, h_texSubImage3D);
+  glq::registerOp(kOpScrollTex, h_scrollTex);
   glq::registerOp(kOpDrawBuffers, h_drawBuffers); glq::registerOp(kOpInvalidate, h_invalidate); glq::registerOp(kOpInvalidateSub, h_invalidateSub);
   glq::registerOp(kOpSaveFb, h_saveFb); glq::registerOp(kOpRestoreFb, h_restoreFb); glq::registerOp(kOpMultiDraw, h_multiDraw);
   glq::registerOp(kOpClearFrame, h_clearFrame); glq::registerOp(kOpReflect, h_reflect); glq::registerOp(kOpReflectDrop, h_reflectDrop);
