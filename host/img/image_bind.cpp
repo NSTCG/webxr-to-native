@@ -296,8 +296,6 @@ void TextRaster(const v8::FunctionCallbackInfo<v8::Value>& a) {
 }
 #endif  // HOST_HAS_CANVAS_TEXT
 
-}  // namespace
-
 // Canvas 2D pixel loops (img/raster.cpp). False means the runtime keeps its JavaScript path.
 void FillRect(const v8::FunctionCallbackInfo<v8::Value>& a) {
   bind::Bytes d = a.Length() > 0 ? bind::bytes(a[0]) : bind::Bytes{};
@@ -353,7 +351,7 @@ void FillSolid(const v8::FunctionCallbackInfo<v8::Value>& a) {
   if (!d.ok || (nPoints > 0 && (!xy.ok || xy.len < (size_t)nPoints * 2 * sizeof(double))) || (nSubs > 0 && (!subs.ok || subs.len < (size_t)nSubs * 2 * sizeof(int32_t)))) {
     a.GetReturnValue().Set(false); return;
   }
-  if (nClips > 0 && (!clips.ok || clips.len < (size_t)nClips * 4 * sizeof(int32_t))) { a.GetReturnValue().Set(false); return; }
+  if (nClips < 0 || (nClips > 0 && (!clips.ok || clips.len < (size_t)nClips * 4 * sizeof(int32_t)))) { a.GetReturnValue().Set(false); return; }
   const bool ok = img::fillSolid(d.data, d.len, bind::i32(a, 1), bind::i32(a, 2),
                                   nPoints ? reinterpret_cast<const double*>(xy.data) : nullptr, nPoints,
                                   nSubs ? reinterpret_cast<const int*>(subs.data) : nullptr, nSubs,
@@ -362,6 +360,8 @@ void FillSolid(const v8::FunctionCallbackInfo<v8::Value>& a) {
                                   nClips ? reinterpret_cast<const int*>(clips.data) : nullptr, nClips);
   a.GetReturnValue().Set(ok);
 }
+
+}  // namespace
 
 void installImages(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostServices& svc) {
   v8::Isolate* iso = isolateOf(ctx);

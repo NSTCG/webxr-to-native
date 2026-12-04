@@ -1,8 +1,10 @@
 #pragma once
 // The pixel loops of the Canvas 2D software rasterizer (runtime/src/images/canvas2d.js).
 // The JavaScript keeps the context, the styles and the paths; these write the persistent
-// RGBA8 bitmap directly. The arithmetic matches that file, including Math.round of positive
-// values and truncation of a Uint8Array store. Modes: 0 source-over, 1 copy, 2 destination-out.
+// RGBA8 bitmap directly. The arithmetic matches that file to the byte, including Math.round of
+// positive values and truncation of a Uint8Array store (raster.cpp is compiled without fused
+// multiply-add for it). Modes: 0 source-over, 1 copy, 2 destination-out. Every function answers
+// false, having written nothing, for a picture of 2 GiB or more: the JavaScript paints those.
 #include <cstddef>
 #include <cstdint>
 
@@ -17,9 +19,10 @@ bool clearRect(uint8_t* dst, size_t dstBytes, int dstW, int x0, int y0, int x1, 
 
 // Nearest-neighbour blit, modes 0 and 1. clip is applied when useClip is true (device box, x1/y1 exclusive).
 // mask (one byte per pixel, nonzero = inside) covers maskW x maskH device pixels at (maskX, maskY); null for none.
-// fadeKeep (one byte per device pixel along X if fadeAlongX, else Y, origin fadeOrigin) scales source alpha; 255 is
-// opaque keep, 0 is a destination-out punch. A carousel edge fade is this table, not a second pass. Mirrors when
-// dw or dh is negative. False when the mode is not 0 or 1 or a buffer is short.
+// fadeKeep (one byte per device pixel along X if fadeAlongX, else Y, origin fadeOrigin) scales source alpha; 255
+// keeps it, 0 draws nothing under source-over and a transparent pixel of the source's colour under copy. A carousel
+// edge fade is this table, not a second pass. Mirrors when dw or dh is negative. src may be dst (a canvas drawn onto
+// itself). False when the mode is not 0 or 1 or a buffer is short.
 bool blit(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
           const uint8_t* src, size_t srcBytes, int srcW, int srcH,
           double sx, double sy, double sw, double sh, double dx, double dy, double dw, double dh,

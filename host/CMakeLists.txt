@@ -19,6 +19,12 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/storage.cmake)
 option(HOST_VIDEO "Video element support: VP9/VP8 through libvpx (host.json video.elements)" OFF)
 include(${CMAKE_CURRENT_SOURCE_DIR}/video.cmake)
 
+# The canvas pixel loops (img/raster.cpp) give the runtime's JavaScript results to the bit, which a fused multiply-add
+# does not. The file's own pragma tells clang and MSVC; GCC takes it only as an option.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/img/raster.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+
 # Canvas 2D text (stb_truetype, img/text.cpp) and SVG images (nanosvg, img/decode.cpp): host.json web.canvasText and
 # web.svg. An APK carries them only when its game asks (tools/pack.mjs passes the switches to Gradle); the desktop
 # hosts are one binary for every game, so they build both in and the game's host.json decides at run time

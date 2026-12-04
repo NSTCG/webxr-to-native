@@ -1,15 +1,32 @@
 #include "img/raster.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <vector>
 
+// The blends are the JavaScript's a * b + c * d, rounded: fused into one multiply-add (clang's default on arm64) the
+// last bit differs, and with it a rounded channel here and there. Each product is rounded on its own, as V8 does.
+// GCC has no pragma for it: host/CMakeLists.txt compiles this file with -ffp-contract=off there.
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+
 namespace host::img {
 namespace {
 
-// Math.round for a non-negative value: half goes toward +infinity.
-int jsRound(double x) { return (int)std::floor(x + 0.5); }
+// A double as an int, clamped: a coordinate far outside the canvas must not be an undefined cast (which answers
+// INT_MIN on x86 and loses a shape that covers the canvas). NaN is 0.
+int toInt(double v) { return v >= 2147483647.0 ? INT_MAX : v <= -2147483648.0 ? INT_MIN : v == v ? (int)v : 0; }
+int floorInt(double v) { return toInt(std::floor(v)); }
+int ceilInt(double v) { return toInt(std::ceil(v)); }
+// Math.round: half goes toward +infinity.
+int jsRound(double x) { return floorInt(x + 0.5); }
+// A whole number small enough to index with.
+bool whole(double v) { return v == std::floor(v) && v > -1e9 && v < 1e9; }
 
 // A Uint8Array store truncates toward zero.
 uint8_t u8(double v) { return (uint8_t)v; }
@@ -58,10 +75,17 @@ void paintSpan(uint8_t* buf, int i, int end, double r, double g, double b, doubl
   for (; i < end; i += 4) buf[i + 3] = (uint8_t)jsRound(buf[i + 3] * k);
 }
 
+// The loops index bytes with an int, so a buffer they may touch ends below 2 GiB (the JavaScript paints a larger one).
 bool rectFits(size_t dstBytes, int dstW, int x0, int y0, int x1, int y1) {
   if (dstW <= 0 || x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0 || x1 > dstW) return false;
-  const size_t last = (size_t)(y1 - 1) * (size_t)dstW + (size_t)x1;
-  return last * 4 <= dstBytes;
+  const size_t end = ((size_t)(y1 - 1) * (size_t)dstW + (size_t)x1) * 4;
+  return end <= dstBytes && end <= (size_t)INT_MAX;
+}
+// A whole w x h RGBA8 picture inside `bytes`.
+bool pictureFits(size_t bytes, int w, int h) {
+  if (w <= 0 || h < 0) return false;
+  const size_t need = (size_t)w * (size_t)h * 4;
+  return need <= bytes && need <= (size_t)INT_MAX;
 }
 
 void clipSpan(int y, int x0, int x1, const int* clips, int nClips, double r, double g, double b, double a, int mode, uint8_t* dst, int dstW) {
@@ -100,15 +124,16 @@ int fadeKeepAt(const uint8_t* fade, size_t n, int alongX, int origin, int px, in
   return fade[i];
 }
 
+// memmove: a canvas drawn onto itself a few pixels along overlaps within a row.
 void blitOpaqueRun(uint8_t* d, const uint8_t* s, int spanW, int mode) {
-  if (mode == 1) { memcpy(d, s, (size_t)spanW * 4); return; }
+  if (mode == 1) { memmove(d, s, (size_t)spanW * 4); return; }
   int x = 0;
   while (x < spanW) {
     const int a = s[x * 4 + 3];
     if (a == 255) {
       int x2 = x + 1;
       while (x2 < spanW && s[x2 * 4 + 3] == 255) x2++;
-      memcpy(d + x * 4, s + x * 4, (size_t)(x2 - x) * 4);
+      memmove(d + x * 4, s + x * 4, (size_t)(x2 - x) * 4);
       x = x2;
     } else if (a == 0) {
       x++;
@@ -117,6 +142,13 @@ void blitOpaqueRun(uint8_t* d, const uint8_t* s, int spanW, int mode) {
       x++;
     }
   }
+}
+
+// One source pixel at alpha sa (0..255): compositePixel in pixels.js for source-over and copy.
+inline void blitPixel(uint8_t* d, const uint8_t* s, double sa, int mode) {
+  if (sa > 254.999) sa = 255;  // a scaled alpha a hair under opaque is opaque
+  if (mode == 0) { blendPixel(d, 0, s[0], s[1], s[2], sa); return; }
+  d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = (uint8_t)(sa >= 255 ? 255 : sa <= 0 ? 0 : jsRound(sa));
 }
 
 }  // namespace
@@ -154,16 +186,18 @@ bool blit(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
   if (mask && (maskW <= 0 || maskH <= 0 || (size_t)maskW * (size_t)maskH > maskBytes)) return false;
   if (fadeKeep && fadeBytes == 0) fadeKeep = nullptr;
   if (!(sw > 0) || !(sh > 0) || dw == 0 || dh == 0 || (!(alpha > 0) && mode != 1)) return true;
-  if ((size_t)dstW * dstH * 4 > dstBytes || (size_t)srcW * srcH * 4 > srcBytes || dstW <= 0 || srcW <= 0) return false;
+  if (!pictureFits(dstBytes, dstW, dstH) || !pictureFits(srcBytes, srcW, srcH)) return false;
   bool mirrorX = false, mirrorY = false;
   if (dw < 0) { dx += dw; dw = -dw; mirrorX = true; }
   if (dh < 0) { dy += dh; dh = -dh; mirrorY = true; }
-  int x0 = std::max(0, (int)std::floor(dx)), x1 = std::min(dstW, (int)std::ceil(dx + dw));
-  int y0 = std::max(0, (int)std::floor(dy)), y1 = std::min(dstH, (int)std::ceil(dy + dh));
+  int x0 = std::max(0, floorInt(dx)), x1 = std::min(dstW, ceilInt(dx + dw));
+  int y0 = std::max(0, floorInt(dy)), y1 = std::min(dstH, ceilInt(dy + dh));
   if (useClip) { x0 = std::max(x0, clipX0); y0 = std::max(y0, clipY0); x1 = std::min(x1, clipX1); y1 = std::min(y1, clipY1); }
   if (mask) { x0 = std::max(x0, maskX); y0 = std::max(y0, maskY); x1 = std::min(x1, maskX + maskW); y1 = std::min(y1, maskY + maskH); }
   if (x1 <= x0 || y1 <= y0) return true;
-  if (!mask && !mirrorX && !mirrorY && alpha >= 1 && (mode == 0 || mode == 1) && dw == sw && dh == sh && sx == (int)sx && sy == (int)sy && dx == (int)dx && dy == (int)dy) {
+  // Unscaled at whole pixels: rows, with runs of opaque source pixels copied. The nearest-neighbour loop below
+  // gives each pixel the same source pixel.
+  if (!mask && !mirrorX && !mirrorY && alpha >= 1 && dw == sw && dh == sh && whole(sx) && whole(sy) && whole(dx) && whole(dy)) {
     const int spanW = x1 - x0, sox = (int)sx + (x0 - (int)dx), soy = (int)sy + (y0 - (int)dy), rows = y1 - y0;
     if (sox >= 0 && soy >= 0 && sox + spanW <= srcW && soy + rows <= srcH) {
       for (int row = 0; row < rows; row++) {
@@ -173,19 +207,8 @@ bool blit(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
         if (!fadeKeep || !fadeAlongX) {
           const int keep = fadeKeepAt(fadeKeep, fadeBytes, fadeAlongX, fadeOrigin, x0, py);
           if (keep == 255) { blitOpaqueRun(d, s, spanW, mode); continue; }
-          if (keep == 0) {
-            if (mode == 1) memset(d, 0, (size_t)spanW * 4);
-            continue;
-          }
-          for (int x = 0; x < spanW; x++) {
-            const double sa = s[x * 4 + 3] * (keep / 255.0);
-            if (mode == 0) blendPixel(d, x * 4, s[x * 4], s[x * 4 + 1], s[x * 4 + 2], sa);
-            else {
-              const int aa = sa >= 255 ? 255 : sa <= 0 ? 0 : jsRound(sa);
-              uint8_t* p = d + x * 4;
-              p[0] = s[x * 4]; p[1] = s[x * 4 + 1]; p[2] = s[x * 4 + 2]; p[3] = (uint8_t)aa;
-            }
-          }
+          if (keep == 0 && mode == 0) continue;
+          for (int x = 0; x < spanW; x++) blitPixel(d + x * 4, s + x * 4, s[x * 4 + 3] * keep / 255.0, mode);
           continue;
         }
         for (int x = 0; x < spanW; ) {
@@ -195,19 +218,10 @@ bool blit(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
             while (x2 < spanW && fadeKeepAt(fadeKeep, fadeBytes, 1, fadeOrigin, x0 + x2, py) == 255) x2++;
             blitOpaqueRun(d + x * 4, s + x * 4, x2 - x, mode);
             x = x2;
-          } else if (keep == 0) {
-            if (mode == 1) { d[x * 4] = d[x * 4 + 1] = d[x * 4 + 2] = d[x * 4 + 3] = 0; }
-            x++;
-          } else {
-            const double sa = s[x * 4 + 3] * (keep / 255.0);
-            if (mode == 0) blendPixel(d, x * 4, s[x * 4], s[x * 4 + 1], s[x * 4 + 2], sa);
-            else {
-              const int aa = sa >= 255 ? 255 : sa <= 0 ? 0 : jsRound(sa);
-              uint8_t* p = d + x * 4;
-              p[0] = s[x * 4]; p[1] = s[x * 4 + 1]; p[2] = s[x * 4 + 2]; p[3] = (uint8_t)aa;
-            }
-            x++;
+            continue;
           }
+          if (keep != 0 || mode != 0) blitPixel(d + x * 4, s + x * 4, s[x * 4 + 3] * keep / 255.0, mode);
+          x++;
         }
       }
       return true;
@@ -217,29 +231,24 @@ bool blit(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
     double v = (py + 0.5 - dy) / dh;
     if (v < 0 || v >= 1) continue;
     if (mirrorY) v = 1 - v;
-    const int syy = (int)std::floor(sy + v * sh);
+    const int syy = floorInt(sy + v * sh);
     if (syy < 0 || syy >= srcH) continue;
-    const uint8_t* mrow = mask ? mask + (size_t)(py - maskY) * maskW - maskX : nullptr;
+    const uint8_t* mrow = mask ? mask + (size_t)(py - maskY) * maskW : nullptr;
     const int rowKeep = fadeKeep && !fadeAlongX ? fadeKeepAt(fadeKeep, fadeBytes, 0, fadeOrigin, x0, py) : 255;
     if (!fadeAlongX && rowKeep == 0 && mode == 0) continue;
     for (int px = x0; px < x1; px++) {
-      if (mrow && !mrow[px]) continue;
+      if (mrow && !mrow[px - maskX]) continue;
       double u = (px + 0.5 - dx) / dw;
       if (u < 0 || u >= 1) continue;
       if (mirrorX) u = 1 - u;
-      const int sxx = (int)std::floor(sx + u * sw);
+      const int sxx = floorInt(sx + u * sw);
       if (sxx < 0 || sxx >= srcW) continue;
       const int keep = fadeAlongX ? fadeKeepAt(fadeKeep, fadeBytes, 1, fadeOrigin, px, py) : rowKeep;
       if (keep == 0 && mode == 0) continue;
-      const int si = (syy * srcW + sxx) * 4;
-      double sa = alpha >= 1 ? src[si + 3] : src[si + 3] * alpha;
+      const uint8_t* sp = src + (syy * srcW + sxx) * 4;
+      double sa = alpha >= 1 ? sp[3] : sp[3] * alpha;
       if (keep != 255) sa = sa * keep / 255.0;
-      if (mode == 0) blendPixel(dst, (py * dstW + px) * 4, src[si], src[si + 1], src[si + 2], sa);
-      else {
-        const int aa = sa >= 255 ? 255 : sa <= 0 ? 0 : jsRound(sa);
-        uint8_t* d = dst + (py * dstW + px) * 4;
-        d[0] = src[si]; d[1] = src[si + 1]; d[2] = src[si + 2]; d[3] = (uint8_t)aa;
-      }
+      blitPixel(dst + (py * dstW + px) * 4, sp, sa, mode);
     }
   }
   return true;
@@ -252,13 +261,13 @@ bool fillRectLut(uint8_t* dst, size_t dstBytes, int dstW, int x0, int y0, int x1
   for (int y = y0; y < y1; y++) {
     if (!perColumn) {
       const double* c = lut + (size_t)(y - y0) * 4;
-      double a = c[3] > 254.999 ? 255 : c[3];
+      const double a = c[3];
       if (a > 0 || mode == 1) paintSpan(dst, (y * dstW + x0) * 4, (y * dstW + x1) * 4, c[0], c[1], c[2], a, mode);
       continue;
     }
     for (int x = x0; x < x1; x++) {
       const double* c = lut + (size_t)(x - x0) * 4;
-      double a = c[3] > 254.999 ? 255 : c[3];
+      const double a = c[3];
       if (a <= 0 && mode != 1) continue;
       const int i = (y * dstW + x) * 4;
       if (mode == 0) blendPixel(dst, i, c[0], c[1], c[2], a);
@@ -275,19 +284,20 @@ bool compositeMask(uint8_t* dst, size_t dstBytes, int dstW,
   if (!dst || !cover || (mode != 0 && mode != 1) || coverW <= 0) return false;
   if (x1 <= x0 || y1 <= y0) return true;
   if (!rectFits(dstBytes, dstW, x0, y0, x1, y1)) return false;
-  const int need = ((y1 - 1 - by) * coverW + (x1 - 1 - bx) + 1);
-  if (x0 < bx || y0 < by || need < 0 || (size_t)need > coverBytes) return false;
+  // The rectangle inside the coverage box, whose rows are coverW wide.
+  if (x0 < bx || y0 < by || (int64_t)x1 - bx > coverW) return false;
+  if (((int64_t)y1 - by) * coverW > (int64_t)std::min(coverBytes, (size_t)INT_MAX)) return false;
   for (int py = y0; py < y1; py++) {
-    const int row = (py - by) * coverW + (x0 - bx);
-    for (int px = x0, ai = row; px < x1; px++, ai++) {
-      const int cov = cover[ai];
+    const uint8_t* c = cover + (size_t)(py - by) * coverW + (x0 - bx);
+    for (int px = x0; px < x1; px++, c++) {
+      const int cov = *c;
       if (cov == 0) continue;
-      const double a = scale * cov / 255.0;
+      double a = scale * cov / 255.0;
+      if (a > 254.999) a = 255;  // compositePixel: a scaled alpha a hair under opaque is opaque
       if (mode == 0) blendPixel(dst, (py * dstW + px) * 4, r, g, b, a);
       else {
-        const int aa = a >= 255 ? 255 : a <= 0 ? 0 : jsRound(a);
         uint8_t* d = dst + (py * dstW + px) * 4;
-        d[0] = u8(r); d[1] = u8(g); d[2] = u8(b); d[3] = (uint8_t)aa;
+        d[0] = u8(r); d[1] = u8(g); d[2] = u8(b); d[3] = (uint8_t)(a >= 255 ? 255 : a <= 0 ? 0 : jsRound(a));
       }
     }
   }
@@ -298,25 +308,30 @@ bool fillSolid(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
                const double* xy, int nPoints, const int* subs, int nSubs,
                bool evenodd, bool aa, double r, double g, double b, double a, int mode,
                int boxX0, int boxY0, int boxX1, int boxY1, const int* clips, int nClips) {
-  if (!dst || (mode != 0 && mode != 1 && mode != 2) || dstW <= 0 || dstH <= 0) return false;
-  if ((size_t)dstW * dstH * 4 > dstBytes) return false;
+  if (!dst || (mode != 0 && mode != 1 && mode != 2) || dstH <= 0 || !pictureFits(dstBytes, dstW, dstH)) return false;
   if (nPoints < 0 || nSubs < 0 || (nPoints > 0 && !xy) || (nSubs > 0 && !subs)) return false;
-  int total = 0;
-  for (int s = 0; s < nSubs; s++) total += subs[s * 2 + 1];
+  // Every subpath inside the points before any edge is written: the edge buffer is sized from their counts.
+  int64_t total = 0;
+  for (int s = 0; s < nSubs; s++) {
+    const int64_t start = subs[s * 2], n = subs[s * 2 + 1];
+    if (n < 2 || start < 0 || start + n > nPoints) return false;
+    total += n;
+  }
   if (!total) return true;
+  if (total > INT_MAX / 5) return false;
   FillScratch& sc = scratch();
-  if ((int)sc.edges.size() < total * 5) sc.edges.resize((size_t)std::max(total * 5, (int)sc.edges.size() * 2));
+  if (sc.edges.size() < (size_t)total * 5) sc.edges.resize(std::max((size_t)total * 5, sc.edges.size() * 2));
   double* edges = sc.edges.data();
   int ne = 0;
   double minY = 1e300, maxY = -1e300, minX = 1e300, maxX = -1e300;
   for (int s = 0; s < nSubs; s++) {
     const int start = subs[s * 2], n = subs[s * 2 + 1];
-    if (n < 2 || start < 0 || start + n > nPoints) return false;
     for (int i = 0; i < n; i++) {
-      const double ax = xy[(start + i) * 2], ay = xy[(start + i) * 2 + 1];
+      const double ax = xy[(size_t)(start + i) * 2], ay = xy[(size_t)(start + i) * 2 + 1];
       const int j = i + 1 < n ? i + 1 : 0;
-      const double bx = xy[(start + j) * 2], by = xy[(start + j) * 2 + 1];
+      const double bx = xy[(size_t)(start + j) * 2], by = xy[(size_t)(start + j) * 2 + 1];
       if (ay == by) continue;
+      if (ax != ax || ay != ay || bx != bx || by != by) return true;  // a NaN corner: the JavaScript's bounds are NaN and it paints nothing
       const int o = ne * 5;
       if (ay < by) { edges[o] = ax; edges[o + 1] = ay; edges[o + 2] = bx; edges[o + 3] = by; edges[o + 4] = 1; }
       else { edges[o] = bx; edges[o + 1] = by; edges[o + 2] = ax; edges[o + 3] = ay; edges[o + 4] = -1; }
@@ -326,8 +341,8 @@ bool fillSolid(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
     }
   }
   if (!ne) return true;
-  int y0 = std::max(0, (int)std::floor(minY)), y1 = std::min(dstH, (int)std::ceil(maxY));
-  int bx0 = std::max(0, (int)std::floor(minX)), bx1 = std::min(dstW, (int)std::ceil(maxX));
+  int y0 = std::max(0, floorInt(minY)), y1 = std::min(dstH, ceilInt(maxY));
+  int bx0 = std::max(0, floorInt(minX)), bx1 = std::min(dstW, ceilInt(maxX));
   y0 = std::max(y0, boxY0); y1 = std::min(y1, boxY1); bx0 = std::max(bx0, boxX0); bx1 = std::min(bx1, boxX1);
   if (!(y1 > y0) || !(bx1 > bx0)) return true;
   if ((int)sc.xs.size() < ne) { const int n = std::max(ne, (int)sc.xs.size() * 2); sc.xs.resize(n); sc.ws.resize(n); }
@@ -344,9 +359,9 @@ bool fillSolid(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
   if (aa) {
     if ((int)sc.cov.size() < bw + 2) { const int n = std::max(bw + 2, (int)sc.cov.size() * 2); sc.cov.assign(n, 0); sc.dif.assign(n, 0); }
   }
+  // cov and dif are all zero between rows and between calls: a row clears what it read, and column bw after it.
   float* cov = sc.cov.data(); float* dif = sc.dif.data();
   for (int py = y0; py < y1; py++) {
-    if (aa) { std::fill(cov, cov + bw + 1, 0.f); std::fill(dif, dif + bw + 1, 0.f); }
     int lo = bw, hi = 0;
     for (int line = 0; line < lines; line++) {
       const double sy = py + (line + 0.5) * weight;
@@ -375,7 +390,7 @@ bool fillSolid(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
         }
         const double xa = std::max((double)bx0, xs[i]) - bx0, xb = std::min((double)bx1, xs[i + 1]) - bx0;
         if (!(xb > xa)) continue;
-        const int ia = (int)std::floor(xa), ib = (int)std::floor(xb);
+        const int ia = (int)xa, ib = (int)xb;  // 0 <= xa < xb <= bw
         if (ia < lo) lo = ia;
         if (ib >= hi) hi = ib < bw ? ib + 1 : bw;
         // Float32Array reads promote to float64, so the add is double and the store rounds back.
@@ -401,14 +416,14 @@ bool fillSolid(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
       clipSpan(py, bx0 + x, bx0 + e, clips, nClips, r, g, b, a, mode, dst, dstW);
       x = e;
     }
+    cov[bw] = 0; dif[bw] = 0;
   }
   return true;
 }
 
 bool shiftRect(uint8_t* dst, size_t dstBytes, int dstW, int dstH, int x, int y, int w, int h, int dx, int dy) {
-  if (!dst || dstW <= 0 || dstH <= 0 || w <= 0 || h <= 0) return false;
-  if (x < 0 || y < 0 || x + w > dstW || y + h > dstH) return false;
-  if ((size_t)dstW * (size_t)dstH * 4 > dstBytes) return false;
+  if (!dst || dstH <= 0 || w <= 0 || h <= 0 || !pictureFits(dstBytes, dstW, dstH)) return false;
+  if (x < 0 || y < 0 || w > dstW - x || h > dstH - y) return false;
   if (dx == 0 && dy == 0) return true;
   const int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
   if (adx >= w || ady >= h) return true;
