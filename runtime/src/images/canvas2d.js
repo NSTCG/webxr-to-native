@@ -784,7 +784,7 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
       if (!f) return null
       const n = Math.max(0, Math.round(f.vertical ? f.h * this.__d : f.w * this.__a))
       const origin = Math.round(f.vertical ? this.__f + f.y * this.__d : this.__e + f.x * this.__a)
-      if (f.keep && f.__n === n && f.__o === origin && f.__sf === f.startFade && f.__ef === f.endFade) return f
+      if (f.keep && f.__n === n && f.__o === origin && f.__sf === f.startFade && f.__ef === f.endFade && f.alongX === !f.vertical) return f
       const keep = new Uint8Array(n)
       const start = f.startFade, end = f.endFade
       for (let i = 0; i < n; i++) {
@@ -1275,18 +1275,22 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
         const draw = () => {
           const buf = this.__target(), mode = this.__mode()
           if (grad && !this.__inverse()) return
+          // The coverage in the fill colour: natively a clip rect at a time (rect clips never overlap), and here for a
+          // rect the native call refuses. Colour emoji are drawn below either way.
           const nimg = textNative
-          if (!grad && (mode === 0 || mode === 1) && nimg && nimg.compositeMask && (!this.__clip || this.__clip.kind === 'rects')) {
+          const native = !grad && (mode === 0 || mode === 1) && nimg && nimg.compositeMask && (!this.__clip || this.__clip.kind === 'rects')
+          if (native) {
             const scale = c[3] * alpha
-            const paint = (ax, ay, bx1, by1) => {
-              const ix0 = Math.max(x0, ax), iy0 = Math.max(y0, ay), ix1 = Math.min(x1, bx1), iy1 = Math.min(y1, by1)
-              if (ix1 > ix0 && iy1 > iy0) nimg.compositeMask(buf, cw, cover, w, bx, by, ix0, iy0, ix1, iy1, c[0], c[1], c[2], scale, mode)
-            }
-            if (!this.__clip) paint(x0, y0, x1, y1)
-            else this.__forClipRect(x0, y0, x1, y1, paint)
-            return
+            this.__forClipRect(x0, y0, x1, y1, (ix0, iy0, ix1, iy1) => {
+              if (nimg.compositeMask(buf, cw, cover, w, bx, by, ix0, iy0, ix1, iy1, c[0], c[1], c[2], scale, mode)) return
+              for (let py = iy0; py < iy1; py++) {
+                for (let px = ix0, ai = (py - by) * w + (ix0 - bx), di = (py * cw + ix0) * 4; px < ix1; px++, ai++, di += 4) {
+                  const cov = cover[ai]; if (cov !== 0) compositePixel(buf, di, c[0], c[1], c[2], scale * cov / 255, mode)
+                }
+              }
+            })
           }
-          for (let py = y0; py < y1; py++) {
+          if (!native) for (let py = y0; py < y1; py++) {
             for (let px = x0, ai = (py - by) * w + (x0 - bx), di = (py * cw + x0) * 4; px < x1; px++, ai++, di += 4) {
               const cov = cover[ai]; if (cov === 0 || !this.__covers(px, py)) continue
               if (grad) {
@@ -1601,10 +1605,14 @@ export function makeCanvas(g, { EventTargetBase, ImageData, ImageBitmap, newBitm
             if (perColumn || perRow) {
               const n = perColumn ? x1 - x0 : y1 - y0
               if (gradLut.length < n * 4) gradLut = new Float64Array(Math.max(n * 4, gradLut.length * 2))
+              // t as the loop below has it, so both pick the same table entry: stepped along a row, worked out afresh for each row.
+              const X = x0 + 0.5
+              let t = ((i0 * X + i2 * (y0 + 0.5) + i4 - p[0]) * ldx + (i1 * X + i3 * (y0 + 0.5) + i5 - p[1]) * ldy) / d
               for (let k = 0; k < n; k++) {
-                const X = perColumn ? x0 + k + 0.5 : x0 + 0.5, Y = perColumn ? y0 + 0.5 : y0 + k + 0.5
-                const i = index(((i0 * X + i2 * Y + i4 - p[0]) * ldx + (i1 * X + i3 * Y + i5 - p[1]) * ldy) / d)
+                if (perRow) { const Y = y0 + k + 0.5; t = ((i0 * X + i2 * Y + i4 - p[0]) * ldx + (i1 * X + i3 * Y + i5 - p[1]) * ldy) / d }
+                const i = index(t)
                 gradLut[k * 4] = table[i]; gradLut[k * 4 + 1] = table[i + 1]; gradLut[k * 4 + 2] = table[i + 2]; gradLut[k * 4 + 3] = table[i + 3] * alpha
+                if (perColumn) t += step
               }
               if (nimg.fillRectLut(buf, cw, x0, y0, x1, y1, gradLut, n, perColumn, mode)) return
             }

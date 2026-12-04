@@ -139,10 +139,7 @@ function compositeOther(dst, di, r, g, b, a, mode) {
   dst[di + 3] = Math.round(oa * 255)
 }
 
-// Draws the source window (sx, sy, sw, sh) of src (srcW × srcH) onto the
-// destination rect (dx, dy, dw, dh) of dst (dstW × dstH): nearest-neighbour,
-// source-over, globalAlpha applied. Negative dw/dh mirror the picture.
-// clip is a device rect [x0, y0, x1, y1] or a mask {kind:'mask', x, y, w, h, bits}; mode as compositePixel.
+// The keep (0..255) of a fade table at a device pixel: 255 with no table or outside it.
 function fadeKeepAt(fadeKeep, fadeAlongX, fadeOrigin, px, py) {
   if (!fadeKeep) return 255
   const i = fadeAlongX ? px - fadeOrigin : py - fadeOrigin
@@ -179,6 +176,12 @@ export function shiftRect(dst, dstW, dstH, x, y, w, h, dx, dy) {
   return true
 }
 
+// Draws the source window (sx, sy, sw, sh) of src (srcW × srcH) onto the
+// destination rect (dx, dy, dw, dh) of dst (dstW × dstH): nearest-neighbour,
+// source-over, globalAlpha applied. Negative dw/dh mirror the picture.
+// clip is a device rect [x0, y0, x1, y1] or a mask {kind:'mask', x, y, w, h, bits}; mode as compositePixel.
+// fadeKeep (canvas2d.js __viewportFade) is one byte per device pixel along x (fadeAlongX) or y from fadeOrigin,
+// which scales the source alpha: 255 keeps it, 0 leaves the destination alone (source-over).
 export function blit(dst, dstW, dstH, src, srcW, srcH, sx, sy, sw, sh, dx, dy, dw, dh, alpha, clip, mode = 0, fadeKeep = null, fadeAlongX = false, fadeOrigin = 0) {
   if (!(sw > 0) || !(sh > 0) || dw === 0 || dh === 0 || (!(alpha > 0) && mode !== 1)) return
   let mirrorX = false, mirrorY = false

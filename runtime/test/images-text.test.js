@@ -95,6 +95,36 @@ test('fillText paints the coverage in the fill colour at the aligned, transforme
   assert.equal(px(c.__rgba, 40, 30, 18)[2], 255); assert.equal(px(c.__rgba, 40, 30, 18)[3], 127)
 })
 
+test('fillText with the native coverage loop still draws colour emoji, and paints the coverage itself where the native call refuses', () => {
+  for (const refuse of [false, true]) {
+    const { g } = textGlobal()
+    const img = g.__native.img, masks = []
+    // A 4 x 2 run: the left half inked coverage, the right half a colour emoji (green, no coverage).
+    img.textRaster = (font, fallback, px, spacing, sx, sy, ox, oy, text, alpha, out, rgba) => {
+      out[0] = 4; out[1] = 2; out[2] = 0; out[3] = -2; out[4] = 1
+      if (alpha.length < 8 || rgba.length < 32) return false
+      alpha.fill(0, 0, 8); rgba.fill(0, 0, 32)
+      for (let y = 0; y < 2; y++) { alpha[y * 4] = alpha[y * 4 + 1] = 255; for (let x = 2; x < 4; x++) rgba.set([0, 255, 0, 255], (y * 4 + x) * 4) }
+      return true
+    }
+    // host/img/raster.cpp compositeMask for an opaque colour, source-over.
+    img.compositeMask = (dst, dstW, cover, coverW, bx, by, x0, y0, x1, y1, r, gg, b) => {
+      masks.push([x0, y0, x1, y1])
+      if (refuse) return false
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) if (cover[(y - by) * coverW + x - bx]) dst.set([r, gg, b, 255], (y * dstW + x) * 4)
+      return true
+    }
+    const c = new g.OffscreenCanvas(8, 4), ctx = c.getContext('2d')
+    ctx.font = '10px sans-serif'; ctx.fillStyle = '#ff0000'
+    ctx.beginPath(); ctx.rect(0, 0, 1, 4); ctx.rect(1, 0, 7, 4); ctx.clip()   // two clip rects: the run is painted a rect at a time
+    ctx.fillText('a', 1, 3)   // the run's box is (1, 1)-(5, 3)
+    assert.deepEqual(masks, [[1, 1, 5, 3]], 'only the clip rect the run lies in')
+    assert.deepEqual(px(c.__rgba, 8, 1, 1), [255, 0, 0, 255]); assert.deepEqual(px(c.__rgba, 8, 2, 2), [255, 0, 0, 255])
+    assert.deepEqual(px(c.__rgba, 8, 3, 1), [0, 255, 0, 255], 'the emoji in its own colour'); assert.deepEqual(px(c.__rgba, 8, 4, 2), [0, 255, 0, 255])
+    assert.deepEqual(px(c.__rgba, 8, 0, 1), [0, 0, 0, 0]); assert.deepEqual(px(c.__rgba, 8, 5, 1), [0, 0, 0, 0])
+  }
+})
+
 test('fillText keeps rasterised text: the same label again, or moved by whole pixels, is drawn without a raster', () => {
   const { g, calls } = textGlobal()
   const c = new g.OffscreenCanvas(60, 20), ctx = c.getContext('2d')
