@@ -191,9 +191,6 @@
 #ifndef glGetTexParameteriv
 #define glGetTexParameteriv(...) ::host::glq::sync("glGetTexParameteriv", [&]() { return ::glGetTexParameteriv(__VA_ARGS__); })
 #endif
-#ifndef glGetTexLevelParameteriv
-#define glGetTexLevelParameteriv(...) ::host::glq::sync("glGetTexLevelParameteriv", [&]() { return ::glGetTexLevelParameteriv(__VA_ARGS__); })
-#endif
 #ifndef glGetTransformFeedbackVarying
 #define glGetTransformFeedbackVarying(...) ::host::glq::sync("glGetTransformFeedbackVarying", [&]() { return ::glGetTransformFeedbackVarying(__VA_ARGS__); })
 #endif
@@ -286,40 +283,4 @@
 #endif
 #ifndef glWaitSync
 #define glWaitSync(...) ::host::glq::sync("glWaitSync", [&]() { return ::glWaitSync(__VA_ARGS__); })
-#endif
-#ifndef glBindTexture
-#define glBindTexture(...) ::host::glq::sync("glBindTexture", [&]() { return ::glBindTexture(__VA_ARGS__); })
-#endif
-#ifndef glBlitFramebuffer
-#define glBlitFramebuffer(...) ::host::glq::sync("glBlitFramebuffer", [&]() { return ::glBlitFramebuffer(__VA_ARGS__); })
-#endif
-#ifndef glCheckFramebufferStatus
-#define glCheckFramebufferStatus(...) ::host::glq::sync("glCheckFramebufferStatus", [&]() { return ::glCheckFramebufferStatus(__VA_ARGS__); })
-#endif
-#ifndef glGenFramebuffers
-#define glGenFramebuffers(...) ::host::glq::sync("glGenFramebuffers", [&]() { return ::glGenFramebuffers(__VA_ARGS__); })
-#endif
-#ifndef glGenTextures
-#define glGenTextures(...) ::host::glq::sync("glGenTextures", [&]() { return ::glGenTextures(__VA_ARGS__); })
-#endif
-#ifndef glTexParameteri
-#define glTexParameteri(...) ::host::glq::sync("glTexParameteri", [&]() { return ::glTexParameteri(__VA_ARGS__); })
-#endif
-#ifndef glCopyImageSubData
-#define glCopyImageSubData(...) ::host::glq::sync("glCopyImageSubData", [&]() { return ::glCopyImageSubData(__VA_ARGS__); })
-#endif
-#ifndef glCopyTexSubImage2D
-#define glCopyTexSubImage2D(...) ::host::glq::sync("glCopyTexSubImage2D", [&]() { return ::glCopyTexSubImage2D(__VA_ARGS__); })
-#endif
-#ifndef glCopyTexSubImage3D
-#define glCopyTexSubImage3D(...) ::host::glq::sync("glCopyTexSubImage3D", [&]() { return ::glCopyTexSubImage3D(__VA_ARGS__); })
-#endif
-#ifndef glTexStorage2D
-#define glTexStorage2D(...) ::host::glq::sync("glTexStorage2D", [&]() { return ::glTexStorage2D(__VA_ARGS__); })
-#endif
-#ifndef glTexStorage3D
-#define glTexStorage3D(...) ::host::glq::sync("glTexStorage3D", [&]() { return ::glTexStorage3D(__VA_ARGS__); })
-#endif
-#ifndef glDeleteTextures
-#define glDeleteTextures(...) ::host::glq::sync("glDeleteTextures", [&]() { return ::glDeleteTextures(__VA_ARGS__); })
 #endif

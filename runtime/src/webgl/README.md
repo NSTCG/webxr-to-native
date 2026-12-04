@@ -250,12 +250,9 @@ counts, sets the draw id before each draw — `glUniform1i(drawIdLoc, i)` when
   carry; an ImageData-shaped `data` is the fallback. A window of a larger
   persistent bitmap sets `__rowStride` (pixels per row) and `__originX` /
   `__originY`, with `width` × `height` the rectangle: a straight RGBA8 upload
-  is that bitmap plus `UNPACK_ROW_LENGTH` / `UNPACK_SKIP_*`, and a flip copies
-  only the rectangle.   `__scrollOnly` with `__scrollDx` / `__scrollDy` GPU-copies the
-  destination rectangle inside the bound texture (a carousel scroll of last frame) and
-  skips the pixel upload when the copy returns true; false falls through to the CPU
-  bitmap so a failed atlas copy cannot freeze the tile. With `UNPACK_FLIP_Y` the canvas
-  delta is negated. A secondary WebGL
+  is that bitmap read from the rectangle's first pixel at `UNPACK_ROW_LENGTH`
+  (no copy in JS; the GL thread's queue takes the rectangle's rows, not the
+  bitmap's rows above it), and a flip copies only the rectangle. A secondary WebGL
   canvas's `__rgba` is a readback (GL's bottom-up rows, in a buffer its
   context reuses), so flipY=true uploads it without any flip; `__rgba` is
   read once per upload. texImage2D / texSubImage2D of a secondary WebGL

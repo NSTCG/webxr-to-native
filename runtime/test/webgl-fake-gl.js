@@ -59,7 +59,7 @@ export function fakeGL(opts = {}) {
     'deleteTransformFeedback', 'isTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'pauseTransformFeedback',
     'resumeTransformFeedback', 'bindBufferBase', 'bindBufferRange', 'getUniformBlockIndex', 'uniformBlockBinding', 'createVertexArray', 'deleteVertexArray',
     'isVertexArray', 'bindVertexArray',
-    'bufferData', 'bufferSubData', 'getBufferSubData', 'texImage2D', 'texSubImage2D', 'texImage3D', 'texSubImage3D', 'scrollTexSubImage3D', 'compressedTexImage2D',
+    'bufferData', 'bufferSubData', 'getBufferSubData', 'texImage2D', 'texSubImage2D', 'texImage3D', 'texSubImage3D', 'compressedTexImage2D',
     'compressedTexSubImage2D', 'compressedTexImage3D', 'compressedTexSubImage3D', 'readPixels', 'shaderSource', 'getShaderInfoLog', 'getProgramInfoLog',
     'getUniform', 'getUniformIndices', 'getActiveUniforms', 'getActiveUniformBlockParameter', 'getActiveUniformBlockName', 'getTransformFeedbackVarying',
     'transformFeedbackVaryings', 'getSamplerParameter', 'getVertexAttribOffset', 'drawBuffers', 'invalidateFramebuffer', 'invalidateSubFramebuffer', 'isSync',
@@ -78,7 +78,6 @@ export function fakeGL(opts = {}) {
       if (n.startsWith('is')) return args[0] !== 0
       if (n === 'getShaderInfoLog' || n === 'getProgramInfoLog') return ''
       if (n === 'clientWaitSync') return 0x911A
-      if (n === 'scrollTexSubImage3D') return true
       return 0
     }
   }

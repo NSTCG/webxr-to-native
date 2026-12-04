@@ -127,12 +127,13 @@ test('a window of a persistent bitmap uploads that rectangle and does not copy o
   const sub = last(gl, 'texSubImage3D')
   assert.deepEqual(sub.slice(1, 11), [GL.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 2, 2, 1, GL.RGBA, GL.UNSIGNED_BYTE])
   assert.equal(sub[11], bitmap, 'the upload is the persistent bitmap, not a copy')
+  assert.equal(sub[12], (1 * 4 + 1) * 4, 'read from the rectangle\'s first pixel on: the rows above it are not part of the upload')
   assert.deepEqual(Array.from(bitmap), Array.from(before))
   const stores = gl.calls.filter(c => c[0] === 'pixelStorei')
   assert.deepEqual(stores.slice(0, 5), [
     ['pixelStorei', GL.UNPACK_ROW_LENGTH, 4],
-    ['pixelStorei', GL.UNPACK_SKIP_PIXELS, 1],
-    ['pixelStorei', GL.UNPACK_SKIP_ROWS, 1],
+    ['pixelStorei', GL.UNPACK_SKIP_PIXELS, 0],
+    ['pixelStorei', GL.UNPACK_SKIP_ROWS, 0],
     ['pixelStorei', GL.UNPACK_SKIP_IMAGES, 0],
     ['pixelStorei', GL.UNPACK_IMAGE_HEIGHT, 0],
   ])
@@ -152,18 +153,24 @@ test('a window of a persistent bitmap uploads that rectangle and does not copy o
   assert.deepEqual(Array.from(flipped[11]), [9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8])
   assert.deepEqual(Array.from(bitmap), Array.from(before), 'the bitmap is still the caller\'s')
   assert.equal(gl.calls.filter(c => c[0] === 'readPixels').length, 0)
-})
-
-test('a scroll window uploads the shifted CPU bitmap instead of skipping it', () => {
-  const { gl, ctx } = host()
-  const bitmap = new Uint8Array(4 * 6 * 4)
-  bitmap[0] = 7
-  const src = { width: 4, height: 6, __rgba: bitmap, __scrollOnly: true, __scrollDx: 0, __scrollDy: -3 }
-  ctx.texSubImage3D(ctx.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 4, 6, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, src)
-  assert.equal(gl.calls.filter(c => c[0] === 'scrollTexSubImage3D').length, 0)
-  const sub = last(gl, 'texSubImage3D')
-  assert.deepEqual(sub.slice(1, 11), [GL.TEXTURE_2D_ARRAY, 0, 8, 9, 1, 4, 6, 1, GL.RGBA, GL.UNSIGNED_BYTE])
-  assert.equal(sub[11][0], 7)
+  // A sub-rectangle of the window (the page's own UNPACK_SKIP_*): the offset moves, and the page's state comes back.
+  gl.calls.length = 0
+  ctx.pixelStorei(ctx.UNPACK_FLIP_Y_WEBGL, false); ctx.pixelStorei(ctx.UNPACK_SKIP_PIXELS, 1); ctx.pixelStorei(ctx.UNPACK_SKIP_ROWS, 1)
+  ctx.texSubImage2D(ctx.TEXTURE_2D, 0, 0, 0, 1, 1, ctx.RGBA, ctx.UNSIGNED_BYTE, view)
+  const one = last(gl, 'texSubImage2D')
+  assert.equal(one[9], bitmap); assert.equal(one[10], (2 * 4 + 2) * 4)
+  assert.deepEqual(gl.calls.filter(c => c[0] === 'pixelStorei').slice(-5, -2), [['pixelStorei', GL.UNPACK_ROW_LENGTH, 0], ['pixelStorei', GL.UNPACK_SKIP_PIXELS, 1], ['pixelStorei', GL.UNPACK_SKIP_ROWS, 1]])
+  ctx.pixelStorei(ctx.UNPACK_SKIP_PIXELS, 0); ctx.pixelStorei(ctx.UNPACK_SKIP_ROWS, 0)
+  // An odd row length under UNPACK_ALIGNMENT 8 is not GL's row stride: that window is copied out, tightly packed.
+  const odd = new Uint8Array(3 * 2 * 4).map((_, i) => i)
+  ctx.pixelStorei(ctx.UNPACK_ALIGNMENT, 8)
+  ctx.texSubImage2D(ctx.TEXTURE_2D, 0, 0, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, { width: 2, height: 2, __rgba: odd, __rowStride: 3, __originX: 1, __originY: 0 })
+  ctx.pixelStorei(ctx.UNPACK_ALIGNMENT, 4)
+  const packed = last(gl, 'texSubImage2D')
+  assert.notEqual(packed[9], odd); assert.deepEqual(Array.from(packed[9].subarray(0, 16)), [4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 19, 20, 21, 22, 23])
+  // A window that does not lie inside the bitmap's rows, or runs past its end, carries no pixels.
+  assert.throws(() => ctx.texSubImage2D(ctx.TEXTURE_2D, 0, 0, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, { width: 2, height: 2, __rgba: bitmap, __rowStride: 4, __originX: 3, __originY: 0 }), TypeError)
+  assert.throws(() => ctx.texSubImage2D(ctx.TEXTURE_2D, 0, 0, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, { width: 2, height: 2, __rgba: bitmap, __rowStride: 4, __originX: 1, __originY: 2 }), TypeError)
 })
 
 test('bytesPerPixel covers the WebGL2 format/type table', () => {
