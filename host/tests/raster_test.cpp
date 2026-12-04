@@ -159,5 +159,57 @@ int main() {
   assert(at(px, W, 1, 0, 0) == 55);
   assert(!shiftRect(px.data(), px.size(), W, H, W - 1, 0, 2, 2, 0, 1));
   assert(!fillRect(px.data(), px.size(), W, 0, H - 1, W, H + 1, 1, 2, 3, 255, 0));
+
+  // A colour that is not 0..255, or a NaN, is the JavaScript's to paint: nothing written.
+  std::fill(px.begin(), px.end(), 0);
+  const double nanv = std::nan("");
+  assert(!fillRect(px.data(), px.size(), W, 0, 0, 2, 2, 300, 2, 3, 128, 0));
+  assert(!fillRect(px.data(), px.size(), W, 0, 0, 2, 2, 1, -1, 3, 128, 0));
+  assert(!fillRect(px.data(), px.size(), W, 0, 0, 2, 2, 1, 2, 3, nanv, 0));
+  assert(!fillSolid(px.data(), px.size(), W, H, xy, 4, subs, 1, false, true, 1, 2, nanv, 255, 0, 0, 0, W, H, nullptr, 0));
+  { const uint8_t cover[] = {255}; assert(!compositeMask(px.data(), px.size(), W, cover, 1, 1, 0, 0, 0, 0, 1, 1, 1, 256, 3, 255, 0)); }
+  { const double bad[] = {1, 2, 3, 255, 1, 2, 3, nanv}; assert(!fillRectLut(px.data(), px.size(), W, 0, 0, 2, 1, bad, 2, true, 0)); }
+  // A source or destination rect that is NaN or a billion pixels out, and a NaN alpha, likewise.
+  assert(!blit(px.data(), px.size(), W, H, src.data(), src.size(), 2, 2, 0, 0, 2, 2, nanv, 1, 2, 2, 1, 0, false, 0, 0, 0, 0));
+  assert(!blit(px.data(), px.size(), W, H, src.data(), src.size(), 2, 2, 0, 0, 2e9, 2, 0, 0, 4, 4, 1, 0, false, 0, 0, 0, 0));
+  assert(!blit(px.data(), px.size(), W, H, src.data(), src.size(), 2, 2, 0, 0, 2, 2, 0, 0, 4, 4, nanv, 1, false, 0, 0, 0, 0));
+  for (uint8_t v : px) assert(v == 0);
+
+  // Wide shapes, whose rows are read four clear columns at a time.
+  {
+    const int BW = 240, BH = 12;
+    std::vector<uint8_t> big(BW * BH * 4, 0);
+    const auto A = [&](int x, int y) { return big[(y * BW + x) * 4 + 3]; };
+    // A panel with its edges inside pixels: 0.5 of column 3 and of column 230, whole rows 1..9, a quarter of row 10.
+    const double panel[] = {3.5, 1, 230.5, 1, 230.5, 10.25, 3.5, 10.25};
+    assert(fillSolid(big.data(), big.size(), BW, BH, panel, 4, subs, 1, false, true, 9, 8, 7, 255, 0, 0, 0, BW, BH, nullptr, 0));
+    for (int y = 0; y < BH; y++) for (int x = 0; x < BW; x++) {
+      const int rowA = y >= 1 && y < 10 ? 255 : y == 10 ? 63 : 0;   // 63: 63.75 stored in a byte
+      const int want = x < 3 || x > 230 ? 0 : x == 3 || x == 230 ? (y >= 1 && y < 10 ? 127 : y == 10 ? 31 : 0) : rowA;
+      assert(A(x, y) == want);
+    }
+    // An outline (even-odd): the gap between its sides stays untouched, the sides are whole.
+    std::fill(big.begin(), big.end(), 0);
+    const double ring[] = {2, 1, 236, 1, 236, 11, 2, 11, 9, 3, 229, 3, 229, 9, 9, 9};
+    const int ringSubs[] = {0, 4, 4, 4};
+    assert(fillSolid(big.data(), big.size(), BW, BH, ring, 8, ringSubs, 2, true, true, 9, 8, 7, 255, 0, 0, 0, BW, BH, nullptr, 0));
+    for (int y = 0; y < BH; y++) for (int x = 0; x < BW; x++) {
+      const bool outer = x >= 2 && x < 236 && y >= 1 && y < 11, inner = x >= 9 && x < 229 && y >= 3 && y < 9;
+      assert(A(x, y) == (outer && !inner ? 255 : 0));
+    }
+    // A band over the top half of row 5 and one pixel's lower half at column 20: that pixel is whole, and the run it
+    // starts ends there (the columns after it hold only the band's half, though nothing was written into them).
+    std::fill(big.begin(), big.end(), 0);
+    const double band[] = {0, 5, 200, 5, 200, 5.5, 0, 5.5, 20, 5.5, 21, 5.5, 21, 6, 20, 6};
+    assert(fillSolid(big.data(), big.size(), BW, BH, band, 8, ringSubs, 2, false, true, 9, 8, 7, 255, 0, 0, 0, BW, BH, nullptr, 0));
+    for (int x = 0; x < BW; x++) assert(A(x, 5) == (x == 20 ? 255 : x < 200 ? 127 : 0));
+    for (int x = 0; x < BW; x++) assert(A(x, 4) == 0 && A(x, 6) == 0);
+    // The scratch rows are clear again: a small shape afterwards is alone.
+    std::fill(big.begin(), big.end(), 0);
+    const double dot[] = {100, 2, 104, 2, 104, 4, 100, 4};
+    assert(fillSolid(big.data(), big.size(), BW, BH, dot, 4, subs, 1, false, true, 9, 8, 7, 255, 0, 0, 0, BW, BH, nullptr, 0));
+    int lit = 0; for (int i = 3; i < BW * BH * 4; i += 4) lit += big[i] == 255;
+    assert(lit == 8 && A(100, 2) == 255 && A(103, 3) == 255);
+  }
   return 0;
 }

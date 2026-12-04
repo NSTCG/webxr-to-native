@@ -30,6 +30,21 @@ bool whole(double v) { return v == std::floor(v) && v > -1e9 && v < 1e9; }
 
 // A Uint8Array store truncates toward zero.
 uint8_t u8(double v) { return (uint8_t)v; }
+// Math.round of a blended channel or alpha, which lies in 0..255 when the colour does (colourOk): no floor and no
+// clamp, which cost the blend loops more than half their speed on the Quest.
+inline uint8_t round8(double x) { return (uint8_t)(int)(x + 0.5); }
+// A colour the loops may blend and round unclamped. Any other (a NaN, a channel outside 0..255) is the JavaScript's.
+bool colourOk(double r, double g, double b, double a) { return r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255 && a == a; }
+// One pixel value over a span. Four byte stores a pixel: clang makes vector stores of these, and not of a 4-byte memcpy.
+inline void fillPixels(uint8_t* buf, int i, int end, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+  for (; i < end; i += 4) { buf[i] = r; buf[i + 1] = g; buf[i + 2] = b; buf[i + 3] = a; }
+}
+// Whether cov and dif are both all zero bits over the four columns from x (fillSolid's rows are mostly that).
+inline bool fourClear(const float* cov, const float* dif, int x) {
+  uint64_t a, b, c, d;
+  memcpy(&a, cov + x, 8); memcpy(&b, cov + x + 2, 8); memcpy(&c, dif + x, 8); memcpy(&d, dif + x + 2, 8);
+  return (a | b | c | d) == 0;
+}
 
 // blendPixel in canvas2d.js, inlined the same way blendSpan does.
 void blendPixel(uint8_t* dst, int di, double r, double g, double b, double a) {
@@ -38,41 +53,36 @@ void blendPixel(uint8_t* dst, int di, double r, double g, double b, double a) {
   const int da = dst[di + 3];
   if (da == 0) { dst[di] = u8(r); dst[di + 1] = u8(g); dst[di + 2] = u8(b); dst[di + 3] = u8(a); return; }
   const double sa = a / 255.0, ia = 1.0 - sa, k = (da / 255.0) * ia, oa = sa + k;
-  dst[di] = (uint8_t)jsRound((r * sa + dst[di] * k) / oa);
-  dst[di + 1] = (uint8_t)jsRound((g * sa + dst[di + 1] * k) / oa);
-  dst[di + 2] = (uint8_t)jsRound((b * sa + dst[di + 2] * k) / oa);
-  dst[di + 3] = (uint8_t)jsRound(oa * 255.0);
+  dst[di] = round8((r * sa + dst[di] * k) / oa);
+  dst[di + 1] = round8((g * sa + dst[di + 1] * k) / oa);
+  dst[di + 2] = round8((b * sa + dst[di + 2] * k) / oa);
+  dst[di + 3] = round8(oa * 255.0);
 }
 
 void paintSpan(uint8_t* buf, int i, int end, double r, double g, double b, double a, int mode) {
   if (mode == 0) {
     if (a <= 0) return;
-    if (a >= 255) {
-      for (; i < end; i += 4) { buf[i] = u8(r); buf[i + 1] = u8(g); buf[i + 2] = u8(b); buf[i + 3] = 255; }
-      return;
-    }
+    if (a >= 255) { fillPixels(buf, i, end, u8(r), u8(g), u8(b), 255); return; }
     const double sa = a / 255.0, ia = 1.0 - sa, rs = r * sa, gs = g * sa, bs = b * sa;
     for (; i < end; i += 4) {
       const int da = buf[i + 3];
       if (da == 0) { buf[i] = u8(r); buf[i + 1] = u8(g); buf[i + 2] = u8(b); buf[i + 3] = u8(a); continue; }
       const double k = (da / 255.0) * ia, oa = sa + k;
-      buf[i] = (uint8_t)jsRound((rs + buf[i] * k) / oa);
-      buf[i + 1] = (uint8_t)jsRound((gs + buf[i + 1] * k) / oa);
-      buf[i + 2] = (uint8_t)jsRound((bs + buf[i + 2] * k) / oa);
-      buf[i + 3] = (uint8_t)jsRound(oa * 255.0);
+      buf[i] = round8((rs + buf[i] * k) / oa);
+      buf[i + 1] = round8((gs + buf[i + 1] * k) / oa);
+      buf[i + 2] = round8((bs + buf[i + 2] * k) / oa);
+      buf[i + 3] = round8(oa * 255.0);
     }
     return;
   }
   if (mode == 1) {
-    const int aa = a >= 255 ? 255 : a <= 0 ? 0 : jsRound(a);
-    const uint8_t R = u8(r), G = u8(g), B = u8(b), A = (uint8_t)aa;
-    for (; i < end; i += 4) { buf[i] = R; buf[i + 1] = G; buf[i + 2] = B; buf[i + 3] = A; }
+    fillPixels(buf, i, end, u8(r), u8(g), u8(b), a >= 255 ? 255 : a <= 0 ? 0 : round8(a));
     return;
   }
   if (a <= 0) return;
   if (a >= 255) { for (; i < end; i += 4) buf[i + 3] = 0; return; }
   const double k = 1.0 - a / 255.0;
-  for (; i < end; i += 4) buf[i + 3] = (uint8_t)jsRound(buf[i + 3] * k);
+  for (; i < end; i += 4) buf[i + 3] = round8(buf[i + 3] * k);
 }
 
 // The loops index bytes with an int, so a buffer they may touch ends below 2 GiB (the JavaScript paints a larger one).
@@ -148,14 +158,14 @@ void blitOpaqueRun(uint8_t* d, const uint8_t* s, int spanW, int mode) {
 inline void blitPixel(uint8_t* d, const uint8_t* s, double sa, int mode) {
   if (sa > 254.999) sa = 255;  // a scaled alpha a hair under opaque is opaque
   if (mode == 0) { blendPixel(d, 0, s[0], s[1], s[2], sa); return; }
-  d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = (uint8_t)(sa >= 255 ? 255 : sa <= 0 ? 0 : jsRound(sa));
+  d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = sa >= 255 ? 255 : sa <= 0 ? 0 : round8(sa);
 }
 
 }  // namespace
 
 bool fillRect(uint8_t* dst, size_t dstBytes, int dstW, int x0, int y0, int x1, int y1,
               double r, double g, double b, double a, int mode) {
-  if (!dst || (mode != 0 && mode != 1 && mode != 2) || !rectFits(dstBytes, dstW, x0, y0, x1, y1)) return false;
+  if (!dst || (mode != 0 && mode != 1 && mode != 2) || !colourOk(r, g, b, a) || !rectFits(dstBytes, dstW, x0, y0, x1, y1)) return false;
   if (mode == 0 && a <= 0) return true;
   if (mode == 0 && a >= 255) {
     paintSpan(dst, (y0 * dstW + x0) * 4, (y0 * dstW + x1) * 4, r, g, b, 255, 0);
@@ -182,11 +192,13 @@ bool blit(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
           double alpha, int mode, bool useClip, int clipX0, int clipY0, int clipX1, int clipY1,
           const uint8_t* mask, size_t maskBytes, int maskX, int maskY, int maskW, int maskH,
           const uint8_t* fadeKeep, size_t fadeBytes, int fadeAlongX, int fadeOrigin) {
-  if (!dst || !src || (mode != 0 && mode != 1)) return false;
+  if (!dst || !src || (mode != 0 && mode != 1) || alpha != alpha) return false;
   if (mask && (maskW <= 0 || maskH <= 0 || (size_t)maskW * (size_t)maskH > maskBytes)) return false;
   if (fadeKeep && fadeBytes == 0) fadeKeep = nullptr;
   if (!(sw > 0) || !(sh > 0) || dw == 0 || dh == 0 || (!(alpha > 0) && mode != 1)) return true;
   if (!pictureFits(dstBytes, dstW, dstH) || !pictureFits(srcBytes, srcW, srcH)) return false;
+  // Rects the per-pixel source lookup can floor straight to an int. A NaN or a rect a billion pixels out is the JavaScript's.
+  for (const double v : {sx, sy, sw, sh, dx, dy, dw, dh}) if (!(std::fabs(v) < 1e9)) return false;
   bool mirrorX = false, mirrorY = false;
   if (dw < 0) { dx += dw; dw = -dw; mirrorX = true; }
   if (dh < 0) { dy += dh; dh = -dh; mirrorY = true; }
@@ -231,7 +243,7 @@ bool blit(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
     double v = (py + 0.5 - dy) / dh;
     if (v < 0 || v >= 1) continue;
     if (mirrorY) v = 1 - v;
-    const int syy = floorInt(sy + v * sh);
+    const int syy = (int)std::floor(sy + v * sh);
     if (syy < 0 || syy >= srcH) continue;
     const uint8_t* mrow = mask ? mask + (size_t)(py - maskY) * maskW : nullptr;
     const int rowKeep = fadeKeep && !fadeAlongX ? fadeKeepAt(fadeKeep, fadeBytes, 0, fadeOrigin, x0, py) : 255;
@@ -241,7 +253,7 @@ bool blit(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
       double u = (px + 0.5 - dx) / dw;
       if (u < 0 || u >= 1) continue;
       if (mirrorX) u = 1 - u;
-      const int sxx = floorInt(sx + u * sw);
+      const int sxx = (int)std::floor(sx + u * sw);
       if (sxx < 0 || sxx >= srcW) continue;
       const int keep = fadeAlongX ? fadeKeepAt(fadeKeep, fadeBytes, 1, fadeOrigin, px, py) : rowKeep;
       if (keep == 0 && mode == 0) continue;
@@ -257,7 +269,9 @@ bool blit(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
 bool fillRectLut(uint8_t* dst, size_t dstBytes, int dstW, int x0, int y0, int x1, int y1,
                  const double* lut, size_t lutEntries, bool perColumn, int mode) {
   if (!dst || !lut || (mode != 0 && mode != 1 && mode != 2) || !rectFits(dstBytes, dstW, x0, y0, x1, y1)) return false;
-  if (lutEntries < (size_t)(perColumn ? x1 - x0 : y1 - y0)) return false;
+  const size_t stops = (size_t)(perColumn ? x1 - x0 : y1 - y0);
+  if (lutEntries < stops) return false;
+  for (size_t i = 0; i < stops; i++) if (!colourOk(lut[i * 4], lut[i * 4 + 1], lut[i * 4 + 2], lut[i * 4 + 3])) return false;
   for (int y = y0; y < y1; y++) {
     if (!perColumn) {
       const double* c = lut + (size_t)(y - y0) * 4;
@@ -281,7 +295,7 @@ bool compositeMask(uint8_t* dst, size_t dstBytes, int dstW,
                    const uint8_t* cover, size_t coverBytes, int coverW,
                    int bx, int by, int x0, int y0, int x1, int y1,
                    double r, double g, double b, double scale, int mode) {
-  if (!dst || !cover || (mode != 0 && mode != 1) || coverW <= 0) return false;
+  if (!dst || !cover || (mode != 0 && mode != 1) || coverW <= 0 || !colourOk(r, g, b, scale)) return false;
   if (x1 <= x0 || y1 <= y0) return true;
   if (!rectFits(dstBytes, dstW, x0, y0, x1, y1)) return false;
   // The rectangle inside the coverage box, whose rows are coverW wide.
@@ -297,7 +311,7 @@ bool compositeMask(uint8_t* dst, size_t dstBytes, int dstW,
       if (mode == 0) blendPixel(dst, (py * dstW + px) * 4, r, g, b, a);
       else {
         uint8_t* d = dst + (py * dstW + px) * 4;
-        d[0] = u8(r); d[1] = u8(g); d[2] = u8(b); d[3] = (uint8_t)(a >= 255 ? 255 : a <= 0 ? 0 : jsRound(a));
+        d[0] = u8(r); d[1] = u8(g); d[2] = u8(b); d[3] = a >= 255 ? 255 : a <= 0 ? 0 : round8(a);
       }
     }
   }
@@ -308,7 +322,7 @@ bool fillSolid(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
                const double* xy, int nPoints, const int* subs, int nSubs,
                bool evenodd, bool aa, double r, double g, double b, double a, int mode,
                int boxX0, int boxY0, int boxX1, int boxY1, const int* clips, int nClips) {
-  if (!dst || (mode != 0 && mode != 1 && mode != 2) || dstH <= 0 || !pictureFits(dstBytes, dstW, dstH)) return false;
+  if (!dst || (mode != 0 && mode != 1 && mode != 2) || dstH <= 0 || !colourOk(r, g, b, a) || !pictureFits(dstBytes, dstW, dstH)) return false;
   if (nPoints < 0 || nSubs < 0 || (nPoints > 0 && !xy) || (nSubs > 0 && !subs)) return false;
   // Every subpath inside the points before any edge is written: the edge buffer is sized from their counts.
   int64_t total = 0;
@@ -409,10 +423,20 @@ bool fillSolid(uint8_t* dst, size_t dstBytes, int dstW, int dstH,
       acc += (double)dif[x];
       const double c = (double)cov[x] + acc;
       cov[x] = 0; dif[x] = 0;
-      if (c < 0.004) { x++; continue; }
+      if (c < 0.004) {
+        // Columns nothing wrote leave acc, and so c, as they are: the gap inside an outline, four at a time.
+        for (x++; x + 4 <= hi && fourClear(cov, dif, x); x += 4) {}
+        continue;
+      }
       if (c <= 0.996) { clipSpan(py, bx0 + x, bx0 + x + 1, clips, nClips, r, g, b, a * c, mode, dst, dstW); x++; continue; }
       int e = x + 1;
-      for (; e < hi; e++) { const double nxt = acc + (double)dif[e]; if ((double)cov[e] + nxt <= 0.996) break; acc = nxt; cov[e] = 0; dif[e] = 0; }
+      for (; e < hi; e++) {
+        // The inside of a shape: clear columns keep the run going while the running sum alone covers them, four at a time.
+        if (acc > 0.996) { while (e + 4 <= hi && fourClear(cov, dif, e)) e += 4; if (e >= hi) break; }
+        const double nxt = acc + (double)dif[e];
+        if ((double)cov[e] + nxt <= 0.996) break;
+        acc = nxt; cov[e] = 0; dif[e] = 0;
+      }
       clipSpan(py, bx0 + x, bx0 + e, clips, nClips, r, g, b, a, mode, dst, dstW);
       x = e;
     }

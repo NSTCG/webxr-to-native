@@ -4,7 +4,8 @@
 // RGBA8 bitmap directly. The arithmetic matches that file to the byte, including Math.round of
 // positive values and truncation of a Uint8Array store (raster.cpp is compiled without fused
 // multiply-add for it). Modes: 0 source-over, 1 copy, 2 destination-out. Every function answers
-// false, having written nothing, for a picture of 2 GiB or more: the JavaScript paints those.
+// false, having written nothing, for a picture of 2 GiB or more, for a colour with a channel outside 0..255 or a
+// NaN in it, and for an image rect that is NaN or a billion pixels out: the JavaScript paints those.
 #include <cstddef>
 #include <cstdint>
 
