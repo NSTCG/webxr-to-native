@@ -2,6 +2,7 @@
 #include "xr/openxr_device.h"
 #include "core/log.h"
 #include "gl/egl.h"
+#include "gl/binding_guard.h"
 #ifdef __ANDROID__
 #include <android_native_app_glue.h>
 #endif
@@ -11,6 +12,9 @@
 #include <algorithm>
 
 namespace host {
+// Frames a BindingGuard stays on after the runtime last changed a binding (a swapchain has 3-4 images, each set up
+// on its first use).
+static constexpr int kBindGuardFrames = 16;
 
 // XR_KHR_convert_timespec_time without XR_USE_TIMESPEC (openxr_platform.h is included by the header, shared with
 // the window hosts' implementations): its one entry point this file uses.
@@ -320,6 +324,8 @@ std::string OpenXrDevice::perfLine() {
 
 bool OpenXrDevice::createSwapchain(const SwapchainDesc& d) {
   destroySwapchain();
+  BindingGuard keep("swapchain");  // the runtime leaves its images' binding behind (gl/binding_guard.h)
+  bindGuardFrames_ = kBindGuardFrames;  // and again on each image's first acquire / release / submit
   if (rates_.empty()) enumerateRefreshRates();  // a session created with the headset off lists none; ask again now
   // Re-read the recommended view size now: queried while the headset is off (a launch from the
   // desk) the runtime answers 1920x1080, and the eye buffer must follow what it says at session time.
@@ -490,6 +496,7 @@ void OpenXrDevice::setClockOrigin(double loopNowMs) {
 static double xrNowMs() { return (double)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 1000.0; }
 
 bool OpenXrDevice::beginOnly() {
+  BindingGuard keep("xr begin", &bindGuardHits_, bindGuardFrames_ > 0);
   if (!running_) return false;
   const double tB = xrNowMs();
   XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
@@ -539,6 +546,7 @@ void OpenXrDevice::locateWaited(XrFrameInfo& out, double loopNowMs) {
 }
 
 void OpenXrDevice::acquire(XrFrameInfo& out) {
+  BindingGuard keep("xr acquire", &bindGuardHits_, bindGuardFrames_ > 0);
   const double tE = xrNowMs();
   out.colorTexture = 0; out.width = scW_; out.height = scH_; out.arraySize = scArray_;
   if (out.shouldRender && swapchain_) {
@@ -560,6 +568,14 @@ std::string OpenXrDevice::profileLine() {
 
 void OpenXrDevice::endFrame(const XrFrameInfo& f, bool submit) {
   if (!running_) return;
+  { BindingGuard keep("xr submit", &bindGuardHits_, bindGuardFrames_ > 0); endFrameGuarded(f, submit); }
+  bindGuardFrameDone();
+}  // the guard restores here; then the window: renewed while the runtime still changes bindings, counted down otherwise
+void OpenXrDevice::bindGuardFrameDone() {
+  if (bindGuardHits_) bindGuardFrames_ = kBindGuardFrames; else if (bindGuardFrames_ > 0) bindGuardFrames_--;
+  bindGuardHits_ = 0;
+}
+void OpenXrDevice::endFrameGuarded(const XrFrameInfo& f, bool submit) {
   if (f.colorTexture) { XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO}; xrReleaseSwapchainImage(swapchain_, &ri); }
   XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
   const XrCompositionLayerBaseHeader* layers[2] = {(XrCompositionLayerBaseHeader*)&layer, nullptr};
