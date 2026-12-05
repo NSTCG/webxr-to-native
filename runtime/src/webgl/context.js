@@ -339,6 +339,7 @@ export class WebGL2RenderingContext {
     for (const a of tex._attachments) {
       this.bindFramebuffer(a.target, this._lookup('framebuffer', a.fbo))
       if (a.kind === '2d') this.framebufferTexture2D(a.target, a.attachment, a.textarget, tex, a.level)
+      else if (a.kind === 'ms2d') N.framebufferTexture2DMultisampleEXT(a.target, a.attachment, a.textarget, name, a.level, a.samples)
       else if (a.kind === 'layer') this.framebufferTextureLayer(a.target, a.attachment, tex, a.level, a.layer)
       else { const mv = this.getExtension('OCULUS_multiview') || this.getExtension('OVR_multiview2'); if (!mv) continue
         if (a.kind === 'mv') mv.framebufferTextureMultiviewOVR(a.target, a.attachment, tex, a.level, a.base, a.n)
@@ -346,6 +347,22 @@ export class WebGL2RenderingContext {
     }
     if (onThread) { N.glqRestoreFb(); FB[0] = fb0; FB[1] = fb1; fbCacheSet(cd, cr) } else { this.bindFramebuffer(GL.DRAW_FRAMEBUFFER, prevDraw); this.bindFramebuffer(GL.READ_FRAMEBUFFER, prevRead) }
     this._reattaching = false
+  }
+  // The start of each XR frame (webxr/index.js, host.json xr.clearFrame, on by default): every framebuffer the page put
+  // the opaque texture on, cleared as a browser clears a projection layer's colorTexture (and the depth beside it)
+  // before the frame's callbacks: colour to transparent black (passthrough shows where nothing draws), depth 1,
+  // stencil 0. three.js never clears in a session with depth sensing (no background pass), so without it the last
+  // frames' colour piled up in the swapchain images and every depth-tested draw failed against their depth. One
+  // queued host op per framebuffer (host/gl/webgl_bind.cpp clearFrame), state kept.
+  _clearOpaque(tex, alpha = 0) {
+    if (typeof N.clearFrame !== 'function' || !tex._attachments.length) return
+    const done = this._clearedFbs || (this._clearedFbs = new Set())
+    done.clear()
+    for (const a of tex._attachments) {
+      if (!a.fbo || done.has(a.fbo)) continue
+      done.add(a.fbo)
+      if (this._objs.framebuffer.has(a.fbo)) N.clearFrame(a.fbo, GL.COLOR_BUFFER_BIT | GL.DEPTH_BUFFER_BIT | GL.STENCIL_BUFFER_BIT, alpha)
+    }
   }
   framebufferTexture2D(target, attachment, textarget, texture, level) {
     this._ensureCurrent()

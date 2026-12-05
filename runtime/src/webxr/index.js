@@ -197,7 +197,7 @@ export function install(g) {
       webglLayerSrgb = srgb
       try { super(session, gl, { ...init, depth: false, stencil: false }) } finally { webglLayerSrgb = false }
       const st = this[P_WEBGL_LAYER]
-      if (st.host && swap) st.host = new HostLayerTarget(gl, st.host.framebuffer, swap, init, srgb, config().invalidate !== false, wrapTexture, config().clearFrame === true)
+      if (st.host && swap) st.host = new HostLayerTarget(gl, st.host.framebuffer, swap, init, srgb, config().invalidate !== false, wrapTexture, config().clearFrame !== false)
 
     }
   }
@@ -347,6 +347,8 @@ export function install(g) {
       // the projection layers' colorTexture now names this frame's image wherever the page attached it
       if (opaque !== undefined && opaque._ctx) {
         try { opaque._ctx._reattachOpaque(opaque) } catch (e) { log(3, 'opaque texture reattach: ' + (e && e.stack || e)) }
+        // ...and cleared there, as a browser clears it each frame (host.json xr.clearFrame: false opts out)
+        if (config().clearFrame !== false) { try { opaque._ctx._clearOpaque(opaque, 0) } catch (e) { log(3, 'opaque texture clear: ' + (e && e.stack || e)) } }
       }
     }
     device.runHostFrame(hostFrame)

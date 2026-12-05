@@ -107,6 +107,7 @@ export function buildExtensionTable(ctx) {
     renderbufferStorageMultisampleEXT(target, samples, internalformat, width, height) { N.renderbufferStorageMultisampleEXT(target, samples, internalformat, width, height) },
     framebufferTexture2DMultisampleEXT(target, attachment, textarget, texture, level, samples) {
       N.framebufferTexture2DMultisampleEXT(target, attachment, textarget, texture ? texture._name : 0, level, samples)
+      ctx._noteAttach(texture, { kind: 'ms2d', target, attachment, textarget, level, samples, fbo: 0 })
     },
   }, EXT.WEBGL_multisampled_render_to_texture))
   add('EXT_disjoint_timer_query_webgl2', () => has('GL_EXT_disjoint_timer_query') && typeof N.queryCounterEXT === 'function', () => withConsts({

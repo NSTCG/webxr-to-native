@@ -219,8 +219,8 @@ test('layers from another session are refused by updateRenderState and the bindi
   assert.equal(h.g.XRWebGLLayer.getNativeFramebufferScaleFactor(s), 0)
 })
 
-test('XRWebGLLayer: without xr.clearFrame the page gets the framebuffer as it is (no clear, no state queries)', async () => {
-  const h = harness({}, { beginResult: { width: 3360, height: 1760, rates: [72], rate: 72, hasStage: false, stageWidth: 0, stageDepth: 0, hands: false } })
+test('XRWebGLLayer with xr.clearFrame false: the page gets the framebuffer as it is (no clear, no state queries)', async () => {
+  const h = harness({ clearFrame: false }, { beginResult: { width: 3360, height: 1760, rates: [72], rate: 72, hasStage: false, stageWidth: 0, stageDepth: 0, hands: false } })
   const s = await h.session()
   const gl = fakeGL()
   gl.clear = (m) => gl.calls.push(['clear', m])
@@ -233,8 +233,8 @@ test('XRWebGLLayer: without xr.clearFrame the page gets the framebuffer as it is
   assert.ok(gl.calls.some((c) => c[0] === 'draw'))
 })
 
-test('XRWebGLLayer with xr.clearFrame: the host clears the layer framebuffer each frame, one queued call, alpha 0 for an alpha layer and 1 for an opaque one', async () => {
-  const h = harness({ clearFrame: true }, { beginResult: { width: 3360, height: 1760, rates: [72], rate: 72, hasStage: false, stageWidth: 0, stageDepth: 0, hands: false } })
+test('XRWebGLLayer by default (as a browser): the host clears the layer framebuffer each frame, one queued call, alpha 0 for an alpha layer and 1 for an opaque one', async () => {
+  const h = harness({}, { beginResult: { width: 3360, height: 1760, rates: [72], rate: 72, hasStage: false, stageWidth: 0, stageDepth: 0, hands: false } })
   const s = await h.session()
   const gl = fakeGL()
   gl._n = { clearFrame: (fbo, mask, alpha) => gl.calls.push(['clearFrame', fbo, mask, alpha]) }

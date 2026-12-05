@@ -83,7 +83,10 @@ Steady frames allocate nothing on the host side; IWER's host path allocates abou
   view). Wonderland Engine draws text with alpha-to-coverage into this framebuffer. With host.json
   `xr.clearFrame` the target clears colour (transparent black for an alpha layer), depth and stencil before each
   frame's callbacks through the host's `clearFrame` GL op (`host/gl/webgl_bind.cpp`): one queued command, no state
-  read back on the JS thread. Off by default: most engines clear on their own; Wonderland's opaque passes do not.
+  read back on the JS thread. On by default, as a browser clears it: three.js never clears in a session with depth
+  sensing (no background pass) and Wonderland's opaque passes never clear depth; `xr.clearFrame: false` opts out. The
+  same goes for projection layers: each frame every framebuffer the opaque `colorTexture` is attached to (MSRTT
+  included) is cleared, colour, depth and stencil, right after it is re-attached (`context.js _clearOpaque`).
 
 - `XRWebGLBinding` (a subclass of IWER's `XRHostWebGLBinding`): a `'texture'` projection layer gets the host's
   depth texture as `depthStencilTexture` (vision) and, with one view, one sub-image over the whole image.

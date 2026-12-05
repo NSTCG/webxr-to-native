@@ -444,6 +444,35 @@ test('an opaque texture re-attaches to the framebuffers it was attached to when 
   gl.calls.length = 0; ctx._reattachOpaque(tex); assert.equal(gl.calls.length, 0, 'nothing to do while the name holds')
 })
 
+test('an opaque texture: an MSRTT attachment re-attaches per frame too, and each frame every framebuffer it sits on is cleared once (colour, depth, stencil, alpha 0)', () => {
+  const { g, gl, ctx } = host()
+  let cur = 7
+  const tex = g.__hostOpaqueTexture(() => cur)
+  const ms = ctx.getExtension('WEBGL_multisampled_render_to_texture')
+  const fbo = ctx.createFramebuffer(); ctx.bindFramebuffer(ctx.FRAMEBUFFER, fbo)
+  const cleared = []
+  gl.clearFrame = (f, mask, alpha) => cleared.push([f, mask, alpha])
+  const gp = gl.getParameter  // the GL thread off here: the bound framebuffer is asked of GL
+  gl.getParameter = (p) => (p === 0x8CA6 || p === 0x8CAA ? fbo._name : gp(p))
+  if (ms) {
+    ms.framebufferTexture2DMultisampleEXT(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, tex, 0, 4)
+    assert.equal(tex._attachments.length, 1)
+    cur = 8; gl.calls.length = 0
+    ctx._reattachOpaque(tex)
+    assert.deepEqual(gl.calls.filter(c => c[0] === 'framebufferTexture2DMultisampleEXT').map(c => c.slice(1)), [[ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, 8, 0, 4]])
+  } else {
+    ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, tex, 0)
+    ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.DEPTH_ATTACHMENT, ctx.TEXTURE_2D, tex, 0)  // two attachments, one framebuffer
+  }
+  ctx._clearOpaque(tex, 0)
+  assert.deepEqual(cleared, [[fbo._name, ctx.COLOR_BUFFER_BIT | ctx.DEPTH_BUFFER_BIT | ctx.STENCIL_BUFFER_BIT, 0]], 'one clear of its framebuffer')
+  ctx._clearOpaque(tex, 0)
+  assert.equal(cleared.length, 2, 'again the next frame')
+  ctx.deleteFramebuffer(fbo)
+  ctx._clearOpaque(tex, 0)
+  assert.equal(cleared.length, 2, 'a deleted framebuffer is left alone')
+})
+
 test('deleting the opaque texture leaves the swapchain image alone', () => {
   const { g, gl, ctx } = host()
   const tex = g.__hostOpaqueTexture(() => 7)
