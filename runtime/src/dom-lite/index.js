@@ -443,7 +443,18 @@ export function install(g) {
   g.requestAnimationFrame = (cb) => { rafQueue.set(++rafId, cb); return rafId }; g.cancelAnimationFrame = (id) => { rafQueue.delete(id) }
   const rafRun = (cb) => { try { cb(rafT) } catch (e) { ev.reportError(e) } }
   let rafSeen = false
-  g.__hostRunWindowFrame = (t) => { if (!rafQueue.size) return; if (!rafSeen) { rafSeen = true; n.bootMark?.('raf') } g.__hostBeforeFlatFrame?.(); const q = rafQueue; rafQueue = rafSpare; rafT = t; q.forEach(rafRun); q.clear(); rafSpare = q }
+  // The runtime's own per-frame work (a <video>'s clock) has a queue of its own that runs every frame, flat or XR.
+  let hostQueue = new Map(); let hostSpare = new Map()
+  g.__hostRequestAnimationFrame = (cb) => { hostQueue.set(++rafId, cb); return rafId }; g.__hostCancelAnimationFrame = (id) => { hostQueue.delete(id) }
+  // inXr: an immersive session's frame. The page's window callbacks wait then, as in the Quest Browser, which pauses
+  // window.requestAnimationFrame while a session is immersive: a page that also keeps a window loop (three's
+  // setAnimationLoop called after the session started) would otherwise render twice per XR frame.
+  g.__hostRunWindowFrame = (t, inXr) => {
+    if (hostQueue.size) { const q = hostQueue; hostQueue = hostSpare; rafT = t; q.forEach(rafRun); q.clear(); hostSpare = q }
+    if (inXr || !rafQueue.size) return
+    if (!rafSeen) { rafSeen = true; n.bootMark?.('raf') }
+    g.__hostBeforeFlatFrame?.(); const q = rafQueue; rafQueue = rafSpare; rafT = t; q.forEach(rafRun); q.clear(); rafSpare = q
+  }
   let flatOn = true; n.loop.onFrame((t) => { if (!flatOn) return; g.__hostDrainInput?.(); g.__hostRunWindowFrame(t); g.__hostAfterFlatFrame?.(); g.__hostControlsTick?.() })
   g.__hostSuspendFlatFrames = () => { flatOn = false }; g.__hostResumeFlatFrames = () => { flatOn = true }
   // performance
