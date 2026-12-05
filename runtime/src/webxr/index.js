@@ -135,7 +135,8 @@ export function install(g) {
       return opaque
     },
     wrapTexture,
-    runWindowFrame(time) { if (typeof g.__hostRunWindowFrame === 'function') g.__hostRunWindowFrame(time) },
+    // the runtime's own frame work only: the page's window rAF waits while the session is immersive (dom-lite)
+    runWindowFrame(time) { if (typeof g.__hostRunWindowFrame === 'function') g.__hostRunWindowFrame(time, true) },
     postTask(cb) {
       if (native && native.loop && typeof native.loop.postTask === 'function') native.loop.postTask(cb)
       else setTimeout(cb, 0)

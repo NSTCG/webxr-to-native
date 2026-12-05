@@ -11,9 +11,9 @@
 // Three.js VideoTexture works unmodified.
 //
 // Loading starts when `src` is set (unless preload is 'none'), at load() or at play(), and is done when the
-// player has decoded the first frame. The clock runs off requestAnimationFrame, which the host also runs inside an
-// XR session: each tick advances the native player and takes the frames that have come due; nothing is decoded on
-// the page's thread. A seek is answered a frame or two later: `seeking` is true until then, and `seeked` follows.
+// player has decoded the first frame. The clock runs off the host's own frame queue (dom-lite), which also runs in an
+// XR session, where the page's window rAF waits: each tick advances the native player and takes the frames that have
+// come due; nothing is decoded on the page's thread. A seek is answered a frame or two later: `seeking` is true until then, and `seeked` follows.
 //
 // Sound: the file's audio track (Vorbis or Opus) is decoded whole by decodeAudioData and played through the Web
 // Audio graph, at the element's volume. While it plays, the picture follows the sound's clock, so the two stay
@@ -164,7 +164,7 @@ export function install(g) {
 
   // ---- loading -------------------------------------------------------------------------------------------------------
   function stopClock(s) {
-    if (s.rafId) { g.cancelAnimationFrame(s.rafId); s.rafId = 0 }
+    if (s.rafId) { (g.__hostCancelAnimationFrame ?? g.cancelAnimationFrame)(s.rafId); s.rafId = 0 }
     s.playing = false; s.lastTime = null
   }
   // The element lets go of what it plays or is loading: its player is closed, and a load under way gives up
@@ -250,7 +250,7 @@ export function install(g) {
   // ---- the clock -----------------------------------------------------------------------------------------------------
   function startClock(el) {
     const s = state(el)
-    if (!s.rafId) s.rafId = g.requestAnimationFrame(() => step(el))
+    if (!s.rafId) s.rafId = (g.__hostRequestAnimationFrame ?? g.requestAnimationFrame)(() => step(el))  // every frame, XR ones too
   }
   // One animation frame of an element that plays or waits for a seek's frame.
   function step(el) {

@@ -35,8 +35,10 @@ after the whole bundle has evaluated. They are the same classes `install()` inst
 3. `device.runHostFrame(hostFrame)`: one object whose `views` and `localPose` are views on native's own frame
    record, rewritten in place. IWER applies the pending render state, places the reference spaces, binds an
    `XRWebGLLayer`, updates planes / meshes / input sources (firing `inputsourceschange`, `select*`,
-   `squeeze*`), runs the session's rAF callbacks, then the window's (`backend.runWindowFrame` →
-   `g.__hostRunWindowFrame`, also while hidden), then the layer's end of frame,
+   `squeeze*`), runs the session's rAF callbacks, then the runtime's own frame queue (`backend.runWindowFrame` →
+   `g.__hostRunWindowFrame(t, true)`, also while hidden: a `<video>`'s clock) but not the page's window rAF, which
+   waits until the session ends as in the Quest Browser (a page keeping both loops drew twice per frame), then the
+   layer's end of frame,
 4. the render state's `depthNear` / `depthFar` to `__native.xr.setDepthRange` when they changed.
 
 Steady frames allocate nothing on the host side; IWER's host path allocates about one heap number per frame
