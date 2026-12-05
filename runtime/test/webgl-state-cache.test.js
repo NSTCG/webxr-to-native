@@ -81,8 +81,8 @@ test('state changed behind JS is forgotten: frame starts, context switches, glqR
   const fb = ctx.createFramebuffer()
   ctx.bindFramebuffer(ctx.FRAMEBUFFER, fb)
   assert.deepEqual(calls(gl, () => ctx.bindFramebuffer(ctx.FRAMEBUFFER, fb)), [])
-  ctx.__hostXrFrameStart()   // the host bound FRAMEBUFFER 0 after the last XR frame
-  assert.deepEqual(calls(gl, () => { ctx.bindFramebuffer(ctx.FRAMEBUFFER, null); ctx.bindFramebuffer(ctx.FRAMEBUFFER, fb) }), ['bindFramebuffer'], 'known 0: binding null is a no-op, fb is not')
+  ctx.__hostXrFrameStart()   // the host binds the page's framebuffers again after an XR submit: they still hold
+  assert.deepEqual(calls(gl, () => ctx.bindFramebuffer(ctx.FRAMEBUFFER, fb)), [], 'still bound across an XR frame')
   ctx.__hostBeginFlatFrame()  // a screenshot may have rebound them
   assert.deepEqual(calls(gl, () => ctx.bindFramebuffer(ctx.FRAMEBUFFER, fb)), ['bindFramebuffer'])
   // a second context: switch.js restores by calling the native directly, then the cache starts over

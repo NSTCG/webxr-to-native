@@ -229,9 +229,9 @@ counts, sets the draw id before each draw — `glUniform1i(drawIdLoc, i)` when
   `depthFunc`, `depthMask`, `colorMask`, `cullFace`, `frontFace`, `clearColor`, `clearDepth`, `clearStencil` and
   `stencil{Func,Op,Mask}[Separate]` calls that change nothing, and answers `isEnabled` and the binding
   `getParameter`s it knows without a round trip. Deletes unbind as GL does; the VAO owns ELEMENT_ARRAY_BUFFER.
-  Forgotten (or reset to the host's value) where state changes behind JS: switch.js's restore, every XR frame start
-  (the host binds FRAMEBUFFER 0), every flat frame start, `glqRestoreFb`, context loss, the indexed draw-buffer
-  calls. Uniform values are not cached (per program and location, the compare costs what the encoder does, three
+  Forgotten (or reset to the host's value) where state changes behind JS: switch.js's restore, every flat frame
+  start, `glqRestoreFb`, context loss, the indexed draw-buffer calls. XR frames keep the page's framebuffer
+  bindings: the host unbinds for its submit and binds them again before the next frame. Uniform values are not cached (per program and location, the compare costs what the encoder does, three
   skips unchanged ones). Skips are counted in `__native.gl.counters` (the GL thread's stats line, `glSkipped` in
   the bridge's `stats`).
 - `reflection.js` — decodes the program reflection record and resolves uniform names (above).

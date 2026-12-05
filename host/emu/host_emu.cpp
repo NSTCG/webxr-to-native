@@ -212,11 +212,17 @@ void Host::xrTick() {
   }
   XrFrameInfo f;
   if (!xr_.beginFrame(f, loop_.now())) return;
+  // The page's framebuffer bindings hold across frames, as in a browser (host/app/host.cpp rebindPageFb): bound
+  // again here after the unbind below, which the host's own reads of the eye image need.
+  if (pageDrawFb_ && glIsFramebuffer((GLuint)pageDrawFb_)) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)pageDrawFb_);
+  if (pageReadFb_ && glIsFramebuffer((GLuint)pageReadFb_)) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)pageReadFb_);
+  pageDrawFb_ = pageReadFb_ = 0;
   const double t0 = loop_.now();
   gc_.setInFrame(true);
   // A recentre's `reset` on the first frame in the new origin, before that frame's callbacks (host/app/host.cpp dispatchReset).
   if (xr_.referenceSpaceReset(f)) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchEvent(iso, ctx, "reset", 0, 0); });
   engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
+  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &pageDrawFb_); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &pageReadFb_);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   if (f.shouldRender) { splash_.sampleEye(f.colorTexture, f.width, f.height, f.arraySize, loop_.now()); captureShots(&f); }
   jsMs_ += loop_.now() - t0;

@@ -6,8 +6,8 @@
 // a range or kind the encoder does not handle) goes to the native NP.x, which runs synchronously in order.
 let I = null, F = null, RS = null, WK = null, NP = null
 // The draw / read framebuffer bindings as recorded (every JS bind goes through bindFramebuffer below), so the
-// runtime can know them without a getParameter round trip (context.js _boundFb). The host binds 0 at the end
-// of every XR frame: the runtime calls fbReset() when the next one starts.
+// runtime can know them without a getParameter round trip (context.js _boundFb). The host unbinds for each XR
+// submit and binds them again before the next frame (app/host.cpp rebindPageFb), so they hold across frames.
 export const FB = new Int32Array(2)
 export function fbReset() { FB[0] = 0; FB[1] = 0 }
 export function setQueue(buf, native) { I = new Int32Array(buf); F = new Float32Array(buf); NP = native; RS = (n) => native.glqReserve(n); WK = () => native.glqWake() }

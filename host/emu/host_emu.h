@@ -68,6 +68,7 @@ class Host {
   double fpsNow_ = 0, jsAvg_ = 0;
   bool eglUp_ = false, xrUp_ = false, xrActive_ = false, jsUp_ = false, exit_ = false;
   double statT_ = 0; int frames_ = 0; double lastFlat_ = 0; double jsMs_ = 0;
+  GLint pageDrawFb_ = 0, pageReadFb_ = 0;  // the page's framebuffer bindings across an XR frame's submit (host_emu.cpp xrTick)
   XrSessionState lastState_ = XR_SESSION_STATE_UNKNOWN;
 };
 

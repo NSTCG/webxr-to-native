@@ -340,8 +340,8 @@ export function install(g) {
     sceneGen = f[F.SCENE_GEN]
     try { input.write(rec) } catch (e) { log(3, 'xr input: ' + (e && e.stack || e)) }
     if (anchors) { try { anchors.frame(f) } catch (e) { log(3, 'xr anchors: ' + (e && e.stack || e)) } }
-    // the GL queue's and the state cache's framebuffer bindings start the XR frame at 0 (the host unbinds after every
-    // XR frame, hidden ones too)
+    // the page's framebuffer bindings hold across XR frames, hidden ones too: the host unbinds for its submit and
+    // binds them again once the next image is acquired (app/host.cpp rebindPageFb), so nothing is reset here
     const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null
     if (gl && gl.__hostXrFrameStart) gl.__hostXrFrameStart()
     if (session.visibilityState !== 'hidden') {
