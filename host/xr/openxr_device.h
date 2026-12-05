@@ -107,6 +107,8 @@ class OpenXrDevice {
   void setClockOrigin(double loopNowMs);
   void acquire(XrFrameInfo& out);
   void endFrame(const XrFrameInfo& f, bool submit);
+  void endFrameGuarded(const XrFrameInfo& f, bool submit);
+  void bindGuardFrameDone();
 
   // Spaces and bounds
   bool hasStage() const { return stageSpace_ != XR_NULL_HANDLE; }
@@ -233,6 +235,9 @@ class OpenXrDevice {
   PFN_xrDestroyFoveationProfileFB pfnDestroyFov_ = nullptr;
   PFN_xrUpdateSwapchainFB pfnUpdateSwapchain_ = nullptr;
   float fovWanted_ = -1; bool fovDynamic_ = false; int fovApplied_ = -1; bool fovAppliedDynamic_ = false; uint32_t swapchainSerial_ = 0;
+  // Frames left in which xrBeginFrame / acquire / xrEndFrame run under a full BindingGuard (gl/binding_guard.h; the
+  // active unit only otherwise): set when a swapchain is made, renewed while the runtime changes any.
+  int bindGuardFrames_ = 0, bindGuardHits_ = 0;
   bool extPerf_ = false; PFN_xrPerfSettingsSetPerformanceLevelEXT pfnPerfLevel_ = nullptr; PerfConfig perfCfg_;
   int perfLevel_[2] = {-1, -1}, perfCap_[2] = {XR_PERF_SETTINGS_LEVEL_BOOST_EXT, XR_PERF_SETTINGS_LEVEL_BOOST_EXT};
   bool perfBoost_ = false; int perfWinFrames_ = 0, perfWinMisses_ = 0, perfStable_ = 0, perfMissesStat_ = 0; XrTime perfLastPredicted_ = 0;
