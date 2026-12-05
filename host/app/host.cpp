@@ -178,6 +178,14 @@ bool Host::startJs() {
   }
   svc_.xrBegin = [this](const Json& o, Json& out) { return xrBegin(o, out); };
   svc_.xrEnd = [this] { xrEnd(); };
+  svc_.scenePermission = [this]() -> std::string { sceneAsk_.init(&svc_); return sceneAsk_.state(); };
+  svc_.requestScenePermission = [this](std::function<void(bool)> done) {
+    sceneAsk_.init(&svc_);
+    if (sceneAsk_.granted()) { done(true); return; }
+    if (sceneAsk_.refusedThisRun()) { done(false); return; }
+    scenePermissionAsked_ = true;  // xrTick queries the scene once it is granted
+    sceneAsk_.request(std::move(done));
+  };
   svc_.requestExit = [this] { if (phone_) exit_ = true; else if (app_) ANativeActivity_finish(app_->activity); };  // a phone's host thread ends, then finishes the activity
   std::vector<std::string> allow; for (auto& a : config_.at("network").at("allow").arr) if (a.type == Json::String) allow.push_back(a.str);
   http_.init(app_->activity->vm, &loop_, allow);

@@ -186,3 +186,20 @@ test('initiateRoomCapture resolves on the native scenecapture event, rejects whe
   const v = await h2.g.navigator.xr.requestSession('immersive-vr')
   await assert.rejects(v.initiateRoomCapture(), { name: 'NotSupportedError' })
 })
+
+test('the scene permission is asked before an AR session that reads the room starts, and only then', async () => {
+  let state = 'prompt'
+  const asked = []
+  const h = harness({}, { capsResult: AR_CAPS, scenePermission: () => state, requestScenePermission(cb) { asked.push(h.xr.begun); setImmediate(() => { state = 'granted'; cb(true) }) } })
+  assert.equal((await h.g.navigator.permissions.query({ name: 'scene' })).state, 'prompt')
+  const s = await h.g.navigator.xr.requestSession('immersive-ar', { optionalFeatures: ['plane-detection'] })
+  assert.equal(asked.length, 1, 'asked once')
+  assert.equal(asked[0], null, 'before the swapchain began')
+  assert.equal((await h.g.navigator.permissions.query({ name: 'scene' })).state, 'granted')
+  await s.end()
+  // granted now: not asked again; a session without room features is never held for it
+  state = 'prompt'
+  const v = await h.g.navigator.xr.requestSession('immersive-ar', { optionalFeatures: ['local-floor'] })
+  assert.equal(asked.length, 1, 'no room features, no question')
+  await v.end()
+})

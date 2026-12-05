@@ -23,6 +23,11 @@ struct HostServices {
   // XR control implemented by Host (begins/ends the session loop).
   std::function<bool(const Json& opts, Json& out)> xrBegin; std::function<void()> xrEnd;
   std::function<void()> requestExit;
+  // The headset's scene permission (USE_SCENE: planes, meshes, hit-test, environment depth), asked before an
+  // immersive session that wants any of them (webxr/index.js) so its dialog shows while nothing is drawn over it.
+  // scenePermission: "granted" | "denied" | "prompt"; unset on hosts without one (always granted there).
+  // requestScenePermission(done): through the app's one permission queue; done(granted) on the loop.
+  std::function<std::string()> scenePermission; std::function<void(std::function<void(bool)>)> requestScenePermission;
   // What the page is told it runs on (WP-20): "quest" (the headset, and the emulated-headset window hosts, which pass
   // for one) or "phone". pageInput: __native.input exists (js/dom_input.h); flatScaled: the window host scales the
   // page's main canvas into the window when their sizes differ.

@@ -183,6 +183,28 @@ void xrSharedStart(const v8::FunctionCallbackInfo<v8::Value>& a) {
 void xrSharedStop(const v8::FunctionCallbackInfo<v8::Value>&) { if (g_svc->xr) g_svc->xr->anchors().stopShared(); }
 void xrSharedUuid(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(bind::str(a.GetIsolate(), g_svc->xr ? g_svc->xr->anchors().sharedUuid() : std::string())); }
 
+// scenePermission() → 'granted' | 'denied' | 'prompt'; requestScenePermission(cb(granted)): cb on the loop, never
+// synchronously (natives.h HostServices::scenePermission).
+std::vector<v8::Global<v8::Function>> g_sceneWaiters; bool g_sceneAsking = false;
+void xrScenePermission(const v8::FunctionCallbackInfo<v8::Value>& a) { a.GetReturnValue().Set(bind::str(a.GetIsolate(), g_svc->scenePermission ? g_svc->scenePermission() : std::string("granted"))); }
+void xrRequestScenePermission(const v8::FunctionCallbackInfo<v8::Value>& a) {
+  if (a.Length() < 1 || !a[0]->IsFunction()) { bind::throwType(a.GetIsolate(), "requestScenePermission(cb)"); return; }
+  g_sceneWaiters.emplace_back(a.GetIsolate(), a[0].As<v8::Function>());
+  if (g_sceneAsking) return;
+  g_sceneAsking = true;
+  g_svc->loop->post([] {
+    auto settle = [](bool ok) {
+      g_sceneAsking = false;
+      HOST_LOGI("scene permission: %s", ok ? "granted" : "not granted");
+      std::vector<v8::Global<v8::Function>> waiters; waiters.swap(g_sceneWaiters);
+      g_svc->engine->run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) {
+        for (auto& w : waiters) { v8::Local<v8::Value> argv[1] = {v8::Boolean::New(iso, ok)}; (void)w.Get(iso)->Call(ctx, ctx->Global(), 1, argv); }
+        iso->PerformMicrotaskCheckpoint();
+      });
+    };
+    if (g_svc->requestScenePermission) g_svc->requestScenePermission(settle); else settle(true);
+  });
+}
 void xrState(const v8::FunctionCallbackInfo<v8::Value>& a) {
   v8::Isolate* iso = a.GetIsolate(); v8::Local<v8::Context> ctx = iso->GetCurrentContext(); v8::Local<v8::Object> o = v8::Object::New(iso);
   bool running = g_svc->xr && g_svc->xr->sessionRunning(); XrSessionState st = g_svc->xr ? g_svc->xr->state() : XR_SESSION_STATE_UNKNOWN;
@@ -204,6 +226,7 @@ void installXr(v8::Local<v8::Context> ctx, v8::Local<v8::Object> native, HostSer
   bind::fn(ctx, xr, "anchorRestore", xrAnchorRestore); bind::fn(ctx, xr, "anchorErase", xrAnchorErase); bind::fn(ctx, xr, "anchorUuid", xrAnchorUuid);
   bind::fn(ctx, xr, "anchorsPersisted", xrAnchorsPersisted); bind::fn(ctx, xr, "anchorsEnd", xrAnchorsEnd); bind::fn(ctx, xr, "anchorPoses", xrAnchorPoses);
   bind::fn(ctx, xr, "sharedStart", xrSharedStart); bind::fn(ctx, xr, "sharedStop", xrSharedStop); bind::fn(ctx, xr, "sharedUuid", xrSharedUuid);
+  bind::fn(ctx, xr, "scenePermission", xrScenePermission); bind::fn(ctx, xr, "requestScenePermission", xrRequestScenePermission);
   // The saved anchors' UUIDs are the app's own list, beside its other files.
   if (svc.xr && !svc.filesDir.empty()) svc.xr->anchors().setIndexPath(svc.filesDir + "/xr-anchors.txt");
 }
