@@ -15,7 +15,7 @@
 // synthesis — GL errors come back through getError exactly as the driver
 // raises them.
 import { GL, PARAM_OBJECTS } from './constants.gen.js'
-import { generatedMethods, setNative, N, FB, fbReset } from './methods.gen.js'
+import { generatedMethods, setNative, N, FB } from './methods.gen.js'
 import * as methods from './methods.gen.js'
 import { KIND_CLASS, WebGLUniformLocation, WebGLActiveInfo, WebGLShaderPrecisionFormat } from './objects.js'
 import { buildExtensionTable, EXTENSION_ALIASES } from './extensions.js'
@@ -315,8 +315,9 @@ export class WebGL2RenderingContext {
     if (methods.queued) return FB[target === GL.READ_FRAMEBUFFER ? 1 : 0] | 0
     return N.getParameter(target === GL.READ_FRAMEBUFFER ? GL.READ_FRAMEBUFFER_BINDING : GL.DRAW_FRAMEBUFFER_BINDING) | 0
   }
-  // Each XR frame starts with both bindings 0 (the host unbinds after the previous frame's submit).
-  __hostXrFrameStart() { if (methods.queued) fbReset(); fbCacheSet(0, 0) }
+  // Each XR frame starts with the bindings the page left: the host unbinds for the submit and binds them again once
+  // the next image is acquired (app/host.cpp rebindPageFb), so the recorded FB stays true and nothing is reset here.
+  __hostXrFrameStart() {}
   _noteAttach(texture, rec) {
     if (!texture || !texture._opaque || this._reattaching) return
     rec.fbo = this._boundFb(rec.target)

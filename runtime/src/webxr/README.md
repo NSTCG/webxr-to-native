@@ -29,9 +29,10 @@ after the whole bundle has evaluated. They are the same classes `install()` inst
 1. the input record into IWER's host input (`input.js`; IWER reads it at the frame's start),
    then every anchor's space and the shared space from the anchor pose record (`anchors.js`), so IWER sees this
    frame's poses,
-2. while visible: the GL context's `__hostXrFrameStart()` (the GL queue's framebuffer bindings start the frame
-   at 0) and `_reattachOpaque` (the projection layers' one `colorTexture` names this frame's image wherever the
-   page attached it),
+2. while visible: `_reattachOpaque` (the projection layers' one `colorTexture` names this frame's image wherever the
+   page attached it). The page's framebuffer bindings hold across frames, as in a browser: the host unbinds for its
+   submit and binds them again once the next image is acquired, so the GL context's `__hostXrFrameStart()` resets
+   nothing,
 3. `device.runHostFrame(hostFrame)`: one object whose `views` and `localPose` are views on native's own frame
    record, rewritten in place. IWER applies the pending render state, places the reference spaces, binds an
    `XRWebGLLayer`, updates planes / meshes / input sources (firing `inputsourceschange`, `select*`,
