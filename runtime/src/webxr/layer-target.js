@@ -25,10 +25,11 @@ const GL_COLOR_BUFFER_BIT = 0x4000, GL_DEPTH_BUFFER_BIT = 0x100, GL_STENCIL_BUFF
 export class HostLayerTarget {
   // gl: the page's context; fbo: the framebuffer IWER's constructor made (reused); swap: the host's begin() answer;
   // init: the page's XRWebGLLayerInit; srgb: the layer asked for an sRGB swapchain; invalidate: drop depth at frame
-  // end; wrap(name): a swapchain image's GL name → WebGLTexture; clearFrame (host.json xr.clearFrame, off by
-  // default): clear colour, depth and stencil before each frame's callbacks, as a browser does. Most engines clear
-  // on their own; Wonderland's opaque passes never clear depth and draw nothing without it, so the games that need
-  // it ask for it.
+  // end; wrap(name): a swapchain image's GL name → WebGLTexture; clearFrame (host.json xr.clearFrame, on by
+  // default; false opts out): clear colour, depth and stencil before each frame's callbacks, as a browser does. Pages
+  // count on it: three.js draws no background and so never clears in an XR session with depth sensing, and
+  // Wonderland's opaque passes never clear depth. Uncleared, colour piles up frame on frame and every depth-tested
+  // draw fails against older frames' depth.
   constructor(gl, fbo, swap, init, srgb, invalidate, wrap, clearFrame = false) {
     this.gl = gl
     this.framebuffer = fbo || gl.createFramebuffer()
