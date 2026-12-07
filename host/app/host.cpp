@@ -167,7 +167,7 @@ bool Host::startJs() {
   svc_.engine = &engine_; svc_.host = this; svc_.config = &config_;
   svc_.filesDir = app_->activity->internalDataPath ? app_->activity->internalDataPath : "/data/local/tmp";
   svc_.packageName = config_.at("app").s("package", "webxr-host");
-  svc_.appResumed = &resumed_;
+  svc_.appResumed = &resumed_; svc_.appPauses = &pauses_;
   if (phone_) { svc_.formFactor = "phone"; svc_.pageInput = true; svc_.flatScaled = true; touch::configure(config_, assets_, /*touchScreen=*/true); }
   svc_.javaVm = app_->activity->vm; svc_.activity = app_->activity->clazz;
   // Bytecode from the last launch (host.json debug.codeCache): the page's scripts skip their parse and compile. Keyed
@@ -306,7 +306,7 @@ void Host::onResume() {
 #endif
 }
 void Host::onPause() {
-  resumed_ = false; if (jsUp_) store_.flush(); if (phone_) touch::cancelAll();
+  resumed_ = false; ++pauses_; if (jsUp_) store_.flush(); if (phone_) touch::cancelAll();
   // The app may be killed from here on: the code caches now, and on the disk before this returns.
   saveCodeCaches("app paused"); if (codeCache_.enabled() && !codeCache_.drain(1500)) HOST_LOGW("code cache: writes still pending at the pause");
 #ifdef HOST_HAS_CAMERA

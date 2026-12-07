@@ -26,7 +26,10 @@
 // still starts its permission activity, which finishes at once, so the app loses focus for a few tenths of a second.
 // A dialog gone that fast is "refused for good" too where the marker already said none would come, or when it
 // happens twice running; once, with no record, it is left as not answered (a real dialog the system closed as it
-// opened looks the same). So is a request that showed no dialog at all. The marker is what remembers "refused for
+// opened looks the same). So is a request that showed no dialog at all. Gone that fast can be 50 ms, between two of
+// the watcher's looks: the activity's pauses are counted (HostServices::appPauses), so it is seen all the same. "Twice
+// running" holds across runs (a second file, the marker's name + ".once"): after a "don't allow" with the selection
+// saved, the next run's request settles it in half a second, where it used to wait out the ten for a dialog. The marker is what remembers "refused for
 // good": with it the state is 'denied' from the start of a later run. The request is made all the same wherever
 // something asks, and a dialog that then stays removes the marker: the person reset the permission in the
 // system's settings.
@@ -68,17 +71,18 @@ class PermissionAsk {
   void start();
   enum class Outcome { Granted, Refused, RefusedForGood, Unanswered };
   void finish(Outcome o);
-  void mark(bool on);                             // writes or removes the marker
+  void mark(bool on, const char* suffix = "");    // writes or removes the marker (or its ".once")
+  bool marked(const char* suffix) const;
   bool rationale() const;                         // Android would show the dialog again for one of them
   std::string names() const;
   const char* tag_; std::vector<std::string> names_; const char* marker_;
   HostServices* svc_ = nullptr;
   bool deniedThisRun_ = false;
-  int blips_ = 0;                                 // dialogs gone at once, running (see the header)
+  int blips_ = 0;                                 // dialogs gone at once, running (see the header); kept in ".once"
   bool deniedBefore() const;
   // final: the marker said no dialog would come. rationale0: Android's rationale flag when the request was made.
   // front0: the app was in front then (only such a request can be said to have shown no dialog).
-  struct Watch { double t0 = 0, backAt = 0, grantedAt = 0, awayAt = 0; bool seen[3] = {false, false, false}; bool away = false, final = false, rationale0 = false, front0 = false; } watch_;
+  struct Watch { double t0 = 0, backAt = 0, grantedAt = 0, awayAt = 0; uint32_t pauses0 = 0; bool seen[3] = {false, false, false}; bool away = false, final = false, rationale0 = false, front0 = false; } watch_;
   uint32_t timer_ = 0;
   bool queued_ = false;                           // waiting in the queue or being asked
   std::vector<std::function<void(bool)>> waiters_;

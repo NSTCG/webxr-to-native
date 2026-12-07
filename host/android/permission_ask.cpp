@@ -41,7 +41,8 @@ bool PermissionAsk::granted() const {
   for (const std::string& n : names_) if (!hasPermission(svc_->javaVm, svc_->activity, n.c_str())) return false;
   return true;
 }
-bool PermissionAsk::deniedBefore() const { struct stat st; return stat((svc_->filesDir + "/" + marker_).c_str(), &st) == 0; }
+bool PermissionAsk::marked(const char* suffix) const { struct stat st; return stat((svc_->filesDir + "/" + marker_ + suffix).c_str(), &st) == 0; }
+bool PermissionAsk::deniedBefore() const { return marked(""); }
 bool PermissionAsk::rationale() const {
   for (const std::string& n : names_)
     if (!hasPermission(svc_->javaVm, svc_->activity, n.c_str()) && activityBool(svc_, "shouldShowRequestPermissionRationale", "(Ljava/lang/String;)Z", n.c_str())) return true;
@@ -94,8 +95,8 @@ void PermissionAsk::pump(HostServices* svc) {
   a->start();
 }
 
-void PermissionAsk::mark(bool on) {
-  const std::string path = svc_->filesDir + "/" + marker_;
+void PermissionAsk::mark(bool on, const char* suffix) {
+  const std::string path = svc_->filesDir + "/" + marker_ + suffix;
   if (on) { if (FILE* f = fopen(path.c_str(), "w")) fclose(f); } else remove(path.c_str());
 }
 
@@ -105,6 +106,7 @@ void PermissionAsk::finish(Outcome o) {
   // Refused is 'denied' for the rest of this run; a dialog nobody answered leaves the state as it was ('prompt').
   if (o == Outcome::Refused || o == Outcome::RefusedForGood) deniedThisRun_ = true;
   if (o == Outcome::RefusedForGood) mark(true);
+  if (o != Outcome::Unanswered && blips_) { blips_ = 0; mark(false, ".once"); }
   const bool ok = o == Outcome::Granted;
   std::vector<std::function<void(bool)>> waiters; waiters.swap(waiters_);
   HostServices* svc = svc_;
@@ -116,7 +118,8 @@ void PermissionAsk::start() {
   if (granted()) { finish(Outcome::Granted); return; }  // granted while it waited (by the request before it, or in the settings)
   // Asked whatever the marker says: where Android shows no dialog the request costs nothing, and where it shows
   // one after all (the permission was reset in the settings) the marker was out of date.
-  watch_ = Watch{}; watch_.t0 = svc_->loop->now();
+  watch_ = Watch{}; watch_.t0 = svc_->loop->now(); watch_.pauses0 = svc_->appPauses ? *svc_->appPauses : 0;
+  if (!blips_ && marked(".once")) blips_ = 1;  // the run before ended on one dialog gone without an answer
   watch_.rationale0 = rationale(); watch_.final = deniedBefore() && !watch_.rationale0;
   std::vector<std::string> ask;
   for (const std::string& n : names_) if (!hasPermission(svc_->javaVm, svc_->activity, n.c_str())) ask.push_back(n);
@@ -133,6 +136,12 @@ void PermissionAsk::start() {
     bool away = false;
     for (int i = 0; i < 3; i++) if (watch_.seen[i] && !sig[i]) away = true;
     if (!away) for (int i = 0; i < 3; i++) watch_.seen[i] = watch_.seen[i] || sig[i];  // what the app has had since it asked
+    // Paused and back between two looks: a permission activity Android started and finished by itself (50 ms on a
+    // Quest 3), gone before it could be seen. The dialog came and went now.
+    if (!away && !watch_.away && svc_->appPauses && *svc_->appPauses != watch_.pauses0) {
+      HOST_LOGI("%s: the app was paused and back between two looks", tag_);
+      watch_.away = true; watch_.awayAt = watch_.backAt = now;
+    }
     bool finished = false; Outcome outcome = Outcome::Unanswered;
     if (granted()) {
       // Granted: the page carries on once the dialog has left the screen (a camera opens only in a resumed app),
@@ -180,6 +189,7 @@ void PermissionAsk::start() {
           blips_ = 1;
         }
         if (outcome != Outcome::Unanswered) blips_ = 0;
+        mark(blips_ > 0, ".once");  // for the next run: the second of two, in a row, is the refusal for good
         HOST_LOGI("%s: the dialog went without a grant after %.1f s: %s", tag_, (watch_.backAt - watch_.awayAt) / 1000, what);
       }
     } else if (now - watch_.t0 > (watch_.final ? kNoDialogFinalMs : kNoDialogMs)) {

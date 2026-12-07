@@ -35,6 +35,9 @@ struct HostServices {
   // Android: is the activity resumed (between APP_CMD_RESUME and APP_CMD_PAUSE)? A system dialog over the app, a
   // permission request's, pauses it (android/permission_ask.h). Null on the hosts without an activity.
   const bool* appResumed = nullptr;
+  // How many times the activity has been paused. A permission activity Android starts and finishes at once (a
+  // permission refused for good) pauses the app for 50 ms, between two of the asker's looks at appResumed.
+  const uint32_t* appPauses = nullptr;
 };
 
 // Creates __native with loop/assets/net/store/clone/log/config/info and returns it.

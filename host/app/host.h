@@ -94,6 +94,7 @@ class Host {
   bool firstXrFrame_ = false; uint64_t firstXrSync0_ = 0; long long firstXrSyncs_ = -1;
   uint32_t skipped_ = 0;  // wgl::g_jsCounters[0] at the last stats line (calls the JS state cache dropped)
   bool eglUp_ = false, xrInstance_ = false, xrSession_ = false, xrActive_ = false, resumed_ = false, clearUp_ = false, jsUp_ = false;
+  uint32_t pauses_ = 0;  // onPause calls (HostServices::appPauses)
   ANativeWindow* window_ = nullptr;
   double statT_ = 0; int frames_ = 0; double lastFlat_ = 0; double jsMs_ = 0, waitMs_ = 0, endMs_ = 0;
   double lastFrameStart_ = 0, lastFrameEnd_ = 0;  // the slow-frame diagnostic's
