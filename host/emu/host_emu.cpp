@@ -212,17 +212,14 @@ void Host::xrTick() {
   }
   XrFrameInfo f;
   if (!xr_.beginFrame(f, loop_.now())) return;
-  // The page's framebuffer bindings hold across frames, as in a browser (host/app/host.cpp rebindPageFb): bound
-  // again here after the unbind below, which the host's own reads of the eye image need.
-  if (pageDrawFb_ && glIsFramebuffer((GLuint)pageDrawFb_)) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)pageDrawFb_);
-  if (pageReadFb_ && glIsFramebuffer((GLuint)pageReadFb_)) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)pageReadFb_);
-  pageDrawFb_ = pageReadFb_ = 0;
   const double t0 = loop_.now();
   gc_.setInFrame(true);
   // A recentre's `reset` on the first frame in the new origin, before that frame's callbacks (host/app/host.cpp dispatchReset).
   if (xr_.referenceSpaceReset(f)) engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchEvent(iso, ctx, "reset", 0, 0); });
   engine_.run([&](v8::Isolate* iso, v8::Local<v8::Context> ctx) { xrDispatchFrame(iso, ctx, f, xr_.baseIsFloor()); });
-  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &pageDrawFb_); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &pageReadFb_);
+  // The page's framebuffer bindings hold across frames, as in a browser (host/app/host.cpp submitKeepingPageFb):
+  // unbound for the host's own reads of the eye image and the submit, and bound again as soon as it returns.
+  GLint pageDraw = 0, pageRead = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &pageDraw); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &pageRead);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   if (f.shouldRender) { splash_.sampleEye(f.colorTexture, f.width, f.height, f.arraySize, loop_.now()); captureShots(&f); }
   jsMs_ += loop_.now() - t0;
@@ -230,6 +227,8 @@ void Host::xrTick() {
   if (f.shouldRender) mirrorToWindow(f);  // the left eye into the desktop window, before the image goes back to the runtime
 #endif
   xr_.endFrame(f, f.shouldRender);  // emulated: presents and waits for vsync; OpenXR: submits (xrWaitFrame paces)
+  if (pageDraw) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)pageDraw);
+  if (pageRead) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)pageRead);
   if (f.shouldRender && boot::at(boot::kFirstXrFrame) < 0) {
     boot::mark(boot::kFirstXrFrame);
     HOST_LOGI("boot: %s; code cache: %s", boot::line().c_str(), codeCache_.enabled() ? codeCache_.statsLine().c_str() : "off");

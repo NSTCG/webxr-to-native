@@ -1156,7 +1156,7 @@ def emit_queue_js():
     w('let I = null, F = null, RS = null, WK = null, NP = null')
     w('// The draw / read framebuffer bindings as recorded (every JS bind goes through bindFramebuffer below), so the')
     w('// runtime can know them without a getParameter round trip (context.js _boundFb). The host unbinds for each XR')
-    w('// submit and binds them again before the next frame (app/host.cpp rebindPageFb), so they hold across frames.')
+    w('// submit and binds them again as soon as it returns (app/host.cpp submitKeepingPageFb), so they hold across frames.')
     w('export const FB = new Int32Array(2)')
     w('export function fbReset() { FB[0] = 0; FB[1] = 0 }')
     w('export function setQueue(buf, native) { I = new Int32Array(buf); F = new Float32Array(buf); NP = native; RS = (n) => native.glqReserve(n); WK = () => native.glqWake() }')
