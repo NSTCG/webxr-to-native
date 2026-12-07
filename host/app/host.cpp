@@ -180,6 +180,7 @@ bool Host::startJs() {
   svc_.xrEnd = [this] { xrEnd(); };
   svc_.scenePermission = [this]() -> std::string { sceneAsk_.init(&svc_); return sceneAsk_.state(); };
   svc_.requestScenePermission = [this](std::function<void(bool)> done) {
+    scenePageAsked_ = true;  // the page asks before its session starts (webxr/index.js askScene): xrBegin does not again
     sceneAsk_.init(&svc_);
     if (sceneAsk_.granted()) { done(true); return; }
     if (sceneAsk_.refusedThisRun()) { done(false); return; }
@@ -247,7 +248,10 @@ bool Host::xrBegin(const Json& opts, Json& out) {
   // asking for the camera or the microphone, Android would cancel one of the two.
   // Not again once it was refused in this run: the request would only stand in the queue ahead of a camera or
   // microphone prompt for the seconds it takes Android to answer it.
-  if (d.scene && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission) && !sceneAsk_.refusedThisRun()) { scenePermissionAsked_ = true; sceneAsk_.init(&svc_); sceneAsk_.request([](bool) {}); }
+  // Not when the page asked just before (requestScenePermission, whatever the answer): a dialog closed unanswered
+  // would otherwise come straight back, over the session that has started, and take its focus.
+  const bool pageAsked = scenePageAsked_; scenePageAsked_ = false;
+  if (d.scene && !pageAsked && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission) && !sceneAsk_.refusedThisRun()) { scenePermissionAsked_ = true; sceneAsk_.init(&svc_); sceneAsk_.request([](bool) {}); }
   if (!glq::sync("createSwapchain", [&] { return xr_.createSwapchain(d); })) return false;
   xrActive_ = true; firstXrFrame_ = true;  // firstXrFrameDone logs this session's first frame
   double rate = opts.n("preferredRate", config_.at("xr").n("preferredRate", 0)); if (rate > 0) xr_.requestRefreshRate((float)rate);

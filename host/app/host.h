@@ -99,6 +99,7 @@ class Host {
   double lastFrameStart_ = 0, lastFrameEnd_ = 0;  // the slow-frame diagnostic's
   XrSessionState lastState_ = XR_SESSION_STATE_UNKNOWN;
   bool scenePermissionAsked_ = false;
+  bool scenePageAsked_ = false;     // the page asked for the scene permission before this session (xrBegin then does not)
   // The scene permission's request, in the app's one queue of them (android/permission_ask.h).
   PermissionAsk sceneAsk_{"scene", {"com.oculus.permission.USE_SCENE"}, ".scene-permission-asked"};
   // The Quest's page visibility (updateVisibility): hidden_ once the immersive session has been seen VISIBLE/FOCUSED

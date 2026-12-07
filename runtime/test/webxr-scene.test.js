@@ -203,3 +203,23 @@ test('the scene permission is asked before an AR session that reads the room sta
   assert.equal(asked.length, 1, 'no room features, no question')
   await v.end()
 })
+
+test('after the scene permission dialog the session waits for the runtime\'s session to run again, and no second session starts meanwhile', async () => {
+  let state = 'prompt', running = true, answer = null
+  const h = harness({}, { capsResult: AR_CAPS, scenePermission: () => state, requestScenePermission(cb) { answer = cb },
+    state: () => ({ running, visible: running, focused: running, rate: 72 }) })
+  let session = null
+  const p = h.g.navigator.xr.requestSession('immersive-ar', { optionalFeatures: ['plane-detection'] }).then((s) => { session = s })
+  await flush()
+  assert.ok(answer, 'asked')
+  await assert.rejects(h.g.navigator.xr.requestSession('immersive-vr'), { name: 'InvalidStateError' }, 'no second session while the dialog is up')
+  running = false  // the dialog took the runtime's session out of focus
+  state = 'granted'; answer(true)
+  await flush()
+  assert.equal(session, null, 'held while the runtime\'s session is not running')
+  assert.equal(h.xr.begun, null)
+  running = true; h.event('state', 1, 1)
+  await p
+  assert.ok(session && session.enabledFeatures.includes('plane-detection'), 'opened once it runs, with the granted feature')
+  await session.end()
+})

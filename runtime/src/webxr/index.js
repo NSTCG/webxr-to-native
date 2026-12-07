@@ -69,6 +69,7 @@ export function install(g) {
   let webglLayerSrgb = false   // true while an XRWebGLLayer constructs: its swapchain is asked for sRGB
   let platformEnded = false    // the person left (vision: the immersive space closed): no automatic re-entry
   let pendingPresent = null    // a requestSession held until the runtime's session has begun (headsetReady)
+  let askingScene = false      // a requestSession waiting on the scene permission dialog (askScene)
   let captureWaiters = null
   let depthNear = NaN, depthFar = NaN
   const scene = nx ? new SceneSource(nx, log) : null
@@ -289,7 +290,7 @@ export function install(g) {
     if (mode !== 'immersive-vr' && mode !== 'immersive-ar') return Promise.reject(new DOMException('"' + mode + '" sessions are not supported', 'NotSupportedError'))
     if (!supported()) return Promise.reject(new DOMException('No XR device is available', 'NotSupportedError'))
     if (!modeOk(mode)) return Promise.reject(new DOMException('"' + mode + '" sessions are not supported on this device', 'NotSupportedError'))
-    if (active !== null || pendingPresent !== null) return Promise.reject(new DOMException('An immersive session is already active', 'InvalidStateError'))
+    if (active !== null || pendingPresent !== null || askingScene) return Promise.reject(new DOMException('An immersive session is already active', 'InvalidStateError'))
     const allowed = featuresFor(mode)
     const required = (init && init.requiredFeatures) || []
     for (let i = 0; i < required.length; i++) {
@@ -305,9 +306,12 @@ export function install(g) {
     // once the session ran, its dialog came up behind the page's frames, unseen.
     const iwerInit = { ...init, requiredFeatures: required.slice(), optionalFeatures: optional }
     const wantsScene = iwerInit.requiredFeatures.concat(optional).some((f) => ROOM_FEATURES.includes(f))
-    const open = () => askScene(wantsScene).then(() => iwerRequest(mode, iwerInit)).then(started)
-    if (headsetReady()) return open()
-    return new Promise((resolve, reject) => { pendingPresent = { open, resolve, reject } })
+    const open = () => iwerRequest(mode, iwerInit).then(started)
+    // Held until the runtime's session runs (headsetReady), before the ask and again after it: the dialog takes the
+    // runtime's session out of focus, and the ask gives up on its own after a while (nobody in the headset).
+    const whenReady = (run) => headsetReady() ? run() : new Promise((resolve, reject) => { pendingPresent = { open: run, resolve, reject } })
+    if (!wantsScene) return whenReady(open)
+    return whenReady(() => { askingScene = true; return askScene(true).then(() => { askingScene = false; return whenReady(open) }) })
   })
 
   function started(session) {
