@@ -345,3 +345,25 @@ test('Quest Browser fixed-foveation-level features set the starting foveation; h
   new h2.g.XRWebGLBinding(s2, fakeGL()).createProjectionLayer({ textureType: 'texture-array' })
   assert.equal('foveation' in h2.xr.begun, false)
 })
+
+test('projection layer: each visible frame re-points the opaque colorTexture, then clears where it is attached, before the page\'s callbacks; xr.clearFrame false opts out', async () => {
+  for (const clearFrame of [undefined, false]) {
+    const h = harness(clearFrame === undefined ? {} : { clearFrame })
+    const order = []
+    const ctx = { _reattachOpaque: (t) => order.push(['reattach', t._name]), _clearOpaque: (t, alpha) => order.push(['clear', t._name, alpha]) }
+    h.g.__hostOpaqueTexture = (nameOf) => ({ _opaque: true, _ctx: ctx, get _name() { return nameOf() } })
+    const s = await h.session()
+    const binding = new h.g.XRWebGLBinding(s, fakeGL())
+    const layer = binding.createProjectionLayer({ textureType: 'texture-array' })
+    s.updateRenderState({ layers: [layer] })
+    const floor = await s.requestReferenceSpace('local-floor')
+    const cb = (t, f) => { binding.getViewSubImage(layer, f.getViewerPose(floor).views[0]); order.push(['page']); s.requestAnimationFrame(cb) }
+    s.requestAnimationFrame(cb)
+    h.frame[F.COLOR_TEX] = 7; h.tick()   // the page meets the texture in this frame: nothing to re-point or clear before it
+    order.length = 0
+    h.frame[F.COLOR_TEX] = 8; h.tick()
+    if (clearFrame === false) assert.deepEqual(order, [['reattach', 8], ['page']], 'opted out: re-pointed, not cleared')
+    else assert.deepEqual(order, [['reattach', 8], ['clear', 8, 0], ['page']], 'cleared to transparent black after the re-point, before the page draws')
+    await s.end()
+  }
+})
