@@ -341,7 +341,7 @@ export function install(g) {
     try { input.write(rec) } catch (e) { log(3, 'xr input: ' + (e && e.stack || e)) }
     if (anchors) { try { anchors.frame(f) } catch (e) { log(3, 'xr anchors: ' + (e && e.stack || e)) } }
     // the page's framebuffer bindings hold across XR frames, hidden ones too: the host unbinds for its submit and
-    // binds them again once the next image is acquired (app/host.cpp rebindPageFb), so nothing is reset here
+    // binds them again as soon as it returns (app/host.cpp submitKeepingPageFb), so nothing is reset here
     const gl = typeof g.__hostGL === 'function' ? g.__hostGL() : null
     if (gl && gl.__hostXrFrameStart) gl.__hostXrFrameStart()
     if (session.visibilityState !== 'hidden') {

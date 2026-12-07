@@ -31,7 +31,7 @@ after the whole bundle has evaluated. They are the same classes `install()` inst
    frame's poses,
 2. while visible: `_reattachOpaque` (the projection layers' one `colorTexture` names this frame's image wherever the
    page attached it). The page's framebuffer bindings hold across frames, as in a browser: the host unbinds for its
-   submit and binds them again once the next image is acquired, so the GL context's `__hostXrFrameStart()` resets
+   submit and binds them again as soon as it returns, so the GL context's `__hostXrFrameStart()` resets
    nothing,
 3. `device.runHostFrame(hostFrame)`: one object whose `views` and `localPose` are views on native's own frame
    record, rewritten in place. IWER applies the pending render state, places the reference spaces, binds an

@@ -450,10 +450,17 @@ export function install(g) {
   // window.requestAnimationFrame while a session is immersive: a page that also keeps a window loop (three's
   // setAnimationLoop called after the session started) would otherwise render twice per XR frame.
   g.__hostRunWindowFrame = (t, inXr) => {
-    if (hostQueue.size) { const q = hostQueue; hostQueue = hostSpare; rafT = t; q.forEach(rafRun); q.clear(); hostSpare = q }
-    if (inXr || !rafQueue.size) return
+    // the page's callbacks for this frame: the ones queued before it (one queued from a callback waits for the next)
+    const q = !inXr && rafQueue.size ? rafQueue : null
+    if (q) rafQueue = rafSpare
+    // A flat frame begins (the drawing buffer's implicit clear, its multisampled buffer) before anything in it draws:
+    // a <video>'s requestVideoFrameCallback runs from the host queue and may draw WebGL.
+    if (!inXr && (q || hostQueue.size)) g.__hostBeforeFlatFrame?.()
+    rafT = t
+    if (hostQueue.size) { const h = hostQueue; hostQueue = hostSpare; h.forEach(rafRun); h.clear(); hostSpare = h }
+    if (!q) return
     if (!rafSeen) { rafSeen = true; n.bootMark?.('raf') }
-    g.__hostBeforeFlatFrame?.(); const q = rafQueue; rafQueue = rafSpare; rafT = t; q.forEach(rafRun); q.clear(); rafSpare = q
+    q.forEach(rafRun); q.clear(); rafSpare = q
   }
   let flatOn = true; n.loop.onFrame((t) => { if (!flatOn) return; g.__hostDrainInput?.(); g.__hostRunWindowFrame(t); g.__hostAfterFlatFrame?.(); g.__hostControlsTick?.() })
   g.__hostSuspendFlatFrames = () => { flatOn = false }; g.__hostResumeFlatFrames = () => { flatOn = true }

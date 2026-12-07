@@ -377,13 +377,14 @@ void Host::captureShots(const XrFrameInfo* f) {
     int w = 0, h = 0; std::vector<unsigned char> rgba;
     glq::sync("shot", [&] {
     PackGuard pack;  // the page may leave a pack buffer bound (gl/pack_guard.h)
+    GLint prevRead = 0; glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevRead);  // the page's, which holds across frames
     GLuint fbo = 0; glGenFramebuffers(1, &fbo); glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     if (f && f->colorTexture) {
       w = f->arraySize > 1 ? f->width : f->width / 2; h = f->height;
       if (f->arraySize > 1) glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, f->colorTexture, 0, r.eye); else glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, f->colorTexture, 0);
       rgba.resize((size_t)w * h * 4); glReadPixels(f->arraySize > 1 ? 0 : r.eye * w, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
     } else if (window_ && egl_.windowWidth() > 0) { glBindFramebuffer(GL_READ_FRAMEBUFFER, 0); w = egl_.windowWidth(); h = egl_.windowHeight(); rgba.resize((size_t)w * h * 4); glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data()); }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0); glDeleteFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)prevRead); glDeleteFramebuffers(1, &fbo);
     });
     if (w == 0) r.reply("{\"error\":\"nothing rendered\"}"); else r.reply(bridgeEncodeShot(w, h, rgba));
   }
@@ -410,18 +411,22 @@ void Host::stats(const XrFrameInfo* f) {
 }
 
 // The page's framebuffer bindings across the submit. The host unbinds before xrEndFrame (a multisampled-render-to-
-// texture attachment resolves then, before the image is released), and binds them again once the next image is
-// acquired, before the page's next frame: in a browser a bound framebuffer stays bound from frame to frame, and an
-// engine's state cache counts on it. three re-attaches a projection layer's colorTexture every frame through that
-// cache with no bind of its own; against framebuffer 0 the attach failed (GL_INVALID_OPERATION), so with antialias
-// (framebufferTexture2DMultisampleEXT, which nothing else re-attaches) it kept drawing into one swapchain image of
-// three and the others went out empty: a strobe. GL thread only.
-static GLint g_pageDraw = 0, g_pageRead = 0;
-static void unbindPageFb() { glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &g_pageDraw); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &g_pageRead); glBindFramebuffer(GL_FRAMEBUFFER, 0); }
-static void rebindPageFb() {
-  if (g_pageDraw && glIsFramebuffer((GLuint)g_pageDraw)) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)g_pageDraw);
-  if (g_pageRead && glIsFramebuffer((GLuint)g_pageRead)) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)g_pageRead);
-  g_pageDraw = g_pageRead = 0;
+// texture attachment resolves then, before the image is released) and binds them again as soon as it returns: in a
+// browser a bound framebuffer stays bound from frame to frame, and an engine's state cache counts on it. three
+// re-attaches a projection layer's colorTexture every frame through that cache with no bind of its own; against
+// framebuffer 0 the attach failed (GL_INVALID_OPERATION), so with antialias (framebufferTexture2DMultisampleEXT, which
+// nothing else re-attaches) it kept drawing into one swapchain image of three and the others went out empty: a strobe.
+// Bound again right after the submit, not at the next frame's begin, so what the runtime records (queue.gen.js FB,
+// the state cache) is GL's binding between frames as well: a framebuffer the page binds in a timer, or a session
+// that ends after its last frame, leaves nothing saved to be put back over it later. The runtime's xrBeginFrame and
+// acquire run with the page's framebuffer bound; the binding guard around them (openxr_device.cpp) puts it back if
+// they change it, and the acquire re-points it at the new image (wgl::xrImageAcquired). GL thread only.
+template <class Submit> static void submitKeepingPageFb(Submit&& submit) {
+  GLint draw = 0, read = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+  if (draw || read) glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  submit();
+  if (draw) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+  if (read) glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
 }
 uint32_t Host::opXrBegin(const uint32_t* c) {  // [op, shouldRender]
   Host* h = g_pipeHost;
@@ -432,7 +437,6 @@ uint32_t Host::opXrBegin(const uint32_t* c) {  // [op, shouldRender]
     h->xr_.acquire(g_glFrame);
     if (g_glFrame.colorTexture) { wgl::xrImageAcquired(g_glFrame.colorTexture); if (h->invalidateAcquire_) h->invalidateAcquired(g_glFrame); }
   }
-  rebindPageFb();
   return 2;
 }
 uint32_t Host::opXrEnd(const uint32_t* c) {  // [op, PipeEnd]
@@ -441,8 +445,7 @@ uint32_t Host::opXrEnd(const uint32_t* c) {  // [op, PipeEnd]
   if (g_glBegun) {
     g_glFrame.displayTime = e.displayTime;
     for (int i = 0; i < 2; ++i) { g_glFrame.viewPose[i] = e.pose[i]; g_glFrame.viewFov[i] = e.fov[i]; }
-    unbindPageFb();
-    h->xr_.endFrame(g_glFrame, g_glFrame.shouldRender);
+    submitKeepingPageFb([&] { h->xr_.endFrame(g_glFrame, g_glFrame.shouldRender); });
   }
   g_glBegun = false;
   return 1 + kPipeEndWords;
@@ -523,7 +526,6 @@ void Host::xrTick() {
   const bool begun = glq::sync("beginFrame", [&] {
     if (!xr_.beginWaited(f, tw)) return false;
     if (invalidateAcquire_ && f.colorTexture) invalidateAcquired(f);
-    rebindPageFb();
     return true;
   });
   if (!begun) return;
@@ -537,7 +539,7 @@ void Host::xrTick() {
   const double t1 = loop_.now(); jsMs_ += t1 - t0;
   if (f.shouldRender) captureShots(&f);
   // With the GL thread on, this waits for the frame's commands to run, then submits (end = the GL tail).
-  glq::sync("endFrame", [&] { if (jsUp_) unbindPageFb(); xr_.endFrame(f, f.shouldRender); });
+  glq::sync("endFrame", [&] { if (jsUp_) submitKeepingPageFb([&] { xr_.endFrame(f, f.shouldRender); }); else xr_.endFrame(f, f.shouldRender); });
   const double t2 = loop_.now();
   gc_.setInFrame(false);
   if (jsUp_) gc_.afterSubmit();  // the next frame starts with an emptied young generation when it was filling up

@@ -10,8 +10,8 @@
 // The cache is only true while every change of this state goes through it. What changes it behind JS invalidates:
 // - switch.js restore() (several WebGL contexts over the one GL) calls the native directly: index.js resets after it.
 // - a flat frame's screenshot binds READ_FRAMEBUFFER 0: __hostBeginFlatFrame forgets both framebuffer bindings. (The
-//   host unbinds for every XR submit too, but binds the page's framebuffers again before the next frame: host.cpp
-//   rebindPageFb, so XR frames keep them.)
+//   host unbinds for every XR submit too, but binds the page's framebuffers again as soon as it returns: host.cpp
+//   submitKeepingPageFb, so XR frames keep them, and so does the time between them.)
 // - glqSaveFb / glqRestoreFb (context.js _reattachOpaque) put the bindings back on the GL thread: the cached ones are
 //   put back with them (fbCacheGet / fbCacheSet).
 // - context loss and restore: everything forgotten.

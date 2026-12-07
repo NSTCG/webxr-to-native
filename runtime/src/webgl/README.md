@@ -231,7 +231,7 @@ counts, sets the draw id before each draw — `glUniform1i(drawIdLoc, i)` when
   `getParameter`s it knows without a round trip. Deletes unbind as GL does; the VAO owns ELEMENT_ARRAY_BUFFER.
   Forgotten (or reset to the host's value) where state changes behind JS: switch.js's restore, every flat frame
   start, `glqRestoreFb`, context loss, the indexed draw-buffer calls. XR frames keep the page's framebuffer
-  bindings: the host unbinds for its submit and binds them again before the next frame. Uniform values are not cached (per program and location, the compare costs what the encoder does, three
+  bindings: the host unbinds for its submit and binds them again as soon as it returns. Uniform values are not cached (per program and location, the compare costs what the encoder does, three
   skips unchanged ones). Skips are counted in `__native.gl.counters` (the GL thread's stats line, `glSkipped` in
   the bridge's `stats`).
 - `reflection.js` — decodes the program reflection record and resolves uniform names (above).
