@@ -109,7 +109,7 @@ test('frame loop: rAF callbacks run with (time, XRFrame), window hook after, pen
   const h = harness()
   const s = await h.session()
   const seen = []
-  h.g.__hostRunWindowFrame = (t) => seen.push(['window', t])
+  h.g.__hostRunWindowFrame = (t, inXr) => seen.push(['window', t, inXr])
   const handle = s.requestAnimationFrame((t, f) => {
     seen.push(['xr', t, f instanceof h.g.XRFrame, f.session === s, f.predictedDisplayTime, s.renderState.depthNear])
     s.requestAnimationFrame(() => seen.push(['next']))  // re-request inside runs NEXT frame, not this one
@@ -121,7 +121,7 @@ test('frame loop: rAF callbacks run with (time, XRFrame), window hook after, pen
   assert.equal(s.renderState.depthNear, 0.1)  // not yet
   h.frame[F.TIME] = 1234
   h.tick()
-  assert.deepEqual(seen, [['xr', 1234, true, true, 1234, 0.05], ['window', 1234]])
+  assert.deepEqual(seen, [['xr', 1234, true, true, 1234, 0.05], ['window', 1234, true]])  // inXr: the page's window rAF waits
   assert.equal(s.renderState.depthFar, 500)
   h.tick()
   assert.deepEqual(seen[2], ['next'])
