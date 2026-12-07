@@ -167,7 +167,7 @@ bool Host::startJs() {
   svc_.engine = &engine_; svc_.host = this; svc_.config = &config_;
   svc_.filesDir = app_->activity->internalDataPath ? app_->activity->internalDataPath : "/data/local/tmp";
   svc_.packageName = config_.at("app").s("package", "webxr-host");
-  svc_.appResumed = &resumed_;
+  svc_.appResumed = &resumed_; svc_.appPauses = &pauses_;
   if (phone_) { svc_.formFactor = "phone"; svc_.pageInput = true; svc_.flatScaled = true; touch::configure(config_, assets_, /*touchScreen=*/true); }
   svc_.javaVm = app_->activity->vm; svc_.activity = app_->activity->clazz;
   // Bytecode from the last launch (host.json debug.codeCache): the page's scripts skip their parse and compile. Keyed
@@ -178,6 +178,15 @@ bool Host::startJs() {
   }
   svc_.xrBegin = [this](const Json& o, Json& out) { return xrBegin(o, out); };
   svc_.xrEnd = [this] { xrEnd(); };
+  svc_.scenePermission = [this]() -> std::string { sceneAsk_.init(&svc_); return sceneAsk_.state(); };
+  svc_.requestScenePermission = [this](std::function<void(bool)> done) {
+    scenePageAsked_ = true;  // the page asks before its session starts (webxr/index.js askScene): xrBegin does not again
+    sceneAsk_.init(&svc_);
+    if (sceneAsk_.granted()) { done(true); return; }
+    if (sceneAsk_.refusedThisRun()) { done(false); return; }
+    scenePermissionAsked_ = true;  // xrTick queries the scene once it is granted
+    sceneAsk_.request(std::move(done));
+  };
   svc_.requestExit = [this] { if (phone_) exit_ = true; else if (app_) ANativeActivity_finish(app_->activity); };  // a phone's host thread ends, then finishes the activity
   std::vector<std::string> allow; for (auto& a : config_.at("network").at("allow").arr) if (a.type == Json::String) allow.push_back(a.str);
   http_.init(app_->activity->vm, &loop_, allow);
@@ -239,7 +248,10 @@ bool Host::xrBegin(const Json& opts, Json& out) {
   // asking for the camera or the microphone, Android would cancel one of the two.
   // Not again once it was refused in this run: the request would only stand in the queue ahead of a camera or
   // microphone prompt for the seconds it takes Android to answer it.
-  if (d.scene && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission) && !sceneAsk_.refusedThisRun()) { scenePermissionAsked_ = true; sceneAsk_.init(&svc_); sceneAsk_.request([](bool) {}); }
+  // Not when the page asked just before (requestScenePermission, whatever the answer): a dialog closed unanswered
+  // would otherwise come straight back, over the session that has started, and take its focus.
+  const bool pageAsked = scenePageAsked_; scenePageAsked_ = false;
+  if (d.scene && !pageAsked && !hasPermission(svc_.javaVm, svc_.activity, kScenePermission) && !sceneAsk_.refusedThisRun()) { scenePermissionAsked_ = true; sceneAsk_.init(&svc_); sceneAsk_.request([](bool) {}); }
   if (!glq::sync("createSwapchain", [&] { return xr_.createSwapchain(d); })) return false;
   xrActive_ = true; firstXrFrame_ = true;  // firstXrFrameDone logs this session's first frame
   double rate = opts.n("preferredRate", config_.at("xr").n("preferredRate", 0)); if (rate > 0) xr_.requestRefreshRate((float)rate);
@@ -294,7 +306,7 @@ void Host::onResume() {
 #endif
 }
 void Host::onPause() {
-  resumed_ = false; if (jsUp_) store_.flush(); if (phone_) touch::cancelAll();
+  resumed_ = false; ++pauses_; if (jsUp_) store_.flush(); if (phone_) touch::cancelAll();
   // The app may be killed from here on: the code caches now, and on the disk before this returns.
   saveCodeCaches("app paused"); if (codeCache_.enabled() && !codeCache_.drain(1500)) HOST_LOGW("code cache: writes still pending at the pause");
 #ifdef HOST_HAS_CAMERA

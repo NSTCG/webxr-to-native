@@ -130,7 +130,8 @@ export const ALL_FEATURES = { optionalFeatures: ['local-floor', 'bounded-floor',
 export function harness(xrConfig = {}, xrOver = {}) {
   const xr = fakeXr(xrOver)
   const native = fakeNative({ xr, config: { web: { origin: 'https://app.local', entry: 'assets/index.js' }, xr: xrConfig } })
-  const g = { __native: native, EventTarget, Event, DOMException, console }
+  // navigator.permissions as dom-lite installs it before webxr/ (which answers { name: 'scene' } itself)
+  const g = { __native: native, EventTarget, Event, DOMException, console, navigator: { permissions: { query: (d) => Promise.resolve({ state: 'prompt' }) } } }
   const { xr: system, ctx } = install(g)
   // An error logged during a frame (an assertion failing inside an rAF callback: the runtime catches and logs those,
   // as a browser reports them) fails the tick. A test that replaces native.log handles its own.

@@ -23,6 +23,11 @@ struct HostServices {
   // XR control implemented by Host (begins/ends the session loop).
   std::function<bool(const Json& opts, Json& out)> xrBegin; std::function<void()> xrEnd;
   std::function<void()> requestExit;
+  // The headset's scene permission (USE_SCENE: planes, meshes, hit-test, environment depth), asked before an
+  // immersive session that wants any of them (webxr/index.js) so its dialog shows while nothing is drawn over it.
+  // scenePermission: "granted" | "denied" | "prompt"; unset on hosts without one (always granted there).
+  // requestScenePermission(done): through the app's one permission queue; done(granted) on the loop.
+  std::function<std::string()> scenePermission; std::function<void(std::function<void(bool)>)> requestScenePermission;
   // What the page is told it runs on (WP-20): "quest" (the headset, and the emulated-headset window hosts, which pass
   // for one) or "phone". pageInput: __native.input exists (js/dom_input.h); flatScaled: the window host scales the
   // page's main canvas into the window when their sizes differ.
@@ -30,6 +35,9 @@ struct HostServices {
   // Android: is the activity resumed (between APP_CMD_RESUME and APP_CMD_PAUSE)? A system dialog over the app, a
   // permission request's, pauses it (android/permission_ask.h). Null on the hosts without an activity.
   const bool* appResumed = nullptr;
+  // How many times the activity has been paused. A permission activity Android starts and finishes at once (a
+  // permission refused for good) pauses the app for 50 ms, between two of the asker's looks at appResumed.
+  const uint32_t* appPauses = nullptr;
 };
 
 // Creates __native with loop/assets/net/store/clone/log/config/info and returns it.

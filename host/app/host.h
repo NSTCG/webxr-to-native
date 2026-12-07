@@ -94,11 +94,13 @@ class Host {
   bool firstXrFrame_ = false; uint64_t firstXrSync0_ = 0; long long firstXrSyncs_ = -1;
   uint32_t skipped_ = 0;  // wgl::g_jsCounters[0] at the last stats line (calls the JS state cache dropped)
   bool eglUp_ = false, xrInstance_ = false, xrSession_ = false, xrActive_ = false, resumed_ = false, clearUp_ = false, jsUp_ = false;
+  uint32_t pauses_ = 0;  // onPause calls (HostServices::appPauses)
   ANativeWindow* window_ = nullptr;
   double statT_ = 0; int frames_ = 0; double lastFlat_ = 0; double jsMs_ = 0, waitMs_ = 0, endMs_ = 0;
   double lastFrameStart_ = 0, lastFrameEnd_ = 0;  // the slow-frame diagnostic's
   XrSessionState lastState_ = XR_SESSION_STATE_UNKNOWN;
   bool scenePermissionAsked_ = false;
+  bool scenePageAsked_ = false;     // the page asked for the scene permission before this session (xrBegin then does not)
   // The scene permission's request, in the app's one queue of them (android/permission_ask.h).
   PermissionAsk sceneAsk_{"scene", {"com.oculus.permission.USE_SCENE"}, ".scene-permission-asked"};
   // The Quest's page visibility (updateVisibility): hidden_ once the immersive session has been seen VISIBLE/FOCUSED
