@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <algorithm>
+#include <thread>
 
 namespace host {
 
@@ -467,7 +468,17 @@ bool OpenXrDevice::waitFrame() {
     const float hz = (float)(1e9 / (double)frameState_.predictedDisplayPeriod);
     if (std::fabs(hz - rate_) > 0.5f) { rate_ = hz; rates_ = {hz}; rateChanged_ = true; HOST_LOGI("display period %.2f ms: %.1f Hz", frameState_.predictedDisplayPeriod / 1e6, hz); }
   }
-  double tB = nowMs(); prof_[0] += tB - tA; wakeMs_ = tB;
+  double tB = nowMs();
+  // A frame not to be drawn, handed back at once: Horizon OS does that for a session left READY under a system
+  // dialog (a permission's, given up on), and the loop ran 360 times a second for nothing (Quest 3, v210). Such a
+  // frame waits out the display period since the last, as xrWaitFrame does when it paces. Not where it paces: one
+  // that took half a period or more is left alone.
+  if (!frameState_.shouldRender && wakeMs_ > 0) {
+    double period = frameState_.predictedDisplayPeriod > 0 ? frameState_.predictedDisplayPeriod / 1e6 : 1000.0 / (rate_ > 0 ? rate_ : 72.0);
+    period = std::min(std::max(period, 5.0), 50.0);
+    if (tB - wakeMs_ < period / 2) { std::this_thread::sleep_for(std::chrono::microseconds((int64_t)((wakeMs_ + period - tB) * 1000))); tB = nowMs(); }
+  }
+  prof_[0] += tB - tA; wakeMs_ = tB;
   return true;
 }
 
