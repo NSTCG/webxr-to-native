@@ -5,6 +5,7 @@ import { install as installCore, installPageElements } from './dom-lite/index.js
 import { install as installWasm } from './wasm/index.js'
 import { install as installFetch } from './fetch/index.js'
 import { install as installWebGL } from './webgl/index.js'
+import { install as installWebGPU } from './webgpu/index.js'
 import { install as installImages } from './images/index.js'
 import { install as installWorkers } from './workers/index.js'
 import { install as installWebAudio } from './webaudio/index.js'
@@ -24,6 +25,7 @@ installWasm(g, g.__native)  // before fetch: its *Streaming wrap this WebAssembl
 installFetch(g)
 installImages(g)
 installWebGL(g)
+installWebGPU(g, g.__native.config)  // host.json web.webgpu: WebGPU-over-WebGL2 facade
 installPageElements(g)  // after images/ and webgl/: a declared <canvas> is a real one
 const workers = installWorkers(g)
 installWebAudio(g)
